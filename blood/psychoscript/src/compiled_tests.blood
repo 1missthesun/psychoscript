@@ -7,7 +7,7 @@ namespace ps
 // Counting ps.CodeStore layer (verifies exact cache hits, misses, and puts)
 // ---------------------------------------------------------------------------
 
-struct TccStats {
+priv struct TccStats {
     gets: u64
     hits: u64
     misses: u64
@@ -15,14 +15,14 @@ struct TccStats {
     inner: CodeStoreState
 }
 
-service TccStoreCtrl {
+priv service TccStoreCtrl {
     fn reset()
     fn stats() -> (u64, u64, u64, u64)
     fn do_get(is_module: bool, labels: bool, name: str, code: str) -> Option<ps.Compiled>
     fn do_put(compiled: ps.Compiled)
 }
 
-layer TccStoreCtrlMem(): TccStoreCtrl {
+priv layer TccStoreCtrlMem(): TccStoreCtrl {
     let st: std.sync.Shared<std.sync.Mutex<TccStats>> =
         std.sync.Shared.new_mutex<TccStats>(TccStats { gets: 0u64, hits: 0u64, misses: 0u64, puts: 0u64, inner: code_store_state_new() })
 
@@ -76,7 +76,7 @@ layer TccStoreCtrlMem(): TccStoreCtrl {
     }
 }
 
-layer TccCountingStore: ps.CodeStore needs { TccStoreCtrl } {
+priv layer TccCountingStore: ps.CodeStore needs { TccStoreCtrl } {
     fn get(is_module: bool, labels: bool, name: str, code: str) -> Option<ps.Compiled> {
         TccStoreCtrl.do_get(is_module, labels, name, code)
     }
@@ -86,19 +86,19 @@ layer TccCountingStore: ps.CodeStore needs { TccStoreCtrl } {
 }
 
 // Configurable module host for testing dynamic source/name changes and multi-module imports
-struct TccModCfg {
+priv struct TccModCfg {
     mod_a_name: str
     mod_a_code: str
     mod_b_name: str
     mod_b_code: str
 }
 
-service TccModCtrl {
+priv service TccModCtrl {
     fn set(a_name: str, a_code: str, b_name: str, b_code: str)
     fn resolve_mod(name: str) -> ps.ModuleSource
 }
 
-layer TccModCtrlMem(): TccModCtrl {
+priv layer TccModCtrlMem(): TccModCtrl {
     let st: std.sync.Shared<std.sync.Mutex<TccModCfg>> =
         std.sync.Shared.new_mutex<TccModCfg>(TccModCfg { mod_a_name: "mod_a.js", mod_a_code: "", mod_b_name: "mod_b.js", mod_b_code: "" })
 
@@ -125,7 +125,7 @@ layer TccModCtrlMem(): TccModCtrl {
     }
 }
 
-layer TccModHost: ps.Host needs { TccModCtrl } {
+priv layer TccModHost: ps.Host needs { TccModCtrl } {
     fn call(name: str, _args: Vec<ps.Value>) -> ps.Return {
         if name == "pend" {
             return ps.Return.Value { value: ps.labeled(ps.num(3.0f64), ps.labels(["pending:x"])) }

@@ -706,12 +706,12 @@ priv fn bi_typed_read_all(mut vm: Vm, obj_id: u32) -> Vec<Slot> {
 /// `to <= from` is the empty range: `Buffer.from('hello').toString('utf8', 5, 2)` must answer
 /// `""` rather than underflow `to - from` and trap on the capacity request.
 priv fn bi_typed_copy_range(vm: Vm, store_id: u64, from: u64, to: u64) -> Vec<u8> {
-    if to <= from { return std.Vec.new<u8>() }
-    if store_id >= vm.heap.storages.len() { return std.Vec.new<u8>() }
+    if to <= from { return Vec.new<u8>() }
+    if store_id >= vm.heap.storages.len() { return Vec.new<u8>() }
     let n: u64 = vm.heap.storages[store_id].data.len()
     let hi: u64 = if to > n { n } else { to }
-    if from >= hi { return std.Vec.new<u8>() }
-    let out: Vec<u8> = std.Vec.with_capacity_u8(hi - from)
+    if from >= hi { return Vec.new<u8>() }
+    let out: Vec<u8> = Vec.with_capacity<u8>(hi - from)
     // One bulk copy out of the store window: the source is a transient view of a store and `out`
     // is a plain local owner, so nothing is aliased across the copy.
     out.push_bytes(vm.heap.storages[store_id].data.view_of()[from..hi])
@@ -2343,7 +2343,7 @@ priv fn bi_typed_throw_decode(mut vm: Vm, label: str, what: str) {
 priv fn bi_typed_b64_parse(mut vm: Vm, s: str, url: bool, mode: u32, label: str) -> Option<Vec<u8>> {
     let d: [u8] = s
     let n: u64 = d.len()
-    let vals: Vec<u8> = std.Vec.with_capacity<u8>(n + 4u64)
+    let vals: Vec<u8> = Vec.with_capacity<u8>(n + 4u64)
     let pads: u64 = 0u64
     let bad: bool = false
     let i: u64 = 0
@@ -2371,7 +2371,7 @@ priv fn bi_typed_b64_parse(mut vm: Vm, s: str, url: bool, mode: u32, label: str)
     let len: u64 = vals.len()
     let rem: u64 = len % 4u64
     if mode == 2u32 {
-        let out: Vec<u8> = std.Vec.with_capacity<u8>(len / 4u64 * 3u64 + 3u64)
+        let out: Vec<u8> = Vec.with_capacity<u8>(len / 4u64 * 3u64 + 3u64)
         let k: u64 = 0
         while k + 4u64 <= len {
             bi_typed_b64_group(vals, k, mut out)
@@ -2395,7 +2395,7 @@ priv fn bi_typed_b64_parse(mut vm: Vm, s: str, url: bool, mode: u32, label: str)
             return .None
         }
     }
-    let out2: Vec<u8> = std.Vec.with_capacity<u8>(len / 4u64 * 3u64 + 2u64)
+    let out2: Vec<u8> = Vec.with_capacity<u8>(len / 4u64 * 3u64 + 2u64)
     let k2: u64 = 0
     while k2 + 4u64 <= len {
         bi_typed_b64_group(vals, k2, mut out2)
@@ -2433,10 +2433,7 @@ priv fn bi_typed_b64_group(vals: Vec<u8>, k: u64, mut out: Vec<u8>) {
 
 /// The value of one hex digit, or 255.
 priv fn bi_typed_hex_value(c: u8) -> u8 {
-    if c >= 48u8 && c <= 57u8 { return c - 48u8 }
-    if c >= 65u8 && c <= 70u8 { return (c - 65u8) + 10u8 }
-    if c >= 97u8 && c <= 102u8 { return (c - 97u8) + 10u8 }
-    255u8
+    std.enc.hex_nibble(c) ?? 255u8
 }
 
 /// Encode `data` as lower-case hex.
@@ -2452,31 +2449,20 @@ priv fn bi_typed_hex_encode(data: [u8]) -> str {
 
 /// Decode hex text. `.None` after a throw on an odd length or a non-hex digit.
 priv fn bi_typed_hex_parse(mut vm: Vm, s: str, label: str) -> Option<Vec<u8>> {
-    let d: [u8] = s
-    let n: u64 = d.len()
-    if n % 2u64 != 0u64 {
-        bi_typed_throw_decode(mut vm, label, "hex")
-        return .None
-    }
-    let out: Vec<u8> = std.Vec.with_capacity<u8>(n / 2u64)
-    let i: u64 = 0
-    while i < n {
-        let hi: u8 = bi_typed_hex_value(d[i])
-        let lo: u8 = bi_typed_hex_value(d[i + 1u64])
-        if hi == 255u8 || lo == 255u8 {
+    try {
+        .Some(std.enc.hex_decode_vec(s)?)
+    } catch {
+        std.Malformed { .. } => {
             bi_typed_throw_decode(mut vm, label, "hex")
-            return .None
+            .None
         }
-        out.push((hi << 4u8) | lo)
-        i += 2u64
     }
-    .Some(out)
 }
 
 /// The Latin-1 bytes of string `id`, or `.None` when a code unit is above `0xFF`.
 priv fn bi_typed_latin1_bytes(vm: Vm, id: u32) -> Option<Vec<u8>> {
     let units: Vec<u16> = str_to_utf16(vm.strs, id)
-    let out: Vec<u8> = std.Vec.with_capacity<u8>(units.len())
+    let out: Vec<u8> = Vec.with_capacity<u8>(units.len())
     let i: u64 = 0
     while i < units.len() {
         let u: u16 = units[i]
@@ -2489,7 +2475,7 @@ priv fn bi_typed_latin1_bytes(vm: Vm, id: u32) -> Option<Vec<u8>> {
 
 /// A string of the code units `bytes` names.
 priv fn bi_typed_latin1_str(mut vm: Vm, bytes: Vec<u8>) -> u32 {
-    let units: Vec<u16> = std.Vec.with_capacity<u16>(bytes.len())
+    let units: Vec<u16> = Vec.with_capacity<u16>(bytes.len())
     let i: u64 = 0
     while i < bytes.len() {
         units.push(bytes[i].to_u16())
@@ -2940,11 +2926,11 @@ priv fn bi_typed_utf8_units(d: [u8]) -> Vec<u16> {
     // ASCII first, in one vector scan: every byte is then its own code unit, so no UTF-8 state
     // machine and no surrogate arithmetic runs on ordinary text.
     if std.bytes.is_ascii(d) {
-        let wide: Vec<u16> = std.Vec.with_capacity<u16>(d.len())
+        let wide: Vec<u16> = Vec.with_capacity<u16>(d.len())
         perf_simd_ascii_to_u16(d, mut wide)
         return wide
     }
-    let units: Vec<u16> = std.Vec.with_capacity<u16>(d.len())
+    let units: Vec<u16> = Vec.with_capacity<u16>(d.len())
     let i: u64 = 0
     while i < d.len() {
         let b: u8 = d[i]
@@ -2968,7 +2954,7 @@ priv fn bi_typed_utf8_units(d: [u8]) -> Vec<u16> {
 /// The UTF-16LE bytes of `units`.
 @overflow(wrap)
 priv fn bi_typed_units_utf16le(units: Vec<u16>) -> Vec<u8> {
-    let out: Vec<u8> = std.Vec.with_capacity<u8>(units.len() * 2u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(units.len() * 2u64)
     let i: u64 = 0
     while i < units.len() {
         let u: u16 = units[i]
@@ -3008,7 +2994,7 @@ priv fn bi_typed_encode_str(mut vm: Vm, id: u32, code: u8) -> Option<Vec<u8>> {
         // surrogate or scalar branch.
         let ascii: bool = bi_typed_units_ascii(units)
         if ascii {
-            let out0: Vec<u8> = std.Vec.with_capacity_u8(units.len())
+            let out0: Vec<u8> = Vec.with_capacity<u8>(units.len())
             let j: u64 = 0
             while j < units.len() {
                 out0.push(units[j].to_u8())
@@ -3028,7 +3014,7 @@ priv fn bi_typed_encode_str(mut vm: Vm, id: u32, code: u8) -> Option<Vec<u8>> {
         return bi_typed_b64_parse(mut vm, text2, url, 0u32, "")
     }
     if code == 4u8 || code == 5u8 {
-        let out: Vec<u8> = std.Vec.with_capacity<u8>(units.len())
+        let out: Vec<u8> = Vec.with_capacity<u8>(units.len())
         let i: u64 = 0
         while i < units.len() {
             out.push((units[i] & 0xffu16).to_u8())
@@ -3051,7 +3037,7 @@ priv fn bi_typed_decode_bytes(mut vm: Vm, bytes: Vec<u8>, code: u8) -> u32 {
         return str_alloc(mut vm.strs, text2)
     }
     if code == 4u8 || code == 5u8 {
-        let units: Vec<u16> = std.Vec.with_capacity<u16>(bytes.len())
+        let units: Vec<u16> = Vec.with_capacity<u16>(bytes.len())
         let i: u64 = 0
         while i < bytes.len() {
             let b: u8 = if code == 5u8 { bytes[i] & 0x7fu8 } else { bytes[i] }
@@ -3061,7 +3047,7 @@ priv fn bi_typed_decode_bytes(mut vm: Vm, bytes: Vec<u8>, code: u8) -> u32 {
         return str_alloc_utf16(mut vm.strs, move units)
     }
     if code == 6u8 {
-        let units2: Vec<u16> = std.Vec.with_capacity<u16>(bytes.len() / 2u64)
+        let units2: Vec<u16> = Vec.with_capacity<u16>(bytes.len() / 2u64)
         let k: u64 = 0
         while k + 2u64 <= bytes.len() {
             let lo: u16 = bytes[k].to_u16()
@@ -3364,7 +3350,7 @@ priv fn bi_typed_buf_from(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, 
         let target: Slot = bi_typed_buffer_payload(mut vm, src)
         let items: Option<Vec<Slot>> = bi_typed_collect(mut vm, target)
         if items is .Some(got) {
-            let bytes3: Vec<u8> = std.Vec.with_capacity<u8>(got.len())
+            let bytes3: Vec<u8> = Vec.with_capacity<u8>(got.len())
             let i: u64 = 0
             while i < got.len() {
                 let nv: Option<f64> = ops_to_number(mut vm, got[i])
@@ -3428,7 +3414,7 @@ priv fn bi_typed_buf_from_codec(mut vm: Vm, args: Vec<Slot>, base64: bool) -> Sl
 
 /// `Buffer.of(...bytes)`.
 priv fn bi_typed_buf_of(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    let bytes: Vec<u8> = std.Vec.with_capacity<u8>(args.len())
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(args.len())
     let i: u64 = 0
     while i < args.len() {
         let nv: Option<f64> = ops_to_number(mut vm, args[i])
@@ -4619,7 +4605,7 @@ priv fn bi_typed_td_decode(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot 
             // ASCII needs no decoder: one vector scan over the remaining bytes, then each byte is
             // its own code unit. A truncated sequence is impossible in ASCII, so `stream` is moot.
             if std.bytes.is_ascii(buf.items.slice_u8(start, buf.len())) {
-                let wide: Vec<u16> = std.Vec.with_capacity<u16>(buf.len())
+                let wide: Vec<u16> = Vec.with_capacity<u16>(buf.len())
                 let k: u64 = start
                 while k < buf.len() {
                     wide.push(buf[k].to_u16())
@@ -4628,7 +4614,7 @@ priv fn bi_typed_td_decode(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot 
                 let sid0: u32 = str_alloc_utf16(mut vm.strs, move wide)
                 return val_str(sid0)
             }
-            let units: Vec<u16> = std.Vec.with_capacity<u16>(buf.len())
+            let units: Vec<u16> = Vec.with_capacity<u16>(buf.len())
             let i: u64 = start
             while i < buf.len() {
                 let b: u8 = buf[i]

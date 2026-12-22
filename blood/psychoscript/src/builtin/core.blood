@@ -1196,7 +1196,7 @@ priv fn bi_core_this_num(mut vm: Vm, this_val: Slot, method: str) -> Option<f64>
             if val_is_num(inner) { return .Some(val_as_num(inner)) }
         }
     }
-    vm_throw_type(mut vm, "Number.prototype.${method} requires that 'this' be a Number.");
+    vm_throw_type(mut vm, "Number.prototype.${method} requires that 'this' be a Number.")
     .None
 }
 
@@ -1211,7 +1211,7 @@ priv fn bi_core_this_bool(mut vm: Vm, this_val: Slot, method: str) -> Option<boo
             if val_is_bool(inner) { return .Some(val_as_bool(inner)) }
         }
     }
-    vm_throw_type(mut vm, "Boolean.prototype.${method} called on a value that is not a boolean.");
+    vm_throw_type(mut vm, "Boolean.prototype.${method} called on a value that is not a boolean.")
     .None
 }
 
@@ -2054,10 +2054,10 @@ priv fn bi_core_apply_descriptor(mut vm: Vm, target: Slot, key: u32, is_sym: boo
         } else if !is_sym && vm.heap.objs[tid_ex.to_u64()].kind == KIND_ARRAY {
             let ofl_ex: u8 = vm.heap.objs[tid_ex.to_u64()].flags
             if key == ATOM_LENGTH {
-                let lf: u8 = (if (ofl_ex & OBJ_FROZEN) == 0u8 { PROP_WRIT } else { 0u8 }) | PROP_FIXED;
+                let lf: u8 = (if (ofl_ex & OBJ_FROZEN) == 0u8 { PROP_WRIT } else { 0u8 }) | PROP_FIXED
                 .Some(Prop { key: key, is_sym: false, val: val_num(bi_core_array_len(vm, tid_ex).to_f64()), flags: lf })
             } else if str_parse_array_index(vm.strs, key) is .Some(at_ex) && ops_dense_has(vm, tid_ex, at_ex.to_u64()) {
-                let ef: u8 = PROP_ENUM | (if (ofl_ex & OBJ_FROZEN) == 0u8 { PROP_WRIT } else { 0u8 }) | (if (ofl_ex & (OBJ_FROZEN | OBJ_SEALED)) != 0u8 { PROP_FIXED } else { 0u8 });
+                let ef: u8 = PROP_ENUM | (if (ofl_ex & OBJ_FROZEN) == 0u8 { PROP_WRIT } else { 0u8 }) | (if (ofl_ex & (OBJ_FROZEN | OBJ_SEALED)) != 0u8 { PROP_FIXED } else { 0u8 })
                 .Some(Prop { key: key, is_sym: false, val: bi_core_array_get(vm, tid_ex, at_ex.to_u64()), flags: ef })
             } else {
                 .None
@@ -3570,7 +3570,7 @@ priv fn bi_core_sinh(x: f64) -> f64 {
 priv fn bi_core_cosh(x: f64) -> f64 {
     if std.f64.is_nan(x) { return std.f64.NAN }
     if std.f64.is_infinite(x) { return std.f64.INFINITY }
-    let e: f64 = x.abs().exp();
+    let e: f64 = x.abs().exp()
     (e + 1.0 / e) * 0.5
 }
 
@@ -4757,7 +4757,7 @@ priv fn bi_core_console_time(mut vm: Vm, args: Vec<Slot>) needs { ps.Host, ps.Se
         return
     }
     let now: i64 = vm_now_ms()
-    vm.console.timers.insert(label, now);
+    vm.console.timers.insert(label, now)
     ()
 }
 

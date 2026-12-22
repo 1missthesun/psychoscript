@@ -75,7 +75,7 @@ pub fn abi_text(src: [u8]) -> Option<str> {
         std.bytes.to_str(src)?
     } catch {
         std.Malformed { .. } => return .None,
-    };
+    }
     .Some(s)
 }
 

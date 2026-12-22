@@ -1310,8 +1310,8 @@ priv fn bi_arr_unshift(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot need
     }
     let content: Vec<Slot> = []
     content.reserve(new_len)
-    let pin_ids: Vec<u32> = std.Vec.new<u32>()
-    let pin_olds: Vec<u8> = std.Vec.new<u8>()
+    let pin_ids: Vec<u32> = Vec.new<u32>()
+    let pin_olds: Vec<u8> = Vec.new<u8>()
     let i: u64 = 0
     while i < n {
         content.push(args[i])
@@ -1421,8 +1421,8 @@ priv fn bi_arr_splice(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs
     vm.heap.arrays[rp].reserve(del)
     let content: Vec<Slot> = []
     content.reserve(new_len)
-    let pin_ids: Vec<u32> = std.Vec.new<u32>()
-    let pin_olds: Vec<u8> = std.Vec.new<u8>()
+    let pin_ids: Vec<u32> = Vec.new<u32>()
+    let pin_olds: Vec<u8> = Vec.new<u8>()
     let i: u64 = from
     while i < from + del {
         if (i & 63u64) == 0u64 && !vm_check_limits(mut vm, 256u64) {
@@ -3086,8 +3086,8 @@ priv fn bi_arr_sort(mut vm: Vm, this_val: Slot, args: Vec<Slot>, copy: bool) -> 
     let keep_cmp: u8 = bi_arr_hold(mut vm, cmp)
     // The comparator runs user code that can collect: a getter-produced element lives only in
     // vals until it is written back, so pin every object element for the whole sort.
-    let pin_ids: Vec<u32> = std.Vec.new<u32>()
-    let pin_olds: Vec<u8> = std.Vec.new<u8>()
+    let pin_ids: Vec<u32> = Vec.new<u32>()
+    let pin_olds: Vec<u8> = Vec.new<u8>()
     bi_arr_pin_elems(mut vm, vals, mut pin_ids, mut pin_olds)
     let sort_name: str = if copy { "toSorted" } else { "sort" }
     let sorted_ok: bool = bi_arr_sort_vec(mut vm, mut vals, cmp, sort_name)

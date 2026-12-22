@@ -268,7 +268,7 @@ priv const OP_IMPORT: u8 = 136u8
 // instruction sequence the compiler emits today (two local reads and an add, a loop's increment
 // plus its comparison, an element load with a constant index) so a hot loop dispatches once where
 // it used to dispatch three times. Nothing below renumbers `0..136`: existing programs, snapshots
-// and `tests_compiler.blood` keep their opcode values.
+// and `compiler_tests.blood` keep their opcode values.
 
 /// `TOS = TOS - (a as i32)`: subtract a small constant from the value on top of the stack.
 priv const OP_SUB_I: u8 = 137u8

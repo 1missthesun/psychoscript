@@ -29,7 +29,7 @@ priv fn tc_parse_first_expr(src: str) -> (AstArena, u32) {
     let body_start: u32 = r.body_start
     let ar: AstArena = r.arena
     let sid: u32 = ar.id_pool[body_start]
-    let eid: u32 = ar.stmts[sid].a;
+    let eid: u32 = ar.stmts[sid].a
     (ar, eid)
 }
 

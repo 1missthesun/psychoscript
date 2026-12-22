@@ -155,7 +155,7 @@ priv fn bi_str_boxed_id(vm: Vm, s: Slot) -> Option<u32> {
     if vm.heap.objs[id.to_u64()].kind != KIND_BOXED_PRIM { return .None }
     let payload: u32 = vm.heap.objs[id.to_u64()].payload
     let inner: Slot = vm.heap.boxed_prims[payload.to_u64()]
-    if val_is_str(inner) { return .Some(val_as_id(inner)) };
+    if val_is_str(inner) { return .Some(val_as_id(inner)) }
     .None
 }
 
@@ -187,7 +187,7 @@ priv fn bi_str_arg_num_d(mut vm: Vm, args: Vec<Slot>, i: u64, name: str) -> Opti
 
 priv fn bi_str_arg_int_d(mut vm: Vm, args: Vec<Slot>, i: u64, name: str) -> Option<f64> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let n: Option<f64> = bi_str_arg_num_d(mut vm, args, i, name)
-    let v: f64 = match n { .Some(x) => x, .None => return .None };
+    let v: f64 = match n { .Some(x) => x, .None => return .None }
     .Some(val_to_integer_or_inf(v))
 }
 
@@ -217,7 +217,7 @@ priv fn bi_str_arg_num(mut vm: Vm, args: Vec<Slot>, i: u64) -> Option<f64> needs
 /// Argument `i` as `ToIntegerOrInfinity`, `0` when absent or NaN.
 priv fn bi_str_arg_int(mut vm: Vm, args: Vec<Slot>, i: u64) -> Option<f64> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let n: Option<f64> = bi_str_arg_num(mut vm, args, i)
-    let v: f64 = match n { .Some(x) => x, .None => return .None };
+    let v: f64 = match n { .Some(x) => x, .None => return .None }
     .Some(val_to_integer_or_inf(v))
 }
 
@@ -431,7 +431,7 @@ priv fn bi_str_m_from_char_code(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.
             .None => return SLOT_UNDEF,
         }
     }
-    let units: Vec<u16> = std.Vec.with_capacity<u16>(args.len())
+    let units: Vec<u16> = Vec.with_capacity<u16>(args.len())
     for i: u64 in 0..args.len() {
         let n: Option<f64> = ops_builtin_number(mut vm, args[i])
         let x: f64 = match n { .Some(v) => v, .None => return SLOT_UNDEF }
@@ -445,7 +445,7 @@ priv fn bi_str_m_from_char_code(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.
 /// String.fromCodePoint: every argument must be an integer scalar value.
 @overflow(wrap)
 priv fn bi_str_m_from_code_point(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    let units: Vec<u16> = std.Vec.with_capacity<u16>(args.len())
+    let units: Vec<u16> = Vec.with_capacity<u16>(args.len())
     for i: u64 in 0..args.len() {
         let n: Option<f64> = ops_builtin_number(mut vm, args[i])
         let x: f64 = match n { .Some(v) => v, .None => return SLOT_UNDEF }
@@ -474,7 +474,7 @@ priv fn bi_str_m_raw(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
     }
     let raw_opt: Option<Slot> = ops_get_prop(mut vm, val_obj(tpl), ATOM_RAW, false)
     let raw: Slot = match raw_opt { .Some(v) => v, .None => return SLOT_UNDEF }
-    let out: Vec<u16> = std.Vec.new<u16>()
+    let out: Vec<u16> = Vec.new<u16>()
     if val_is_str(raw) {
         let rid: u32 = val_as_id(raw)
         let n: u64 = str_len_utf16(vm.strs, rid)
@@ -599,7 +599,7 @@ priv fn bi_str_m_at(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs {
 priv fn bi_str_m_concat(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let this_id: u32 = match bi_str_this_id(mut vm, this_val, "concat") { .Some(v) => v, .None => return SLOT_UNDEF }
     if args.len() == 0u64 { return val_str(this_id) }
-    let ids: Vec<u32> = std.Vec.with_capacity<u32>(args.len() + 1u64)
+    let ids: Vec<u32> = Vec.with_capacity<u32>(args.len() + 1u64)
     ids.push(this_id)
     let all_ascii: bool = str_is_ascii_fast(vm.strs, this_id)
     let total: u64 = str_len_utf16(vm.strs, this_id)
@@ -623,7 +623,7 @@ priv fn bi_str_m_concat(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot nee
         if !bi_str_charge(mut vm, total) { return SLOT_UNDEF }
         return val_str(str_alloc_from_ascii_bytes(mut vm.strs, out.view_of()))
     }
-    let out: Vec<u16> = std.Vec.with_capacity<u16>(total)
+    let out: Vec<u16> = Vec.with_capacity<u16>(total)
     for i: u64 in 0..ids.len() {
         bi_str_units_append(vm.strs, ids[i], mut out)
         if bi_str_too_long(mut vm, out) { return SLOT_UNDEF }
@@ -807,7 +807,7 @@ priv fn bi_str_case_id(mut vm: Vm, id: u32, upper: bool) -> u32 {
     let n: u64 = str_len_utf16(vm.strs, id)
     if n == 0u64 { return ATOM_EMPTY }
     let units: Vec<u16> = str_to_utf16(vm.strs, id)
-    let out: Vec<u16> = std.Vec.with_capacity<u16>(n)
+    let out: Vec<u16> = Vec.with_capacity<u16>(n)
     let i: u64 = 0
     while i < n {
         let u: u16 = units[i]
@@ -866,11 +866,11 @@ priv fn bi_str_is_normal_form(mut vm: Vm, id: u32) -> bool {
 /// A string of count copies of units, built by doubling; `.None` past `MAX_STRING_LEN`.
 priv fn bi_str_repeat_units(units: Vec<u16>, count: u64) -> Option<Vec<u16>> {
     let n: u64 = units.len()
-    if n == 0u64 || count == 0u64 { return .Some(std.Vec.new<u16>()) }
+    if n == 0u64 || count == 0u64 { return .Some(Vec.new<u16>()) }
     // Refuse before the multiplication or the reserve can pass the cap.
     if count > MAX_STRING_LEN / n { return .None }
     let total: u64 = n * count
-    let out: Vec<u16> = std.Vec.with_capacity<u16>(total)
+    let out: Vec<u16> = Vec.with_capacity<u16>(total)
     bi_str_append_units(units, mut out)
     let going: bool = true
     while going {
@@ -885,7 +885,7 @@ priv fn bi_str_repeat_units(units: Vec<u16>, count: u64) -> Option<Vec<u16>> {
             j = j + 1u64
         }
         if out.len() >= total { going = false }
-    };
+    }
     .Some(out)
 }
 
@@ -902,7 +902,7 @@ priv fn bi_str_append_units(units: Vec<u16>, mut out: Vec<u16>) {
 /// Appends the replacement text for one match: a callback result, or the dollar-pattern expansion.
 priv fn bi_str_append_replacement(mut vm: Vm, mut out: Vec<u16>, repl: Slot, is_fn: bool, repl_id: u32, matched: u32, input: u32, pos: u64, caps: Vec<Slot>, groups: Slot) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if is_fn {
-        let call_args: Vec<Slot> = std.Vec.new<Slot>()
+        let call_args: Vec<Slot> = Vec.new<Slot>()
         call_args.push(val_str(matched))
         for i: u64 in 0..caps.len() { call_args.push(caps[i]) }
         call_args.push(val_num(pos.to_f64()))
@@ -971,7 +971,7 @@ priv fn bi_str_expand_pattern(mut vm: Vm, mut out: Vec<u16>, repl: u32, matched:
                 j = j + 1u64
             }
             if found && val_is_obj(groups) {
-                let name_units: Vec<u16> = std.Vec.new<u16>()
+                let name_units: Vec<u16> = Vec.new<u16>()
                 let k: u64 = i + 2u64
                 while k < close {
                     name_units.push(bi_str_unit_at(vm.strs, repl, k))
@@ -1032,7 +1032,7 @@ priv fn bi_str_expand_pattern(mut vm: Vm, mut out: Vec<u16>, repl: u32, matched:
         }
         out.push(0x24u16)
         i = i + 1u64
-    };
+    }
     .Some(true)
 }
 
@@ -1074,7 +1074,7 @@ priv fn bi_str_intern_units(mut vm: Vm, move units: Vec<u16>) -> u32 {
 priv fn bi_str_split_limit(mut vm: Vm, args: Vec<Slot>) -> Option<u32> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if args.len() <= 1u64 || val_is_undef(args[1]) { return .Some(4294967295u32) }
     let n: Option<f64> = ops_to_number(mut vm, args[1])
-    let x: f64 = match n { .Some(v) => v, .None => return .None };
+    let x: f64 = match n { .Some(v) => v, .None => return .None }
     .Some(val_to_uint32(x))
 }
 
@@ -1404,9 +1404,9 @@ priv fn bi_str_m_split(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot need
 priv fn bi_str_replace_string(mut vm: Vm, hay: u32, search: u32, repl: Slot, is_fn: bool, repl_id: u32, all: bool) -> Option<u32> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let n: u64 = str_len_utf16(vm.strs, hay)
     let sep_len: u64 = str_len_utf16(vm.strs, search)
-    let out: Vec<u16> = std.Vec.new<u16>()
+    let out: Vec<u16> = Vec.new<u16>()
     // The plain-string search has no captures, so every match shares one empty list.
-    let empty_caps: Vec<Slot> = std.Vec.new<Slot>()
+    let empty_caps: Vec<Slot> = Vec.new<Slot>()
     if sep_len == 0u64 {
         let ok0: Option<bool> = bi_str_append_replacement(mut vm, mut out, repl, is_fn, repl_id, search, hay, 0u64, empty_caps, SLOT_UNDEF)
         if ok0 is .None { return .None }
@@ -1439,7 +1439,7 @@ priv fn bi_str_replace_string(mut vm: Vm, hay: u32, search: u32, repl: Slot, is_
         if !all { break }
     }
     bi_str_units_append_range(vm.strs, hay, p, n, mut out)
-    if !bi_str_charge(mut vm, out.len() * 2u64) { return .None };
+    if !bi_str_charge(mut vm, out.len() * 2u64) { return .None }
     .Some(bi_str_from_units(mut vm, out))
 }
 
@@ -1456,7 +1456,7 @@ priv fn bi_str_replace_regex(mut vm: Vm, hay: u32, re_id: u32, repl: Slot, is_fn
 
 priv fn bi_str_replace_regex_inner(mut vm: Vm, hay: u32, re_id: u32, repl: Slot, is_fn: bool, repl_id: u32) -> Option<u32> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let n: u64 = str_len_utf16(vm.strs, hay)
-    let out: Vec<u16> = std.Vec.new<u16>()
+    let out: Vec<u16> = Vec.new<u16>()
     let global: bool = (bi_str_regexp_flags(vm, re_id) & 1u8) != 0u8
     if !global {
         let m_opt: Option<Slot> = bi_re_exec_at(mut vm, re_id, hay, 0u64)
@@ -1467,7 +1467,7 @@ priv fn bi_str_replace_regex_inner(mut vm: Vm, hay: u32, re_id: u32, repl: Slot,
         let mlen: u64 = bi_str_match_text_len(vm, m)
         let mstart: u64 = bi_str_match_start(vm, m, 0u64)
         bi_str_units_append_range(vm.strs, hay, 0u64, mstart, mut out)
-        let caps: Vec<Slot> = std.Vec.new<Slot>()
+        let caps: Vec<Slot> = Vec.new<Slot>()
         bi_str_match_captures(vm, m, mut caps)
         let groups: Slot = bi_str_match_groups(vm, m)
         let mtext: Slot = bi_str_match_elem(vm, m, 0u64)
@@ -1588,7 +1588,7 @@ priv fn bi_str_replace_regex_inner(mut vm: Vm, hay: u32, re_id: u32, repl: Slot,
         let mlen: u64 = bi_str_match_text_len(vm, m)
         let mstart: u64 = bi_str_match_start(vm, m, scan)
         bi_str_units_append_range(vm.strs, hay, last, mstart, mut out)
-        let caps: Vec<Slot> = std.Vec.new<Slot>()
+        let caps: Vec<Slot> = Vec.new<Slot>()
         bi_str_match_captures(vm, m, mut caps)
         let groups: Slot = bi_str_match_groups(vm, m)
         let mtext: Slot = bi_str_match_elem(vm, m, 0u64)
@@ -1605,7 +1605,7 @@ priv fn bi_str_replace_regex_inner(mut vm: Vm, hay: u32, re_id: u32, repl: Slot,
     bi_str_units_append_range(vm.strs, hay, last, n, mut out)
     if !bi_str_charge(mut vm, out.len() * 2u64) { return .None }
     let out_id: u32 = bi_str_from_units(mut vm, out)
-    if vm.has_fatal { return .None };
+    if vm.has_fatal { return .None }
     .Some(out_id)
 }
 
@@ -1917,7 +1917,7 @@ priv fn bi_str_pad_id(mut vm: Vm, id: u32, target: u64, fill: u32, at_start: boo
     if fill_len == 0u64 { return .Some(id) }
     if target > MAX_STRING_LEN { return .None }
     let total: u64 = target - n
-    let out: Vec<u16> = std.Vec.with_capacity<u16>(target)
+    let out: Vec<u16> = Vec.with_capacity<u16>(target)
     if at_start {
         let k: u64 = 0u64
         while k < total {
@@ -1934,7 +1934,7 @@ priv fn bi_str_pad_id(mut vm: Vm, id: u32, target: u64, fill: u32, at_start: boo
             out.push(bi_str_unit_at(vm.strs, fill, k % fill_len))
             k = k + 1u64
         }
-    };
+    }
     .Some(bi_str_from_units(mut vm, out))
 }
 
@@ -2003,7 +2003,7 @@ priv fn bi_json_skip_ws(mut p: BiJsonParseState) {
 priv fn bi_json_hex_digit(c: u16) -> i32 {
     if c >= 0x30u16 && c <= 0x39u16 { return (c - 0x30u16).to_i32() }
     if c >= 0x41u16 && c <= 0x46u16 { return (c - 0x37u16).to_i32() }
-    if c >= 0x61u16 && c <= 0x66u16 { return (c - 0x57u16).to_i32() };
+    if c >= 0x61u16 && c <= 0x66u16 { return (c - 0x57u16).to_i32() }
     -1i32
 }
 
@@ -2037,7 +2037,7 @@ priv fn bi_json_match_word(p: BiJsonParseState, w: str) -> bool {
 /// The code units of the JSON string at p.pos (the opening quote), escapes decoded.
 priv fn bi_json_scan_string(mut p: BiJsonParseState) -> Option<Vec<u16>> {
     p.pos = p.pos + 1u64
-    let out: Vec<u16> = std.Vec.new<u16>()
+    let out: Vec<u16> = Vec.new<u16>()
     let going: bool = true
     while going {
         if p.pos >= p.units.len() {
@@ -2108,7 +2108,7 @@ priv fn bi_json_scan_string(mut p: BiJsonParseState) -> Option<Vec<u16>> {
         }
         p.ok = false
         return .None
-    };
+    }
     .None
 }
 
@@ -2186,7 +2186,7 @@ priv fn bi_json_parse_number(mut p: BiJsonParseState) -> Option<Slot> {
             }
         }
     }
-    let text: str = bi_json_units_text(p.units, start, p.pos);
+    let text: str = bi_json_units_text(p.units, start, p.pos)
     .Some(val_num(val_str_to_f64(text)))
 }
 
@@ -2234,7 +2234,7 @@ priv fn bi_json_parse_value(mut vm: Vm, mut p: BiJsonParseState) -> Option<Slot>
     if c == 0x2du16 || (c >= 0x30u16 && c <= 0x39u16) {
         return bi_json_parse_number(mut p)
     }
-    p.ok = false;
+    p.ok = false
     .None
 }
 
@@ -2312,7 +2312,7 @@ priv fn bi_json_parse_object(mut vm: Vm, mut p: BiJsonParseState) -> Option<Slot
         vm.stack.truncate(root_mark)
         return .None
     }
-    vm.stack.truncate(root_mark);
+    vm.stack.truncate(root_mark)
     .None
 }
 
@@ -2370,7 +2370,7 @@ priv fn bi_json_parse_array(mut vm: Vm, mut p: BiJsonParseState) -> Option<Slot>
         vm.stack.truncate(root_mark)
         return .None
     }
-    vm.stack.truncate(root_mark);
+    vm.stack.truncate(root_mark)
     .None
 }
 
@@ -2589,7 +2589,7 @@ priv fn bi_jr_value(mut c: BiJsonRefCursor, tok: BiJsonRefTok) -> Option<str> {
     }
     let ch_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64)
     ch_b.push_byte(tok.ch)
-    let cs: str = std.text.from_utf8_lossy(ch_b.view_of());
+    let cs: str = std.text.from_utf8_lossy(ch_b.view_of())
     .Some("Unexpected token '${cs}'")
 }
 
@@ -2626,7 +2626,7 @@ priv fn bi_json_parse_units_value(mut vm: Vm, move units: Vec<u16>, raise: bool)
         let full_id: u32 = str_alloc_utf16(mut vm.strs, st.units.clone())
         let full_text: str = str_get_utf8(vm.strs, full_id)
         vm_throw_syntax(mut vm, bi_json_ref_error(full_text))
-    };
+    }
     .None
 }
 
@@ -2672,12 +2672,12 @@ priv struct BiJsonAsciiState {
 
 /// A zeroed key-cache column.
 priv fn bi_json_cache_u64() -> Vec<u64> {
-    std.Vec.filled<u64>(BI_JSON_KEY_CACHE, 0u64)
+    Vec.filled<u64>(BI_JSON_KEY_CACHE, 0u64)
 }
 
 /// A zeroed key-cache column.
 priv fn bi_json_cache_u32() -> Vec<u32> {
-    std.Vec.filled<u32>(BI_JSON_KEY_CACHE, 0u32)
+    Vec.filled<u32>(BI_JSON_KEY_CACHE, 0u32)
 }
 
 /// The slot count of the packed short-key table: one word per slot, indexed by the word's high
@@ -2686,17 +2686,17 @@ priv const BI_JSON_KEY_WORD_CACHE: u64 = 64u64
 
 /// A zeroed packed-key column.
 priv fn bi_json_word_u64() -> Vec<u64> {
-    std.Vec.filled<u64>(BI_JSON_KEY_WORD_CACHE, 0u64)
+    Vec.filled<u64>(BI_JSON_KEY_WORD_CACHE, 0u64)
 }
 
 /// A zeroed packed-key column.
 priv fn bi_json_word_u8() -> Vec<u8> {
-    std.Vec.filled<u8>(BI_JSON_KEY_WORD_CACHE, 0u8)
+    Vec.filled<u8>(BI_JSON_KEY_WORD_CACHE, 0u8)
 }
 
 /// A zeroed packed-key column.
 priv fn bi_json_word_u32() -> Vec<u32> {
-    std.Vec.filled<u32>(BI_JSON_KEY_WORD_CACHE, 0u32)
+    Vec.filled<u32>(BI_JSON_KEY_WORD_CACHE, 0u32)
 }
 
 @inline
@@ -2810,7 +2810,7 @@ priv fn bi_json_a_escape_units(mut p: BiJsonAsciiState, move units: Vec<u16>) ->
         }
         p.ok = false
         return .None
-    };
+    }
     .Some(units)
 }
 
@@ -2878,7 +2878,7 @@ priv fn bi_json_a_scan_string(mut vm: Vm, mut p: BiJsonAsciiState) -> Option<u32
             }
             if c == 0x5cu8 {
                 p.pos = stop
-                let head: Vec<u16> = std.Vec.with_capacity<u16>(stop - start + 8u64)
+                let head: Vec<u16> = Vec.with_capacity<u16>(stop - start + 8u64)
                 let hi: u64 = start
                 while hi < stop {
                     head.push(p.bytes.byte(hi).to_u16())
@@ -2920,14 +2920,14 @@ priv fn bi_json_a_scan_string(mut vm: Vm, mut p: BiJsonAsciiState) -> Option<u32
         if end == start { return .Some(ATOM_EMPTY) }
         return .Some(str_alloc_from_ascii_bytes(mut vm.strs, p.bytes.view_range(start, end)))
     }
-    let units: Vec<u16> = std.Vec.with_capacity<u16>(p.pos - start + 8u64)
+    let units: Vec<u16> = Vec.with_capacity<u16>(p.pos - start + 8u64)
     let i: u64 = start
     while i < p.pos {
         units.push(p.bytes.byte(i).to_u16())
         i = i + 1u64
     }
     let decoded: Option<Vec<u16>> = bi_json_a_escape_units(mut p, units)
-    let ready: Vec<u16> = match decoded { .Some(v) => v, .None => return .None };
+    let ready: Vec<u16> = match decoded { .Some(v) => v, .None => return .None }
     .Some(bi_str_from_units(mut vm, ready))
 }
 
@@ -3050,14 +3050,14 @@ priv fn bi_json_a_scan_key(mut vm: Vm, mut p: BiJsonAsciiState) -> Option<u32> {
         p.key_ids[slot] = id
         return .Some(id)
     }
-    let units: Vec<u16> = std.Vec.with_capacity<u16>(p.pos - start + 8u64)
+    let units: Vec<u16> = Vec.with_capacity<u16>(p.pos - start + 8u64)
     let i: u64 = start
     while i < p.pos {
         units.push(p.bytes.byte(i).to_u16())
         i = i + 1u64
     }
     let decoded: Option<Vec<u16>> = bi_json_a_escape_units(mut p, units)
-    let ready: Vec<u16> = match decoded { .Some(v) => v, .None => return .None };
+    let ready: Vec<u16> = match decoded { .Some(v) => v, .None => return .None }
     .Some(bi_str_intern_units(mut vm, ready))
 }
 
@@ -3187,7 +3187,7 @@ priv fn bi_json_a_parse_number(mut p: BiJsonAsciiState) -> Option<Slot> {
             p.pos = start
             return .Some(SLOT_UNDEF)
         },
-    };
+    }
     .Some(val_num(x))
 }
 
@@ -3248,7 +3248,7 @@ priv fn bi_json_a_parse_value(mut vm: Vm, mut p: BiJsonAsciiState) -> Option<Slo
     if c == 0x2du8 || (c >= 0x30u8 && c <= 0x39u8) {
         return bi_json_a_parse_number(mut p)
     }
-    p.ok = false;
+    p.ok = false
     .None
 }
 
@@ -3338,7 +3338,7 @@ priv fn bi_json_a_parse_object(mut vm: Vm, mut p: BiJsonAsciiState) -> Option<Sl
         }
         p.ok = false
         return .None
-    };
+    }
     .None
 }
 
@@ -3381,7 +3381,7 @@ priv fn bi_json_a_parse_array(mut vm: Vm, mut p: BiJsonAsciiState) -> Option<Slo
         }
         p.ok = false
         return .None
-    };
+    }
     .None
 }
 
@@ -3411,7 +3411,7 @@ priv fn bi_json_a_parse_document(mut vm: Vm, move bytes: std.bytes.Bytes, raise:
     if raise {
         let full_text: str = std.text.from_utf8_lossy(st.bytes.view_of())
         vm_throw_syntax(mut vm, bi_json_ref_error(full_text))
-    };
+    }
     .None
 }
 /// Parses the text of StrId id; raise selects whether invalid JSON throws.
@@ -3564,7 +3564,7 @@ priv fn bi_json_snap_parse(mut vm: Vm, text_id: u32, mut snaps: Vec<BiJsonSnap>)
     if res is .Some(pair) {
         while pos < units.len() && bi_json_u_ws(units[pos]) { pos += 1u64 }
         if pos == units.len() { return .Some(pair) }
-    };
+    }
     .None
 }
 
@@ -3692,7 +3692,7 @@ priv fn bi_json_snap_val(mut vm: Vm, u: Vec<u16>, mut pos: u64, depth: u32, mut 
     while si < pos { slice_u.push(u[si]); si += 1u64 }
     let src_id: u32 = str_alloc_utf16(mut vm.strs, slice_u)
     let sidx: i32 = snaps.len().to_i32()
-    snaps.push(BiJsonSnap { raw_val: prim, source_sid: src_id, is_array: false, child_keys: [], child_snaps: [] });
+    snaps.push(BiJsonSnap { raw_val: prim, source_sid: src_id, is_array: false, child_keys: [], child_snaps: [] })
     .Some((prim, sidx))
 }
 
@@ -3736,7 +3736,7 @@ priv fn bi_json_snap_str(mut vm: Vm, u: Vec<u16>, mut pos: u64) -> Option<u32> {
         } else {
             out.push(ch)
         }
-    };
+    }
     .None
 }
 
@@ -4046,7 +4046,7 @@ priv fn bi_json_ascii_first_escape(s: str, from: u64, to: u64) -> i64 {
         let b: u8 = s.byte(i)
         if b < 0x20u8 || b == 0x22u8 || b == 0x5cu8 { return i.to_i64() }
         i = i + 1u64
-    };
+    }
     -1i64
 }
 
@@ -4190,7 +4190,7 @@ priv fn bi_json_quote(mut out: std.bytes.Bytes, tbl: StrTable, id: u32) -> bool 
 
 /// The keys a JSON walk writes: an Error's name and message first, then its own enumerable keys.
 priv fn bi_json_obj_keys(mut vm: Vm, id: u32) -> Vec<u32> {
-    let out: Vec<u32> = std.Vec.new<u32>()
+    let out: Vec<u32> = Vec.new<u32>()
     if id.to_u64() >= vm.heap.objs.len() { return out }
     let is_err: bool = vm.heap.objs[id.to_u64()].kind == KIND_ERROR
     if is_err {
@@ -4252,7 +4252,7 @@ priv fn bi_json_prepare_value(mut vm: Vm, mut st: BiJsonEmitState, holder: Slot,
     }
     if val_is_undef(cur) { return .Some(SLOT_UNDEF) }
     if val_is_uninit(cur) { return .Some(SLOT_UNDEF) }
-    if val_is_obj(cur) && ops_is_callable(vm, cur) { return .Some(SLOT_UNDEF) };
+    if val_is_obj(cur) && ops_is_callable(vm, cur) { return .Some(SLOT_UNDEF) }
     .Some(cur)
 }
 
@@ -4310,7 +4310,7 @@ priv fn bi_json_resolve_member(mut vm: Vm, mut st: BiJsonEmitState, v: Slot, key
         let payload: u32 = vm.heap.objs[id.to_u64()].payload
         return bi_json_resolve_member(mut vm, mut st, vm.heap.boxed_prims[payload.to_u64()], key)
     }
-    if ops_is_callable(vm, v) { return .Some(SLOT_UNDEF) };
+    if ops_is_callable(vm, v) { return .Some(SLOT_UNDEF) }
     .Some(v)
 }
 
@@ -4476,7 +4476,7 @@ priv fn bi_json_write(mut vm: Vm, mut st: BiJsonEmitState, value: Slot, depth: u
     }
     if !first { bi_json_newline(mut st, depth) }
     st.out.push_byte(0x7du8)
-    st.ancestors.truncate(last - 1u64);
+    st.ancestors.truncate(last - 1u64)
     .Some(true)
 }
 
@@ -4521,7 +4521,7 @@ priv fn bi_json_pack_key_prefix(xs: [u8]) -> (u64, u8) {
         sh = sh + 8u64
         j = j + 1u64
     }
-    word = word | (0x22u64 << sh) | (0x3au64 << (sh + 8u64));
+    word = word | (0x22u64 << sh) | (0x3au64 << (sh + 8u64))
     (word, (klen + 3u64).to_u8())
 }
 
@@ -4780,7 +4780,7 @@ priv fn bi_json_write_fast(mut vm: Vm, mut st: BiJsonEmitState, value: Slot, dep
 /// member can be written straight off the heap, the shared one otherwise.
 priv fn bi_json_write_any(mut vm: Vm, mut st: BiJsonEmitState, value: Slot, depth: u32) -> Option<bool> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !st.fast_mode { return bi_json_write(mut vm, mut st, value, depth) }
-    if !bi_json_write_fast(mut vm, mut st, value, depth) { return .None };
+    if !bi_json_write_fast(mut vm, mut st, value, depth) { return .None }
     .Some(true)
 }
 
@@ -4808,21 +4808,21 @@ priv fn bi_json_stringify_value(mut vm: Vm, val: Slot, replacer: Slot, has_repla
     // replacer or a gap keeps the small buffer and an empty cache, which the writer never probes.
     let out_cap: u64 = if fast_mode { 4096u64 } else { 512u64 }
     let clean: Vec<u32> = if fast_mode {
-        std.Vec.filled<u32>(BI_JSON_CLEAN_KEY_SLOTS, BI_JSON_CLEAN_KEY_EMPTY)
+        Vec.filled<u32>(BI_JSON_CLEAN_KEY_SLOTS, BI_JSON_CLEAN_KEY_EMPTY)
     } else {
-        std.Vec.new<u32>()
+        Vec.new<u32>()
     }
     // The packed words start at zero, which no key can be: a one-byte key packs its quote into the
     // low byte, and a zero length marks "id cached, text not packed".
     let clean_words: Vec<u64> = if fast_mode {
-        std.Vec.filled<u64>(BI_JSON_CLEAN_KEY_SLOTS, 0u64)
+        Vec.filled<u64>(BI_JSON_CLEAN_KEY_SLOTS, 0u64)
     } else {
-        std.Vec.new<u64>()
+        Vec.new<u64>()
     }
     let clean_lens: Vec<u8> = if fast_mode {
-        std.Vec.filled<u8>(BI_JSON_CLEAN_KEY_SLOTS, 0u8)
+        Vec.filled<u8>(BI_JSON_CLEAN_KEY_SLOTS, 0u8)
     } else {
-        std.Vec.new<u8>()
+        Vec.new<u8>()
     }
     let st: BiJsonEmitState = BiJsonEmitState {
         out: std.bytes.Bytes.with_capacity(out_cap),
@@ -4831,7 +4831,7 @@ priv fn bi_json_stringify_value(mut vm: Vm, val: Slot, replacer: Slot, has_repla
         has_replacer: has_replacer,
         props: props.clone(),
         has_props: has_props,
-        ancestors: std.Vec.new<u32>(),
+        ancestors: Vec.new<u32>(),
         max_depth: if has_replacer || has_props { if max_depth > 100u32 { max_depth } else { 100u32 } } else { max_depth },
         walk_depth: if max_depth > 100u32 { max_depth } else { 100u32 },
         raise: raise,
@@ -4868,22 +4868,22 @@ priv fn bi_json_stringify_value(mut vm: Vm, val: Slot, replacer: Slot, has_repla
     if !bi_str_charge(mut vm, len) { return .None }
     if st.has_non_ascii {
         return .Some(str_alloc(mut vm.strs, std.text.from_utf8_lossy(st.out.view_of())))
-    };
+    }
     .Some(str_alloc_adopt_ascii_bytes(mut vm.strs, move st.out))
 }
 
 /// JSON.stringify(value, replacer, space): the public serializer with the default policy.
 priv fn bi_json_stringify_slot(mut vm: Vm, val: Slot, max_depth: u32) -> Option<str> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    let props: Vec<u32> = std.Vec.new<u32>()
+    let props: Vec<u32> = Vec.new<u32>()
     let gap: str = ""
     let made: Option<u32> = bi_json_stringify_value(mut vm, val, SLOT_UNDEF, false, props, false, gap, max_depth, false)
-    let id: u32 = match made { .Some(v) => v, .None => return .None };
+    let id: u32 = match made { .Some(v) => v, .None => return .None }
     .Some(str_get_utf8(vm.strs, id))
 }
 
 /// The property list of an array replacer: string and number entries, first occurrence kept.
 priv fn bi_json_property_list(mut vm: Vm, replacer: Slot) -> Vec<u32> {
-    let out: Vec<u32> = std.Vec.new<u32>()
+    let out: Vec<u32> = Vec.new<u32>()
     if !val_is_obj(replacer) { return out }
     let id: u32 = val_as_id(replacer)
     let n: u64 = bi_str_array_len(vm, id)
@@ -5021,7 +5021,7 @@ priv fn bi_json_m_stringify(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host
     }
     let has_replacer: bool = prom_supported_callback(vm, replacer)
     let has_props: bool = !has_replacer && bi_str_is_array(vm, replacer)
-    let props: Vec<u32> = if has_props { bi_json_property_list(mut vm, replacer) } else { std.Vec.new<u32>() }
+    let props: Vec<u32> = if has_props { bi_json_property_list(mut vm, replacer) } else { Vec.new<u32>() }
     let gap: str = bi_json_space_gap(mut vm, space)
     let max_depth: u32 = vm.limits.max_value_depth
     let text_opt: Option<u32> = bi_json_stringify_value(mut vm, val, replacer, has_replacer, props, has_props, gap, max_depth, true)

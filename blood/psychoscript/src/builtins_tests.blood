@@ -1,4 +1,4 @@
-/// `tests_builtins.blood`: end-to-end checks of the ECMAScript built-in library. Each test drives
+/// `builtins_tests.blood`: end-to-end checks of the ECMAScript built-in library. Each test drives
 /// real JavaScript through `rt_new` / `rt_eval` and asserts on the completion value's JSON text,
 /// the captured console lines, or the diagnostic of a rejected run.
 namespace ps

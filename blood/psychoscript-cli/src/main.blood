@@ -422,7 +422,7 @@ priv fn cli_read(path: str) -> Option<str> needs { std.sys.Fs } {
     } catch {
         std.sys.IoError { .. } => return .None,
         std.Malformed { .. } => return .None,
-    };
+    }
     .Some(text)
 }
 

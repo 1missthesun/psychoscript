@@ -1,7 +1,7 @@
 /// The host-facing runtime, the persistent session, portable snapshots, the native bench
 /// `tools` namespace, and the C11 ABI entry points, all exercised as Blood values.
 ///
-/// The VM's own semantics are covered by `tests_vm.blood`; every case here runs through
+/// The VM's own semantics are covered by `vm_tests.blood`; every case here runs through
 /// `PsRuntime` or a `ps_*` entry point, so each asserts what a host would actually observe:
 /// the JSON envelope, the diagnostic kind, the measured heap, the snapshot bytes, and the
 /// negative codes that keep a C caller from trapping.

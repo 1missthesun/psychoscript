@@ -1,6 +1,6 @@
-//! The C11 ABI of `libpsychoscript_blood`: the 22 `ps_*` entry points and the host callbacks
-//! the Blood runtime calls back into, exactly as `blood/psychoscript/src/abi.blood` exports them
-//! (see `blood/ARCHITECTURE.md`, Wave 4 Section 4).
+//! The C11 ABI of `libpsychoscript_blood`: the 34 `ps_*` entry points and the host callbacks
+//! the Blood runtime calls back into, exactly as `blood/psychoscript/ffi/src/abi.blood` exports
+//! them (see `blood/ARCHITECTURE.md`).
 //!
 //! Every text argument is a UTF-8 pointer and length pair (a Blood `[u8]` lowers to `(const uint8_t
 //! *, size_t)`, a `mut` one to `(uint8_t *, size_t)`). A function that writes into an output

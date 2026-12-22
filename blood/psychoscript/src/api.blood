@@ -80,13 +80,13 @@ pub fn ps.num(value: f64) -> ps.Value {
 }
 
 pub fn ps.labeled(move value: ps.Value, move labels: ps.Labels) -> ps.Value {
-    match value {
+    match move value {
         ps.Value.Labeled { value: inner, labels: own, parts } => ps.Value.Labeled {
-            value: inner.clone(),
+            value: move inner,
             labels: ps.Labels.union(own, labels),
-            parts: parts.clone(),
+            parts: move parts,
         },
-        other => ps.Value.Labeled { value: other.clone(), labels: labels, parts: [] },
+        other => ps.Value.Labeled { value: move other, labels: move labels, parts: [] },
     }
 }
 
@@ -771,7 +771,7 @@ priv fn api_value_to_slot_rec(mut vm: Vm, v: ps.Value, origin_label: str, depth:
             let aid: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
             let p: u64 = vm.heap.objs[aid.to_u64()].payload.to_u64()
             for i in 0..items.len() {
-                let elem: Slot = api_value_to_slot_rec(mut vm, items[i].clone(), origin_label, depth + 1u32)
+                let elem: Slot = api_value_to_slot_rec(mut vm, items[i], origin_label, depth + 1u32)
                 if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
                 vm.heap.arrays[p].push(elem)
             }
@@ -783,7 +783,7 @@ priv fn api_value_to_slot_rec(mut vm: Vm, v: ps.Value, origin_label: str, depth:
             let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
             for i in 0..n {
                 let k: u32 = match vm_intern_key(mut vm, keys[i]) { .Some(kid) => kid, .None => return SLOT_UNDEF }
-                let vv: Slot = api_value_to_slot_rec(mut vm, values[i].clone(), origin_label, depth + 1u32)
+                let vv: Slot = api_value_to_slot_rec(mut vm, values[i], origin_label, depth + 1u32)
                 if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
                 obj_define_prop(mut vm.heap, oid, k, false, vv, PROP_DEFAULT)
             }
@@ -794,9 +794,9 @@ priv fn api_value_to_slot_rec(mut vm: Vm, v: ps.Value, origin_label: str, depth:
             let mp: u64 = vm.heap.objs[mid.to_u64()].payload.to_u64()
             let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
             for i in 0..n {
-                let kv: Slot = api_value_to_slot_rec(mut vm, keys[i].clone(), origin_label, depth + 1u32)
+                let kv: Slot = api_value_to_slot_rec(mut vm, keys[i], origin_label, depth + 1u32)
                 if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
-                let vv: Slot = api_value_to_slot_rec(mut vm, values[i].clone(), origin_label, depth + 1u32)
+                let vv: Slot = api_value_to_slot_rec(mut vm, values[i], origin_label, depth + 1u32)
                 if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
                 omap_set_bigints(mut vm.heap.maps[mp], vm.strs, vm.heap.bigints, kv, vv)
             }
@@ -806,7 +806,7 @@ priv fn api_value_to_slot_rec(mut vm: Vm, v: ps.Value, origin_label: str, depth:
             let sid: u32 = heap_alloc_set(mut vm.heap, vm.protos.set_proto.to_i32())
             let sp: u64 = vm.heap.objs[sid.to_u64()].payload.to_u64()
             for i in 0..items.len() {
-                let kv: Slot = api_value_to_slot_rec(mut vm, items[i].clone(), origin_label, depth + 1u32)
+                let kv: Slot = api_value_to_slot_rec(mut vm, items[i], origin_label, depth + 1u32)
                 if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
                 omap_set_bigints(mut vm.heap.maps[sp], vm.strs, vm.heap.bigints, kv, SLOT_TRUE)
             }

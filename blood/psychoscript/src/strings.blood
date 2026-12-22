@@ -148,18 +148,18 @@ priv struct StrTable {
 /// The table with all `ATOM_BASE_COUNT` atoms interned as ids `0..52`.
 priv fn str_table_new() -> StrTable {
     let tbl: StrTable = StrTable {
-        entries: std.Vec.new<StrEntry>(),
+        entries: Vec.new<StrEntry>(),
         intern: std.Map.new<str, u32>(),
-        free_ids: std.Vec.new<u32>(),
+        free_ids: Vec.new<u32>(),
         base_count: 0u32,
-        grow_refs: std.Vec.new<StrGrowRef>(),
-        grow_bufs: std.Vec.new<std.bytes.Bytes>(),
-        grow_free: std.Vec.new<u32>(),
+        grow_refs: Vec.new<StrGrowRef>(),
+        grow_bufs: Vec.new<std.bytes.Bytes>(),
+        grow_free: Vec.new<u32>(),
         arena_id: STR_NO_GROW,
-        ascii_chars: std.Vec.filled<u32>(128u64, STR_NO_GROW),
+        ascii_chars: Vec.filled<u32>(128u64, STR_NO_GROW),
         grow_allocs_since_gc: 0u32,
-        ci_tag: std.Vec.new<u64>(),
-        ci_id: std.Vec.new<u32>(),
+        ci_tag: Vec.new<u64>(),
+        ci_id: Vec.new<u32>(),
         sole_grow_id: STR_NO_GROW,
     }
     str_seed_atoms(mut tbl)
@@ -168,7 +168,7 @@ priv fn str_table_new() -> StrTable {
 
 /// The entry for `text`, without a key in `intern`.
 priv fn str_push_atom(mut tbl: StrTable, text: str) -> u32 {
-    str_push_entry(mut tbl, text.clone(), std.Vec.new<u16>(), true, false, 0u64)
+    str_push_entry(mut tbl, text.clone(), Vec.new<u16>(), true, false, 0u64)
 }
 
 /// Intern the atoms in id order, so `ATOM_*` names the id it is defined as.
@@ -254,7 +254,7 @@ priv fn str_intern_id(mut tbl: StrTable, id: u32) -> u32 {
     // the entry takes its text back into `utf8` before it becomes a key.
     if str_grow_buf(tbl, id) != STR_NO_GROW {
         tbl.entries[id].utf8 = text.clone()
-        tbl.entries[id].utf16 = std.Vec.new<u16>()
+        tbl.entries[id].utf16 = Vec.new<u16>()
         tbl.grow_refs[at] = str_no_grow_ref()
     }
     tbl.intern.insert(text, id)
@@ -353,9 +353,9 @@ priv fn str_alloc_flat_ascii(mut tbl: StrTable, s: str) -> u32 {
     let d: [u8] = s
     if std.bytes.is_ascii(d) {
         if s.len() > MAX_STRING_LEN {
-            return str_push_entry(mut tbl, str_clamp_utf8(s), std.Vec.new<u16>(), true, false, 0u64)
+            return str_push_entry(mut tbl, str_clamp_utf8(s), Vec.new<u16>(), true, false, 0u64)
         }
-        return str_push_entry(mut tbl, s.clone(), std.Vec.new<u16>(), true, false, 0u64)
+        return str_push_entry(mut tbl, s.clone(), Vec.new<u16>(), true, false, 0u64)
     }
     str_pack_units(mut tbl, str_utf8_to_utf16_limited(s, MAX_STRING_LEN))
 }
@@ -485,9 +485,9 @@ priv fn str_slice_utf16(mut tbl: StrTable, id: u32, start: u64, end: u64) -> u32
         // and no length scan, hash or UTF-16 pass.
         let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(to - from)
         out.push_str_range(tbl.entries[id].utf8, from, to - from)
-        return str_push_entry(mut tbl, std.text.from_utf8_lossy(out), std.Vec.new<u16>(), true, false, 0u64)
+        return str_push_entry(mut tbl, std.text.from_utf8_lossy(out), Vec.new<u16>(), true, false, 0u64)
     }
-    let units: Vec<u16> = std.Vec.with_capacity<u16>(to - from)
+    let units: Vec<u16> = Vec.with_capacity<u16>(to - from)
     for i: u64 in from..to { units.push(str_unit(tbl, id, i)) }
     str_alloc_utf16(mut tbl, move units)
 }
@@ -807,7 +807,7 @@ priv fn str_gc_sweep_release(mut tbl: StrTable, id: u32) -> bool {
     tbl.entries[at].interned = false
     tbl.entries[at].alive = false
     tbl.entries[at].utf8 = ""
-    tbl.entries[at].utf16 = std.Vec.new<u16>()
+    tbl.entries[at].utf16 = Vec.new<u16>()
     tbl.free_ids.push(id)
     was_grow
 }
@@ -952,21 +952,21 @@ priv fn str_hash_cache(mut tbl: StrTable, id: u32) -> u64 {
 /// Every code unit of `id`, as a fresh `Vec`.
 priv fn str_to_utf16(tbl: StrTable, id: u32) -> Vec<u16> {
     let n: u64 = str_len_utf16(tbl, id)
-    if !str_entry_ok(tbl, id) { return std.Vec.new<u16>() }
+    if !str_entry_ok(tbl, id) { return Vec.new<u16>() }
     if str_grow_buf(tbl, id) != STR_NO_GROW {
-        let units: Vec<u16> = std.Vec.with_capacity<u16>(n)
+        let units: Vec<u16> = Vec.with_capacity<u16>(n)
         str_append_entry_units(tbl, id, mut units)
         return units
     }
     if !tbl.entries[id].is_ascii { return tbl.entries[id].utf16.clone() }
-    let units: Vec<u16> = std.Vec.with_capacity<u16>(n)
+    let units: Vec<u16> = Vec.with_capacity<u16>(n)
     for i: u64 in 0..n { units.push(str_unit(tbl, id, i)) }
     units
 }
 
 /// Whether `id` has no unpaired surrogate, so its UTF-8 spelling loses nothing.
 priv fn str_is_well_formed(tbl: StrTable, id: u32) -> bool {
-    if !str_entry_ok(tbl, id) { return true };
+    if !str_entry_ok(tbl, id) { return true }
     !tbl.entries[id].has_lone_surrogates
 }
 
@@ -1137,8 +1137,8 @@ priv fn str_concat_str_i64(mut tbl: StrTable, a: u32, n: i64) -> u32 {
                         let plen: u64 = tbl.grow_bufs[ag].len() - base
                         let nid: u32 = str_push_grow_fast(mut tbl, ar, base.to_u32(), plen.to_u32())
                         if tbl.ci_tag.len() == 0u64 {
-                            tbl.ci_tag = std.Vec.filled<u64>(8192u64, 0u64)
-                            tbl.ci_id = std.Vec.filled<u32>(8192u64, STR_NO_GROW)
+                            tbl.ci_tag = Vec.filled<u64>(8192u64, 0u64)
+                            tbl.ci_id = Vec.filled<u32>(8192u64, STR_NO_GROW)
                         }
                         tbl.ci_tag[slot] = tag
                         tbl.ci_id[slot] = nid
@@ -1215,7 +1215,7 @@ priv fn str_index_of(tbl: StrTable, hay: u32, needle: u32, from: u64) -> i64 {
             return i.to_i64()
         }
         i = i + 1u64
-    };
+    }
     -1i64
 }
 
@@ -1258,7 +1258,7 @@ priv fn str_last_index_of(tbl: StrTable, hay: u32, needle: u32, from: u64) -> i6
         }
         if i == 0u64 { break }
         i = i - 1u64
-    };
+    }
     -1i64
 }
 
@@ -1272,7 +1272,7 @@ priv fn str_last_index_of(tbl: StrTable, hay: u32, needle: u32, from: u64) -> i6
 @inline
 priv fn str_from_ascii_byte(mut tbl: StrTable, b: u8) -> u32 {
     if b >= 0x80u8 {
-        let units: Vec<u16> = std.Vec.with_capacity<u16>(1u64)
+        let units: Vec<u16> = Vec.with_capacity<u16>(1u64)
         units.push(b.to_u16())
         return str_alloc_utf16(mut tbl, move units)
     }
@@ -1461,7 +1461,7 @@ priv fn str_alloc_from_ascii_bytes(mut tbl: StrTable, xs: [u8]) -> u32 {
         str_grow_tick(mut tbl)
         return str_push_grow(mut tbl, g, 0u32, xs.len().to_u32())
     }
-    str_push_entry(mut tbl, std.text.from_utf8_lossy(xs), std.Vec.new<u16>(), true, false, 0u64)
+    str_push_entry(mut tbl, std.text.from_utf8_lossy(xs), Vec.new<u16>(), true, false, 0u64)
 }
 
 /// Adopts an already-validated clean ASCII `Bytes` buffer straight into the string table with
@@ -1521,7 +1521,7 @@ priv fn str_join_dense_ascii(mut tbl: StrTable, elems: Vec<Slot>, sep: u32, has_
             }
         }
         wi += 1u64
-    };
+    }
     .Some(str_alloc_adopt_ascii_bytes(mut tbl, move exact))
 }
 
@@ -1621,7 +1621,7 @@ priv fn str_unit(tbl: StrTable, id: u32, idx: u64) -> u16 {
 priv fn str_blank_entry() -> StrEntry {
     StrEntry {
         utf8: "",
-        utf16: std.Vec.new<u16>(),
+        utf16: Vec.new<u16>(),
         is_ascii: true,
         has_lone_surrogates: false,
         hash: STR_HASH_OFFSET,
@@ -1703,7 +1703,7 @@ priv fn str_push_grow_fast(mut tbl: StrTable, buf_id: u32, off: u32, len: u32) -
     if tbl.free_ids.is_empty() && tbl.grow_refs.len() == tbl.entries.len() {
         tbl.entries.push(StrEntry {
             utf8: "",
-            utf16: std.Vec.new<u16>(),
+            utf16: Vec.new<u16>(),
             is_ascii: true,
             has_lone_surrogates: false,
             hash: 0u64,
@@ -1717,7 +1717,7 @@ priv fn str_push_grow_fast(mut tbl: StrTable, buf_id: u32, off: u32, len: u32) -
     let at: u64 = id.to_u64()
     // A recycled slot is empty already: only a stale one pays to have its text cleared.
     if tbl.entries[id].utf8.len() > 0u64 { tbl.entries[id].utf8 = "" }
-    if !tbl.entries[id].utf16.is_empty() { tbl.entries[id].utf16 = std.Vec.new<u16>() }
+    if !tbl.entries[id].utf16.is_empty() { tbl.entries[id].utf16 = Vec.new<u16>() }
     tbl.entries[id].is_ascii = true
     tbl.entries[id].has_lone_surrogates = false
     tbl.entries[id].hash = 0u64
@@ -1739,7 +1739,7 @@ priv fn str_push_grow(mut tbl: StrTable, buf_id: u32, off: u32, len: u32) -> u32
 priv fn str_pack_units(mut tbl: StrTable, move units: Vec<u16>) -> u32 {
     if str_units_all_ascii(units) {
         let text: str = str_utf16_to_utf8_lossy(units)
-        return str_push_entry(mut tbl, text, std.Vec.new<u16>(), true, false, 0u64)
+        return str_push_entry(mut tbl, text, Vec.new<u16>(), true, false, 0u64)
     }
     let lone: bool = str_units_have_lone_surrogate(units)
     let text: str = str_utf16_to_utf8_lossy(units)
@@ -1765,7 +1765,7 @@ priv fn str_units_keep(units: Vec<u16>) -> u64 {
 
 /// A fresh `Vec` of the first `keep` units of `units`.
 priv fn str_units_prefix(units: Vec<u16>, keep: u64) -> Vec<u16> {
-    let out: Vec<u16> = std.Vec.with_capacity<u16>(keep)
+    let out: Vec<u16> = Vec.with_capacity<u16>(keep)
     for i: u64 in 0..keep { out.push(units[i]) }
     out
 }
@@ -1841,7 +1841,7 @@ priv fn str_push_scalar(mut out: Vec<u8>, cp: u32) {
 /// one scalar for each pair.
 @overflow(wrap)
 priv fn str_encode_units(units: Vec<u16>) -> Vec<u8> {
-    let out: Vec<u8> = std.Vec.with_capacity<u8>(units.len() + 4u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(units.len() + 4u64)
     let n: u64 = units.len()
     let i: u64 = 0
     while i < n {
@@ -1864,7 +1864,7 @@ priv fn str_encode_units(units: Vec<u16>) -> Vec<u8> {
 
 /// Every code unit of `a` followed by every code unit of `b`, in one buffer sized for both.
 priv fn str_units_concat(tbl: StrTable, a: u32, b: u32, total: u64) -> Vec<u16> {
-    let units: Vec<u16> = std.Vec.with_capacity<u16>(total)
+    let units: Vec<u16> = Vec.with_capacity<u16>(total)
     str_append_entry_units(tbl, a, mut units)
     str_append_entry_units(tbl, b, mut units)
     units
@@ -1947,7 +1947,7 @@ priv fn str_utf8_scalar(s: str, i: u64) -> (u32, u64) {
         let w: u32 = v | ((b2 & 0x3fu32) << 6u32) | (b3 & 0x3fu32)
         if w < 0x10000u32 || w > 0x10ffffu32 { return (0xfffdu32, 4u64) }
         return (w, 4u64)
-    };
+    }
     (0xfffdu32, 1u64)
 }
 
@@ -1959,7 +1959,7 @@ priv fn str_is_surrogate_cp(cp: u32) -> bool {
 /// Every code unit of `s`, stopping before the units that would pass `max`.
 priv fn str_utf8_to_utf16_limited(s: str, max: u64) -> Vec<u16> {
     let cap: u64 = if s.len() < max { s.len() } else { max }
-    let out: Vec<u16> = std.Vec.with_capacity<u16>(cap)
+    let out: Vec<u16> = Vec.with_capacity<u16>(cap)
     let i: u64 = 0
     while i < s.len() {
         let (cp, width): (u32, u64) = str_utf8_scalar(s, i)
@@ -2030,7 +2030,7 @@ test "ascii text stores no utf16 copy" {
 
 test "an astral pair is one code point" {
     let tbl: StrTable = str_table_new()
-    let units: Vec<u16> = std.Vec.with_capacity<u16>(2u64)
+    let units: Vec<u16> = Vec.with_capacity<u16>(2u64)
     units.push(0xd83du16)
     units.push(0xde00u16)
     let id: u32 = str_alloc_utf16(mut tbl, move units)
@@ -2045,7 +2045,7 @@ test "an astral pair is one code point" {
 
 test "a lone surrogate is lossy and repairable" {
     let tbl: StrTable = str_table_new()
-    let units: Vec<u16> = std.Vec.with_capacity<u16>(2u64)
+    let units: Vec<u16> = Vec.with_capacity<u16>(2u64)
     units.push(0xd800u16)
     units.push(0x41u16)
     let id: u32 = str_alloc_utf16(mut tbl, move units)
@@ -2060,7 +2060,7 @@ test "a lone surrogate is lossy and repairable" {
 
 test "a bmp scalar keeps its exact unit" {
     let tbl: StrTable = str_table_new()
-    let units: Vec<u16> = std.Vec.with_capacity<u16>(1u64)
+    let units: Vec<u16> = Vec.with_capacity<u16>(1u64)
     units.push(0xe9u16)
     let id: u32 = str_alloc_utf16(mut tbl, move units)
     assert !tbl.entries[id].is_ascii
@@ -2197,7 +2197,7 @@ test "one ascii byte strings are cached" {
     assert str_from_u32(mut tbl, 7u32) == seven
     let literal: u32 = str_intern(mut tbl, "a")
     assert literal == a
-    let raw: Vec<u8> = std.Vec.with_capacity<u8>(3u64)
+    let raw: Vec<u8> = Vec.with_capacity<u8>(3u64)
     raw.push(99u8)
     raw.push(97u8)
     raw.push(116u8)

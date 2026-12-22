@@ -7,7 +7,7 @@ namespace ps.ffi
 // Thread-safe mock ps.Host and ps.Secrets layers for testing
 // ---------------------------------------------------------------------------
 
-struct TthHostLog {
+priv struct TthHostLog {
     calls: Vec<str>
     decisions: Vec<ps.Decision>
     derivations: Vec<ps.Derivation>
@@ -31,7 +31,7 @@ priv fn tth_log_new() -> TthHostLog {
     }
 }
 
-service TthMockCtrl {
+priv service TthMockCtrl {
     fn reset()
     fn set_decide_mode(mode: u8)
     fn set_derive_mode(mode: u8)
@@ -51,7 +51,7 @@ service TthMockCtrl {
     fn fetches_snapshot() -> Vec<ps.FetchRequest>
 }
 
-layer TthMockCtrlMem: TthMockCtrl {
+priv layer TthMockCtrlMem: TthMockCtrl {
     let state: std.sync.Shared<std.sync.Mutex<TthHostLog>> =
         std.sync.Shared.new_mutex<TthHostLog>(tth_log_new())
 
@@ -132,7 +132,7 @@ layer TthMockCtrlMem: TthMockCtrl {
     }
 }
 
-layer TthMockHost: ps.Host needs { TthMockCtrl } {
+priv layer TthMockHost: ps.Host needs { TthMockCtrl } {
     fn call(name: str, args: Vec<ps.Value>) -> ps.Return {
         TthMockCtrl.record_call(name)
         if name == "__h_echo" {
@@ -373,13 +373,13 @@ return { at, makeStrict, checkInPrelude, boomFromPrelude };
 // Mock host-owned ps.Secrets layer (Thermite handle format `__sTEST_<n>[j...]__`)
 // ---------------------------------------------------------------------------
 
-struct TthSecretsState {
+priv struct TthSecretsState {
     values: Vec<Vec<u8>>
     split_calls: u64
     seal_calls: u64
 }
 
-service TthSecretsCtrl {
+priv service TthSecretsCtrl {
     fn reset()
     fn preseed(bytes: Vec<u8>) -> str
     fn split_count() -> u64
@@ -389,7 +389,7 @@ service TthSecretsCtrl {
     fn seal_impl(bytes: Vec<u8>) -> str
 }
 
-layer TthSecretsCtrlMem: TthSecretsCtrl {
+priv layer TthSecretsCtrlMem: TthSecretsCtrl {
     let st: std.sync.Shared<std.sync.Mutex<TthSecretsState>> =
         std.sync.Shared.new_mutex<TthSecretsState>(TthSecretsState { values: [], split_calls: 0u64, seal_calls: 0u64 })
 
@@ -475,7 +475,7 @@ layer TthSecretsCtrlMem: TthSecretsCtrl {
     }
 }
 
-layer TthMockSecrets: ps.Secrets needs { TthSecretsCtrl } {
+priv layer TthMockSecrets: ps.Secrets needs { TthSecretsCtrl } {
     fn split(data: Vec<u8>) -> Option<Vec<ps.Piece>> { TthSecretsCtrl.split_impl(data) }
     fn seal(bytes: Vec<u8>) -> str { TthSecretsCtrl.seal_impl(bytes) }
 }
@@ -1050,8 +1050,7 @@ test "thermite: shareable ps.PsHostAbi runs ps.run and ps.rt_eval concurrently o
         let sum_b: u64 = 0u64
         scope {
             let t1 = fork {
-                // Pure script uses ps.run_pure (worker-shareable on Blood 0.0.2; full OS-pipe ps.run
-                // across fork is enabled by anomalyco/blood-private#354).
+                // Pure script uses ps.run_pure (worker-shareable with zero OS capabilities).
                 let out: ps.Outcome = ps.run_pure(ps.run_spec_default(), ps.Script {
                     name: "worker1.js",
                     code: "let s = 0; for (let i = 1; i <= 100; i++) s += i; return s;",
@@ -2449,7 +2448,7 @@ priv layer TthWorkerEnv: std.sys.Env {
 }
 
 /// Mock worker-shareable `std.sys.Process` layer (mirrors Thermite's `WorkerProcess` in `apply_worker_host.blood`)
-/// proving `ps.run` (no stdin) ALSO compiles with zero `worker_violation` on stock Blood 0.0.4!
+/// proving `ps.run` (no stdin) also compiles with zero `worker_violation`.
 priv layer TthWorkerProcess: std.sys.Process {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
         fail std.sys.io(std.sys.IoKind.Invalid, cmd.program)
@@ -2461,7 +2460,7 @@ priv layer TthWorkerProcess: std.sys.Process {
     fn exit(_code: u8) { () }
 }
 
-test "thermite PR386: ps.run_direct runs process.exec in true parallel across fork workers on stock Blood 0.0.2" {
+test "thermite PR386: ps.run_direct runs process.exec in true parallel across fork workers" {
     provide { std.tasks.PoolTasks, ps.NoHost, TthSecretsCtrlMem, TthMockSecrets, std.sys.SystemFs, TthWorkerEnv, std.sys.Random.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Dns.Live, std.sys.SystemClock, std.sys.ProcSys } {
         let tok: str = ps.Secrets.seal(std.bytes.of_str("worker_pipe_secret"))
         let t0: u64 = std.sys.Clock.now()
@@ -2502,7 +2501,7 @@ return Number(wc.stdout.trim()) === 18 && cat.stdout === 'p:[secret]';
                 })
                 match out.result { ps.RunResult.Done { value: ps.Value.Bool { value: b } } => b, _ => false }
             }
-            // Also verify `ps.run` itself compiles with zero worker_violation inside `fork` on stock 0.0.2!
+            // Also verify `ps.run` itself compiles with zero `worker_violation` inside `fork`.
             let w4 = fork {
                 let out: ps.Outcome = ps.run(ps.run_spec_default(), ps.Script {
                     name: "w4.js",

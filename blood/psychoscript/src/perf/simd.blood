@@ -507,7 +507,7 @@ priv fn perf_simd_test_b64_is(src: [u8], url: bool, pad: bool, want: str) -> boo
 @overflow(wrap)
 priv fn perf_simd_test_swap_ok(w: u64, off: u64, n: u64) -> bool {
     let total: u64 = off + n + 5u64
-    let buf: std.Vec<u8> = std.Vec.with_capacity<u8>(total)
+    let buf: Vec<u8> = Vec.with_capacity<u8>(total)
     let k: u64 = 0u64
     while k < total {
         buf.push(perf_simd_test_pat(k))
@@ -550,7 +550,7 @@ test "perf_simd: fill_u8 writes only its range and leaves guards alone" {
         let vi: u64 = 0u64
         while vi < 4u64 {
             let val: u8 = vals[vi]
-            let buf: std.Vec<u8> = std.Vec.filled<u8>(total, 0xc3u8)
+            let buf: Vec<u8> = Vec.filled<u8>(total, 0xc3u8)
             {
                 let dst: [u8] = buf.items.slice_u8_mut(0u64, total)
                 perf_simd_fill_u8(mut dst, off, n, val)
@@ -566,7 +566,7 @@ test "perf_simd: fill_u8 writes only its range and leaves guards alone" {
         li = li + 1u64
     }
     // A request that does not fit is a no-op, never a partial write or a trap.
-    let guard: std.Vec<u8> = std.Vec.filled<u8>(32u64, 0xc3u8)
+    let guard: Vec<u8> = Vec.filled<u8>(32u64, 0xc3u8)
     {
         let dst: [u8] = guard.items.slice_u8_mut(0u64, 32u64)
         perf_simd_fill_u8(mut dst, 32u64, 32u64, 0x11u8)
@@ -592,7 +592,7 @@ test "perf_simd: fill_u32 stores little-endian words and leaves guards alone" {
         let vi: u64 = 0u64
         while vi < 3u64 {
             let val: u32 = vals[vi]
-            let buf: std.Vec<u8> = std.Vec.filled<u8>(total, 0xccu8)
+            let buf: Vec<u8> = Vec.filled<u8>(total, 0xccu8)
             {
                 let dst: [u8] = buf.items.slice_u8_mut(0u64, total)
                 perf_simd_fill_u32(mut dst, off, n, val)
@@ -618,7 +618,7 @@ test "perf_simd: fill_u32 stores little-endian words and leaves guards alone" {
     }
     // Nine elements do not fit in the 32 bytes left, and an empty or out-of-range request does
     // nothing: the buffer keeps the guard pattern in all four cases.
-    let guard: std.Vec<u8> = std.Vec.filled<u8>(40u64, 0xccu8)
+    let guard: Vec<u8> = Vec.filled<u8>(40u64, 0xccu8)
     {
         let dst: [u8] = guard.items.slice_u8_mut(0u64, 40u64)
         perf_simd_fill_u32(mut dst, 8u64, 9u64, 0x11223344u32)
@@ -638,7 +638,7 @@ test "perf_simd: hex_encode matches scalar digits for every byte and edge length
     let li: u64 = 0u64
     while li < PERF_SIMD_TEST_LENS.len() {
         let n: u64 = PERF_SIMD_TEST_LENS[li]
-        let src: std.Vec<u8> = std.Vec.with_capacity<u8>(n + 1u64)
+        let src: Vec<u8> = Vec.with_capacity<u8>(n + 1u64)
         let k: u64 = 0u64
         while k < n {
             src.push(perf_simd_test_pat(k))
@@ -659,7 +659,7 @@ test "perf_simd: hex_encode matches scalar digits for every byte and edge length
         li = li + 1u64
     }
     // Every byte value 0x00..=0xff, both nibbles, in one run.
-    let all: std.Vec<u8> = std.Vec.with_capacity<u8>(256u64)
+    let all: Vec<u8> = Vec.with_capacity<u8>(256u64)
     let b: u64 = 0u64
     while b < 256u64 {
         all.push(b.to_u8())
@@ -705,7 +705,7 @@ test "perf_simd: b64_encode matches RFC 4648 vectors and a scalar encoder for 0.
         vi = vi + 1u64
     }
     // The two digits the alphabets disagree on: 62 is '+' or '-', 63 is '/' or '_'.
-    let high: std.Vec<u8> = std.Vec.with_capacity<u8>(3u64)
+    let high: Vec<u8> = Vec.with_capacity<u8>(3u64)
     high.push(0xfbu8)
     high.push(0xffu8)
     high.push(0xbfu8)
@@ -719,12 +719,12 @@ test "perf_simd: b64_encode matches RFC 4648 vectors and a scalar encoder for 0.
     assert perf_simd_test_b64_is(triple, false, false, "+/+/")
     assert perf_simd_test_b64_is(triple, true, true, "-_-_")
     assert perf_simd_test_b64_is(triple, true, false, "-_-_")
-    let zeros: std.Vec<u8> = std.Vec.with_capacity<u8>(3u64)
+    let zeros: Vec<u8> = Vec.with_capacity<u8>(3u64)
     zeros.push(0x00u8)
     zeros.push(0x00u8)
     zeros.push(0x00u8)
     assert perf_simd_test_b64_is(zeros.items.slice_u8(0u64, 3u64), false, true, "AAAA")
-    let ones: std.Vec<u8> = std.Vec.with_capacity<u8>(3u64)
+    let ones: Vec<u8> = Vec.with_capacity<u8>(3u64)
     ones.push(0xffu8)
     ones.push(0xffu8)
     ones.push(0xffu8)
@@ -733,7 +733,7 @@ test "perf_simd: b64_encode matches RFC 4648 vectors and a scalar encoder for 0.
     // Every length 0..=67 in all four modes, against the scalar encoder.
     let n: u64 = 0u64
     while n <= 67u64 {
-        let src: std.Vec<u8> = std.Vec.with_capacity<u8>(n + 1u64)
+        let src: Vec<u8> = Vec.with_capacity<u8>(n + 1u64)
         let k: u64 = 0u64
         while k < n {
             src.push(((k * 73u64 + 5u64) & 0xffu64).to_u8())
@@ -752,7 +752,7 @@ test "perf_simd: ascii_to_u16 widens and appends, swap16/32/64 keep partial tail
     let li: u64 = 0u64
     while li < PERF_SIMD_TEST_LENS.len() {
         let n: u64 = PERF_SIMD_TEST_LENS[li]
-        let src: std.Vec<u8> = std.Vec.with_capacity<u8>(n + 1u64)
+        let src: Vec<u8> = Vec.with_capacity<u8>(n + 1u64)
         let k: u64 = 0u64
         while k < n {
             src.push(perf_simd_test_pat(k))
@@ -760,7 +760,7 @@ test "perf_simd: ascii_to_u16 widens and appends, swap16/32/64 keep partial tail
         }
         // Two sentinels, one before the run and one after it, so a widening that overwrites the
         // head or runs past the tail is caught.
-        let out: std.Vec<u16> = std.Vec.with_capacity<u16>(n + 2u64)
+        let out: Vec<u16> = Vec.with_capacity<u16>(n + 2u64)
         out.push(0xffffu16)
         perf_simd_ascii_to_u16(src.items.slice_u8(0u64, n), mut out)
         out.push(0xffffu16)
@@ -780,7 +780,7 @@ test "perf_simd: ascii_to_u16 widens and appends, swap16/32/64 keep partial tail
         li = li + 1u64
     }
     // Literal anchors: one whole word of each width, and four bytes past the last 8-byte word.
-    let word: std.Vec<u8> = std.Vec.with_capacity<u8>(4u64)
+    let word: Vec<u8> = Vec.with_capacity<u8>(4u64)
     word.push(1u8)
     word.push(2u8)
     word.push(3u8)
@@ -791,7 +791,7 @@ test "perf_simd: ascii_to_u16 widens and appends, swap16/32/64 keep partial tail
     }
     assert word.items[0u64] == 4u8 && word.items[1u64] == 3u8
     assert word.items[2u64] == 2u8 && word.items[3u64] == 1u8
-    let odd: std.Vec<u8> = std.Vec.with_capacity<u8>(3u64)
+    let odd: Vec<u8> = Vec.with_capacity<u8>(3u64)
     odd.push(1u8)
     odd.push(2u8)
     odd.push(3u8)
@@ -800,7 +800,7 @@ test "perf_simd: ascii_to_u16 widens and appends, swap16/32/64 keep partial tail
         perf_simd_swap16(mut dst, 0u64, 3u64)
     }
     assert odd.items[0u64] == 2u8 && odd.items[1u64] == 1u8 && odd.items[2u64] == 3u8
-    let eleven: std.Vec<u8> = std.Vec.with_capacity<u8>(11u64)
+    let eleven: Vec<u8> = Vec.with_capacity<u8>(11u64)
     let e: u64 = 0u64
     while e < 11u64 {
         eleven.push(e.to_u8())
