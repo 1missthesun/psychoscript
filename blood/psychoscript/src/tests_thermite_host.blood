@@ -1065,7 +1065,7 @@ return { rawBack, code: ex1.code, stdout: ex1.stdout };
 // ---------------------------------------------------------------------------
 
 test "thermite: shareable PsHostAbi runs ps.run and rt_eval concurrently on OS worker threads" {
-    provide { std.tasks.BlockingTasks, ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } {
+    provide { std.tasks.PoolTasks, ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } {
         let sum_a: u64 = 0u64
         let sum_b: u64 = 0u64
         scope {
@@ -2503,7 +2503,7 @@ priv layer TthWorkerProcess: std.sys.Process {
 }
 
 test "thermite PR386: ps.run_direct runs process.exec in true parallel across fork workers on stock Blood 0.0.2" {
-    provide { std.tasks.BlockingTasks, ps.NoHost, TthSecretsCtrlMem, TthMockSecrets, std.sys.SystemFs, TthWorkerEnv, std.sys.Random.Live, TthWorkerProcess, std.sys.SystemNet, std.sys.Dns.Live, std.sys.SystemClock, std.sys.ProcSys } {
+    provide { std.tasks.PoolTasks, ps.NoHost, TthSecretsCtrlMem, TthMockSecrets, std.sys.SystemFs, TthWorkerEnv, std.sys.Random.Live, TthWorkerProcess, std.sys.Net.Live, std.sys.Dns.Live, std.sys.SystemClock, std.sys.ProcSys } {
         let tok: str = ps.Secrets.seal(std.bytes.of_str("worker_pipe_secret"))
         let t0: u64 = std.sys.Clock.now()
         let ok_sleep1: bool = false
