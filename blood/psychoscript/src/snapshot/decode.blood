@@ -1,0 +1,3549 @@
+/// Snapshot JSON reader primitives, VM state decoder, validator, and arena placement (see `snapshot.blood`).
+namespace ps
+
+// -- JSON reader: one cursor over the payload text ----------------------------------------
+
+/// A cursor over the payload. `ok` is cleared by the first malformed byte or short read, and no
+/// helper traps: a truncated snapshot becomes an `.Err` at the end, never a panic.
+priv struct SnapReader {
+    s: str
+    i: u64
+    ok: bool
+    cap: u64
+}
+
+/// The largest arena index a payload of `s` may name: never more than `SNAP_MAX_ARENA_IDX`, and never
+/// more than four per payload byte plus a small allowance. A hostile `"id": 1099511627776` is refused
+/// before an arena grows, so a few bytes can no longer ask for gigabytes.
+@overflow(wrap)
+priv fn snap_arena_cap(s: str) -> u64 {
+    let by_bytes: u64 = s.len() * 4u64 + 65536u64
+    if by_bytes < SNAP_MAX_ARENA_IDX { by_bytes } else { SNAP_MAX_ARENA_IDX }
+}
+
+/// A reader over `s`. The cap is derived once, here, and bounds every arena index, element count and
+/// byte string the payload may name.
+priv fn snap_r_new(s: str) -> SnapReader {
+    let cap: u64 = snap_arena_cap(s)
+    SnapReader {
+        s: s.clone()
+        i: 0u64
+        ok: true
+        cap: cap
+    }
+}
+
+priv fn snap_r_ws(mut r: SnapReader) {
+    while r.i < r.s.len() {
+        let c: u8 = r.s.byte(r.i)
+        if c == 0x20u8 || c == 0x09u8 || c == 0x0au8 || c == 0x0du8 {
+            r.i += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn snap_r_take(mut r: SnapReader) -> u8 {
+    if r.i >= r.s.len() {
+        r.ok = false
+        return 0u8
+    }
+    let c: u8 = r.s.byte(r.i)
+    r.i += 1u64
+    c
+}
+
+priv fn snap_r_expect(mut r: SnapReader, c: u8) -> bool {
+    snap_r_ws(mut r)
+    if r.i >= r.s.len() {
+        r.ok = false
+        return false
+    }
+    if r.s.byte(r.i) != c {
+        r.ok = false
+        return false
+    }
+    r.i += 1u64
+    true
+}
+
+priv fn snap_r_obj_open(mut r: SnapReader) -> bool {
+    snap_r_expect(mut r, 0x7bu8)
+}
+
+priv fn snap_r_obj_close(mut r: SnapReader) -> bool {
+    snap_r_expect(mut r, 0x7du8)
+}
+
+priv fn snap_r_arr_open(mut r: SnapReader) -> bool {
+    snap_r_expect(mut r, 0x5bu8)
+}
+
+priv fn snap_r_close_arr(mut r: SnapReader) -> bool {
+    snap_r_expect(mut r, 0x5du8)
+}
+
+/// Skips the comma between two array elements or object members; a missing comma is malformed.
+priv fn snap_r_comma(mut r: SnapReader) {
+    if !snap_r_expect(mut r, 0x2cu8) {
+        r.ok = false
+    }
+}
+
+/// Reads `"key":` (with the member's leading comma, when there is one) and leaves the cursor on
+/// the value.
+priv fn snap_r_key(mut r: SnapReader, key: str) -> bool {
+    snap_r_ws(mut r)
+    if r.i < r.s.len() && r.s.byte(r.i) == 0x2cu8 {
+        r.i += 1u64
+        snap_r_ws(mut r)
+    }
+    if !snap_r_expect(mut r, 0x22u8) {
+        return false
+    }
+    let k: u64 = 0u64
+    while k < key.len() {
+        if r.i >= r.s.len() || r.s.byte(r.i) != key.byte(k) {
+            r.ok = false
+            return false
+        }
+        r.i += 1u64
+        k += 1u64
+    }
+    if !snap_r_expect(mut r, 0x22u8) {
+        return false
+    }
+    if !snap_r_expect(mut r, 0x3au8) {
+        return false
+    }
+    true
+}
+
+/// Reads `"key":` when the payload has it, and leaves the cursor untouched when it does not, so a
+/// field added to the writer after an older payload was written stays optional.
+priv fn snap_r_key_opt(mut r: SnapReader, key: str) -> bool {
+    let at: u64 = r.i
+    let ok: bool = r.ok
+    if snap_r_key(mut r, key) {
+        return true
+    }
+    r.i = at
+    r.ok = ok
+    false
+}
+
+/// Whether the next token continues the array being read (consuming the separating comma), or
+/// whether it is the closing bracket (which it consumes).
+priv fn snap_r_arr_more(mut r: SnapReader) -> bool {
+    snap_r_ws(mut r)
+    if r.i < r.s.len() && r.s.byte(r.i) == 0x5du8 {
+        r.i += 1u64
+        return false
+    }
+    if r.i < r.s.len() && r.s.byte(r.i) == 0x2cu8 {
+        r.i += 1u64
+    }
+    r.ok
+}
+
+@overflow(wrap)
+priv fn snap_r_uint(mut r: SnapReader) -> u64 {
+    snap_r_ws(mut r)
+    let v: u64 = 0u64
+    let any: bool = false
+    while r.i < r.s.len() {
+        let c: u8 = r.s.byte(r.i)
+        if c < 0x30u8 || c > 0x39u8 {
+            break
+        }
+        v = v * 10u64 + (c - 0x30u8).to_u64()
+        any = true
+        r.i += 1u64
+    }
+    if !any {
+        r.ok = false
+    }
+    v
+}
+
+@overflow(wrap)
+priv fn snap_r_int(mut r: SnapReader) -> i64 {
+    snap_r_ws(mut r)
+    let neg: bool = false
+    if r.i < r.s.len() && r.s.byte(r.i) == 0x2du8 {
+        neg = true
+        r.i += 1u64
+    }
+    let v: u64 = snap_r_uint(mut r)
+    if neg {
+        -(v.to_i64())
+    } else {
+        v.to_i64()
+    }
+}
+
+priv fn snap_r_lit(mut r: SnapReader, lit: str) -> bool {
+    if r.i + lit.len() > r.s.len() {
+        return false
+    }
+    let k: u64 = 0u64
+    while k < lit.len() {
+        if r.s.byte(r.i + k) != lit.byte(k) {
+            return false
+        }
+        k += 1u64
+    }
+    r.i += lit.len()
+    true
+}
+
+priv fn snap_r_bool(mut r: SnapReader) -> bool {
+    snap_r_ws(mut r)
+    if snap_r_lit(mut r, "true") {
+        return true
+    }
+    if snap_r_lit(mut r, "false") {
+        return false
+    }
+    r.ok = false
+    false
+}
+
+priv fn snap_hex_val(c: u8) -> u8 {
+    if c >= 0x30u8 && c <= 0x39u8 {
+        return c - 0x30u8
+    }
+    if c >= 0x61u8 && c <= 0x66u8 {
+        return c - 0x57u8
+    }
+    if c >= 0x41u8 && c <= 0x46u8 {
+        return c - 0x37u8
+    }
+    0xffu8
+}
+
+@overflow(wrap)
+priv fn snap_r_hex4(mut r: SnapReader) -> u16 {
+    let v: u16 = 0u16
+    let k: u64 = 0u64
+    while k < 4u64 {
+        let c: u8 = snap_r_take(mut r)
+        let d: u8 = snap_hex_val(c)
+        if d == 0xffu8 {
+            r.ok = false
+            return 0u16
+        }
+        v = (v << 4u16) | d.to_u16()
+        k += 1u64
+    }
+    v
+}
+
+/// Whether the cursor stands on the two bytes `\u` that begin a second UTF-16 escape.
+priv fn snap_r_at_uesc(r: SnapReader) -> bool {
+    if r.i + 1u64 >= r.s.len() {
+        return false
+    }
+    r.s.byte(r.i) == 0x5cu8 && r.s.byte(r.i + 1u64) == 0x75u8
+}
+
+/// A JSON string, decoded. A lone surrogate escape becomes U+FFFD because a Blood `str` cannot
+/// hold one; every well-formed pair is decoded to its scalar.
+@overflow(wrap)
+priv fn snap_r_str(mut r: SnapReader) -> str {
+    if !snap_r_expect(mut r, 0x22u8) {
+        return ""
+    }
+    let out: str = ""
+    let start: u64 = r.i
+    while r.i < r.s.len() {
+        let c: u8 = r.s.byte(r.i)
+        if c == 0x22u8 {
+            if r.i > start {
+                out.push(r.s[start..r.i])
+            }
+            r.i += 1u64
+            return out
+        }
+        if c == 0x5cu8 {
+            if r.i > start {
+                out.push(r.s[start..r.i])
+            }
+            r.i += 1u64
+            let e: u8 = snap_r_take(mut r)
+            if e == 0x75u8 {
+                let hi: u16 = snap_r_hex4(mut r)
+                let is_hi: bool = hi >= 0xd800u16 && hi <= 0xdbffu16
+                if is_hi && snap_r_at_uesc(r) {
+                    r.i += 2u64
+                    let lo: u16 = snap_r_hex4(mut r)
+                    if lo >= 0xdc00u16 && lo <= 0xdfffu16 {
+                        let cp: u32 = 0x10000u32 + ((hi.to_u32() & 0x3ffu32) << 10u32) + (lo.to_u32() & 0x3ffu32)
+                        out.push(std.text.from_scalar(cp))
+                    } else {
+                        out.push(std.text.from_scalar(0xfffdu32))
+                        out.push(std.text.from_scalar(lo.to_u32()))
+                    }
+                } else if hi >= 0xd800u16 && hi <= 0xdfffu16 {
+                    out.push(std.text.from_scalar(0xfffdu32))
+                } else {
+                    out.push(std.text.from_scalar(hi.to_u32()))
+                }
+            } else if e == 0x22u8 {
+                out.push("\"")
+            } else if e == 0x5cu8 {
+                out.push("\\")
+            } else if e == 0x2fu8 {
+                out.push("/")
+            } else if e == 0x62u8 {
+                out.push(std.text.from_scalar(8u32))
+            } else if e == 0x66u8 {
+                out.push(std.text.from_scalar(12u32))
+            } else if e == 0x6eu8 {
+                out.push("\n")
+            } else if e == 0x72u8 {
+                out.push("\r")
+            } else if e == 0x74u8 {
+                out.push("\t")
+            } else {
+                r.ok = false
+            }
+            start = r.i
+        } else {
+            r.i += 1u64
+        }
+    }
+    r.ok = false
+    out
+}
+
+priv fn snap_r_slot(mut r: SnapReader) -> Slot {
+    Slot { raw: snap_r_uint(mut r) }
+}
+
+priv fn snap_r_slots(mut r: SnapReader) -> Vec<Slot> {
+    let out: Vec<Slot> = []
+    if !snap_r_arr_open(mut r) {
+        return out
+    }
+    while snap_r_arr_more(mut r) {
+        if out.len() >= r.cap {
+            r.ok = false
+            return out
+        }
+        out.push(snap_r_slot(mut r))
+    }
+    out
+}
+
+priv fn snap_r_u32s(mut r: SnapReader) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if !snap_r_arr_open(mut r) {
+        return out
+    }
+    while snap_r_arr_more(mut r) {
+        if out.len() >= r.cap {
+            r.ok = false
+            return out
+        }
+        out.push(snap_r_uint(mut r).to_u32())
+    }
+    out
+}
+
+priv fn snap_r_u16s(mut r: SnapReader) -> Vec<u16> {
+    let out: Vec<u16> = []
+    if !snap_r_arr_open(mut r) {
+        return out
+    }
+    while snap_r_arr_more(mut r) {
+        if out.len() >= r.cap {
+            r.ok = false
+            return out
+        }
+        out.push(snap_r_uint(mut r).to_u16())
+    }
+    out
+}
+
+priv fn snap_r_strs(mut r: SnapReader) -> Vec<str> {
+    let out: Vec<str> = []
+    if !snap_r_arr_open(mut r) {
+        return out
+    }
+    while snap_r_arr_more(mut r) {
+        if out.len() >= r.cap {
+            r.ok = false
+            return out
+        }
+        out.push(snap_r_str(mut r))
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn snap_r_hex(mut r: SnapReader) -> Vec<u8> {
+    let s: str = snap_r_str(mut r)
+    let out: Vec<u8> = []
+    if s.len() / 2u64 > r.cap {
+        r.ok = false
+        return out
+    }
+    let i: u64 = 0u64
+    while i + 1u64 < s.len() {
+        let hi: u8 = snap_hex_val(s.byte(i))
+        let lo: u8 = snap_hex_val(s.byte(i + 1u64))
+        if hi == 0xffu8 || lo == 0xffu8 {
+            r.ok = false
+            return out
+        }
+        out.push((hi << 4u8) | lo)
+        i += 2u64
+    }
+    out
+}
+
+priv fn snap_r_props(mut r: SnapReader) -> Vec<Prop> {
+    let out: Vec<Prop> = []
+    if !snap_r_arr_open(mut r) {
+        return out
+    }
+    while snap_r_arr_more(mut r) {
+        if out.len() >= r.cap {
+            r.ok = false
+            return out
+        }
+        if !snap_r_arr_open(mut r) {
+            return out
+        }
+        let key: u32 = snap_r_uint(mut r).to_u32()
+        snap_r_comma(mut r)
+        let is_sym: bool = snap_r_bool(mut r)
+        snap_r_comma(mut r)
+        let flags: u8 = snap_r_uint(mut r).to_u8()
+        snap_r_comma(mut r)
+        let val: Slot = snap_r_slot(mut r)
+        if !snap_r_close_arr(mut r) {
+            return out
+        }
+        out.push(Prop {
+            key: key
+            is_sym: is_sym
+            flags: flags
+            val: val
+        })
+    }
+    out
+}
+
+priv fn snap_r_handlers(mut r: SnapReader) -> Vec<Handler> {
+    let out: Vec<Handler> = []
+    if !snap_r_arr_open(mut r) {
+        return out
+    }
+    while snap_r_arr_more(mut r) {
+        if out.len() >= r.cap {
+            r.ok = false
+            return out
+        }
+        if !snap_r_arr_open(mut r) {
+            return out
+        }
+        let pc: u32 = snap_r_uint(mut r).to_u32()
+        snap_r_comma(mut r)
+        let sp: u32 = snap_r_uint(mut r).to_u32()
+        snap_r_comma(mut r)
+        let fin: bool = snap_r_bool(mut r)
+        snap_r_comma(mut r)
+        let fi: u32 = snap_r_uint(mut r).to_u32()
+        if !snap_r_close_arr(mut r) {
+            return out
+        }
+        out.push(Handler {
+            pc: pc
+            sp: sp
+            is_finally: fin
+            frame_idx: fi
+        })
+    }
+    out
+}
+
+priv fn snap_r_reaction(mut r: SnapReader) -> Reaction {
+    let kind: u8 = 0u8
+    let on_f: Slot = SLOT_UNDEF
+    let on_r: Slot = SLOT_UNDEF
+    let child: i32 = -1i32
+    let aux_id: u32 = 0u32
+    let aux_idx: u32 = 0u32
+    if !snap_r_arr_open(mut r) {
+        return Reaction {
+            kind: kind
+            on_fulfill: on_f
+            on_reject: on_r
+            child_promise: child
+            aux_id: aux_id
+            aux_idx: aux_idx
+        }
+    }
+    kind = snap_r_uint(mut r).to_u8()
+    snap_r_comma(mut r)
+    on_f = snap_r_slot(mut r)
+    snap_r_comma(mut r)
+    on_r = snap_r_slot(mut r)
+    snap_r_comma(mut r)
+    child = snap_r_int(mut r).to_i32()
+    snap_r_comma(mut r)
+    aux_id = snap_r_uint(mut r).to_u32()
+    snap_r_comma(mut r)
+    aux_idx = snap_r_uint(mut r).to_u32()
+    if !snap_r_close_arr(mut r) {
+        return Reaction {
+            kind: kind
+            on_fulfill: on_f
+            on_reject: on_r
+            child_promise: child
+            aux_id: aux_id
+            aux_idx: aux_idx
+        }
+    }
+    Reaction {
+        kind: kind
+        on_fulfill: on_f
+        on_reject: on_r
+        child_promise: child
+        aux_id: aux_id
+        aux_idx: aux_idx
+    }
+}
+
+priv fn snap_r_saved(mut r: SnapReader) -> SavedFrame {
+    let f: SavedFrame = heap_saved_frame_blank()
+    if !snap_r_obj_open(mut r) {
+        return f
+    }
+    if !snap_r_key(mut r, "proto_id") {
+        return f
+    }
+    f.proto_id = snap_r_uint(mut r).to_u32()
+    if !snap_r_key(mut r, "pc") {
+        return f
+    }
+    f.pc = snap_r_uint(mut r).to_u32()
+    if !snap_r_key(mut r, "locals") {
+        return f
+    }
+    f.locals = snap_r_slots(mut r)
+    if !snap_r_key(mut r, "upvals") {
+        return f
+    }
+    f.upvals = snap_r_u32s(mut r)
+    if !snap_r_key(mut r, "stack") {
+        return f
+    }
+    f.stack = snap_r_slots(mut r)
+    if !snap_r_key(mut r, "h") {
+        return f
+    }
+    f.handlers = snap_r_handlers(mut r)
+    if !snap_r_key(mut r, "this") {
+        return f
+    }
+    f.this_val = snap_r_slot(mut r)
+    if !snap_r_key(mut r, "callee") {
+        return f
+    }
+    f.callee_val = snap_r_slot(mut r)
+    if !snap_r_key(mut r, "args_obj") {
+        return f
+    }
+    f.args_obj = snap_r_int(mut r).to_i32()
+    if !snap_r_key(mut r, "yield_pc") {
+        return f
+    }
+    f.yield_pc = snap_r_uint(mut r).to_u32()
+    if !snap_r_key(mut r, "is_ctor") {
+        return f
+    }
+    f.is_ctor = snap_r_bool(mut r)
+    if !snap_r_key(mut r, "ctor") {
+        return f
+    }
+    f.ctor_obj = snap_r_slot(mut r)
+    if !snap_r_obj_close(mut r) {
+        return f
+    }
+    f
+}
+
+// -- restore ------------------------------------------------------------------------------
+
+priv fn snap_bad_payload() -> str {
+    "Corrupted snapshot payload."
+}
+
+priv fn snap_restore_state(mut vm: Vm, payload: str) -> Option<str> {
+    let r: SnapReader = snap_r_new(payload)
+    let cap: u64 = r.cap
+    if !snap_r_obj_open(mut r) {
+        return .Some(snap_bad_payload())
+    }
+    if !snap_r_key(mut r, "source") {
+        return .Some(snap_bad_payload())
+    }
+    let source: str = snap_r_str(mut r)
+    if !snap_r_key(mut r, "module_name") {
+        return .Some(snap_bad_payload())
+    }
+    let module_name: str = snap_r_str(mut r)
+    if !snap_r_key(mut r, "source_hash") {
+        return .Some(snap_bad_payload())
+    }
+    let source_hash: u64 = snap_r_uint(mut r)
+    if !snap_r_key(mut r, "steps") {
+        return .Some(snap_bad_payload())
+    }
+    let steps: u64 = snap_r_uint(mut r)
+    if !snap_r_key(mut r, "rng_state") {
+        return .Some(snap_bad_payload())
+    }
+    let rng_state: u64 = snap_r_uint(mut r)
+    if !snap_r_key(mut r, "metadata_json") {
+        return .Some(snap_bad_payload())
+    }
+    let metadata_json: str = snap_r_str(mut r)
+    if !snap_r_key(mut r, "logs") {
+        return .Some(snap_bad_payload())
+    }
+    let logs: Vec<str> = snap_r_strs(mut r)
+    if !snap_r_key(mut r, "dropped_logs") {
+        return .Some(snap_bad_payload())
+    }
+    let dropped_logs: u64 = snap_r_uint(mut r)
+    if !snap_r_key(mut r, "console") {
+        return .Some(snap_bad_payload())
+    }
+    let console: ConsoleState = snap_r_console(mut r)
+    if !snap_r_key(mut r, "builtin_watermark") {
+        return .Some(snap_bad_payload())
+    }
+    let watermark: u64 = snap_r_uint(mut r)
+    if !snap_r_key(mut r, "str_base") {
+        return .Some(snap_bad_payload())
+    }
+    let str_base: u64 = snap_r_uint(mut r)
+    if !snap_r_key(mut r, "user_strs") {
+        return .Some(snap_bad_payload())
+    }
+    snap_restore_strs(mut vm, mut r)
+    if !r.ok {
+        return .Some(snap_bad_payload())
+    }
+    if vm.heap.builtin_watermark.to_u64() != watermark {
+        return .Some("Snapshot builtin layout is incompatible.")
+    }
+    if vm.strs.base_count.to_u64() != str_base {
+        return .Some("Snapshot string base is incompatible.")
+    }
+    if snap_fnv_str(source) != source_hash {
+        return .Some("Snapshot source hash mismatch.")
+    }
+    let max_src: u64 = vm.limits.max_source_bytes
+    let comp: CompileResult = comp_compile(source, module_name, max_src, mut vm.strs)
+    if !comp.ok {
+        return .Some("Snapshot source no longer compiles.")
+    }
+    vm_load_program(mut vm, move comp.program)
+    if !snap_r_key(mut r, "user_bigints") {
+        return .Some(snap_bad_payload())
+    }
+    snap_restore_bigints(mut vm, mut r, cap)
+    if !r.ok {
+        return .Some(snap_bad_payload())
+    }
+    if !snap_r_key(mut r, "user_accessors") {
+        return .Some(snap_bad_payload())
+    }
+    snap_restore_accessors(mut vm, mut r, cap)
+    if !r.ok {
+        return .Some(snap_bad_payload())
+    }
+    if !snap_r_key(mut r, "user_objs") {
+        return .Some(snap_bad_payload())
+    }
+    snap_restore_objs(mut vm, mut r, cap)
+    if !r.ok {
+        return .Some(snap_bad_payload())
+    }
+    // Optional so a payload written before `combinators` was serialized (or with none) restores.
+    if snap_r_key_opt(mut r, "combinators") {
+        snap_restore_combinators(mut vm, mut r, cap)
+        if !r.ok {
+            return .Some(snap_bad_payload())
+        }
+    }
+    if !snap_r_key(mut r, "cells") {
+        return .Some(snap_bad_payload())
+    }
+    vm.cells = snap_r_slots(mut r)
+    if !snap_r_key(mut r, "globals") {
+        return .Some(snap_bad_payload())
+    }
+    snap_restore_globals(mut vm, mut r)
+    if !snap_r_key(mut r, "coroutines") {
+        return .Some(snap_bad_payload())
+    }
+    snap_restore_coroutines(mut vm, mut r)
+    if !snap_r_key(mut r, "jobs") {
+        return .Some(snap_bad_payload())
+    }
+    snap_restore_jobs(mut vm, mut r)
+    if !snap_r_key(mut r, "pending_calls") {
+        return .Some(snap_bad_payload())
+    }
+    let next_call: u64 = snap_restore_pending_calls(mut vm, mut r)
+    if !snap_r_key(mut r, "session_exports") {
+        return .Some(snap_bad_payload())
+    }
+    vm.session_exports = snap_r_slot(mut r)
+    if !snap_r_key(mut r, "program_done") {
+        return .Some(snap_bad_payload())
+    }
+    let program_done: bool = snap_r_bool(mut r)
+    if !snap_r_key(mut r, "program_rejected") {
+        return .Some(snap_bad_payload())
+    }
+    let program_rejected: bool = snap_r_bool(mut r)
+    if !snap_r_key(mut r, "program_result") {
+        return .Some(snap_bad_payload())
+    }
+    let program_result: Slot = snap_r_slot(mut r)
+    if !snap_r_key(mut r, "next_call_id") {
+        return .Some(snap_bad_payload())
+    }
+    let next_id: u64 = snap_r_uint(mut r)
+    if !snap_r_key(mut r, "suspended") {
+        return .Some(snap_bad_payload())
+    }
+    let suspended: bool = snap_r_bool(mut r)
+    if !snap_r_key(mut r, "resumable") {
+        return .Some(snap_bad_payload())
+    }
+    let resumable: bool = snap_r_bool(mut r)
+    // Optional so a payload written before `batch_calls` existed still restores.
+    let batch_calls: bool = false
+    if snap_r_key_opt(mut r, "batch_calls") {
+        batch_calls = snap_r_bool(mut r)
+    }
+    // Optional so a payload written before these two counters existed still restores.
+    let active_us: u64 = 0u64
+    let slice_us: u64 = 0u64
+    if snap_r_key_opt(mut r, "active_us") {
+        active_us = snap_clamp_elapsed(snap_r_uint(mut r))
+    }
+    if snap_r_key_opt(mut r, "slice_us") {
+        slice_us = snap_clamp_elapsed(snap_r_uint(mut r))
+    }
+    if snap_r_key_opt(mut r, "maxResultBytes") {
+        let rb: u64 = snap_r_uint(mut r)
+        if !r.ok || rb == 0u64 {
+            return .Some("Invalid snapshot: the result limit is out of range.")
+        }
+        vm.limits.has_max_result_bytes = true
+        vm.limits.max_result_bytes = rb
+    }
+    if snap_r_key_opt(mut r, "maxObjects") {
+        let mo: u64 = snap_r_uint(mut r)
+        if !r.ok || mo == 0u64 || mo > DIAG_LIMIT_CEILING {
+            return .Some("Invalid snapshot: the live object limit is out of range.")
+        }
+        vm.limits.has_max_objects = true
+        vm.limits.max_objects = mo
+    }
+    if snap_r_key_opt(mut r, "maxStrings") {
+        let ms: u64 = snap_r_uint(mut r)
+        if !r.ok || ms == 0u64 || ms > DIAG_LIMIT_CEILING {
+            return .Some("Invalid snapshot: the live string limit is out of range.")
+        }
+        vm.limits.has_max_strings = true
+        vm.limits.max_strings = ms
+    }
+    let has_labels_sec: bool = false
+    let lbl_err: Option<str> = .None
+    if snap_r_key_opt(mut r, "labels") {
+        has_labels_sec = true
+        lbl_err = snap_r_labels(mut r, mut vm)
+    }
+    if lbl_err is .Some(lmsg) {
+        return .Some(lmsg)
+    }
+    if !snap_r_obj_close(mut r) {
+        return .Some(snap_bad_payload())
+    }
+    if !r.ok {
+        return .Some(snap_bad_payload())
+    }
+    vm.steps = steps
+    vm.rng_state = rng_state
+    vm.metadata_json = metadata_json
+    vm.logs = logs
+    vm.dropped_logs = dropped_logs
+    vm.console = console
+    vm.suspended = suspended
+    vm.resumable = resumable
+    vm.batch_calls = batch_calls
+    vm.program_done = program_done
+    vm.program_rejected = program_rejected
+    vm.program_result = program_result
+    if next_id > vm.next_call_id {
+        vm.next_call_id = next_id
+    }
+    vm.log_bytes = snap_log_bytes(vm.logs)
+    vm.jobs_head = 0u64
+    if next_call > vm.next_call_id {
+        vm.next_call_id = next_call
+    }
+    if vm.next_call_id >= std.u64.MAX - 1u64 {
+        return .Some("Snapshot next_call_id overflow.")
+    }
+    vm.carried_active_us = active_us
+    vm.carried_slice_us = slice_us
+    let bad: Option<str> = snap_validate_restored(vm)
+    if bad is .Some(msg) {
+        return .Some(msg)
+    }
+    let bad_lbl: Option<str> = snap_validate_labels(vm, has_labels_sec)
+    if bad_lbl is .Some(lmsg) {
+        return .Some(lmsg)
+    }
+    snap_rebuild_free_objs(mut vm)
+    .None
+}
+
+/// Validates all restored label invariants (matching Rust snapshot.rs fail-closed checks).
+priv fn snap_validate_labels(vm: Vm, has_labels_sec: bool) -> Option<str> {
+    let set_count: u64 = vm.labels.table.sets.len()
+    let has_any_lbl: bool = false
+    let n: u64 = vm.heap.objs.len()
+    for oid in vm.heap.builtin_watermark.to_u64()..n {
+        if !vm.heap.objs[oid].alive { continue }
+        let k: u8 = vm.heap.objs[oid].kind
+        let p: u64 = vm.heap.objs[oid].payload.to_u64()
+        if k == KIND_LABELED {
+            has_any_lbl = true
+            if !has_labels_sec {
+                return .Some("Invalid snapshot: it holds labeled values but no labels.")
+            }
+            if p >= vm.heap.labeled.len() { return .Some(snap_bad_payload()) }
+            let lv_k: u8 = vm.heap.labeled[p].kind
+            let lv_inner: Slot = vm.heap.labeled[p].inner
+            let lv_set: u32 = vm.heap.labeled[p].set
+            if val_is_lbl(lv_inner) {
+                return .Some("Invalid snapshot: a labeled value holds a labeled value.")
+            }
+            if lv_set == 0u32 {
+                if lv_k == LBL_KIND_FROM {
+                    return .Some("Invalid snapshot: a derived value has no labels.")
+                }
+                if lv_k == LBL_KIND_TEXT {
+                    return .Some("Invalid snapshot: labeled text's parts don't carry its labels.")
+                }
+                return .Some("Invalid snapshot: a label set is out of range.")
+            }
+            if lv_set.to_u64() >= set_count {
+                return .Some("Invalid snapshot: a label set is out of range.")
+            }
+            if lv_k == LBL_KIND_TEXT {
+                if !val_is_str(lv_inner) {
+                    return .Some("Invalid snapshot: labeled text holds no text.")
+                }
+                let pn: u64 = vm.heap.labeled[p].parts.len()
+                if pn == 0u64 {
+                    return .Some("Invalid snapshot: labeled text has no labeled part.")
+                }
+                if pn > LBL_MAX_TEXT_PARTS {
+                    return .Some("Invalid snapshot: labeled text has more parts than a run makes.")
+                }
+                let len16: u64 = str_len_utf16(vm.strs, val_as_id(lv_inner))
+                let prev_end: u64 = 0u64
+                let covered_labels: Vec<str> = []
+                let whole_labels: Vec<str> = lbl_table_get(vm.labels.table, lv_set)
+                for pi in 0..pn {
+                    let pt: TextPart = vm.heap.labeled[p].parts[pi]
+                    let s64: u64 = pt.start.to_u64()
+                    let e64: u64 = pt.end.to_u64()
+                    if s64 < prev_end || e64 < s64 || e64 > len16 {
+                        return .Some("Invalid snapshot: a labeled part of text is out of place.")
+                    }
+                    prev_end = e64
+                    if pt.set == 0u32 || pt.set.to_u64() >= set_count {
+                        return .Some("Invalid snapshot: labeled text's parts don't carry its labels.")
+                    }
+                    if !lbl_table_covers(vm.labels.table, lv_set, pt.set) {
+                        return .Some("Invalid snapshot: labeled text's parts don't carry its labels.")
+                    }
+                    let pls: Vec<str> = lbl_table_get(vm.labels.table, pt.set)
+                    for j in 0..pls.len() { covered_labels.push(pls[j].clone()) }
+                }
+                let cov_sorted: Vec<str> = lbl_sort_dedup(covered_labels)
+                for j in 0..whole_labels.len() {
+                    if !lbl_contains(cov_sorted, whole_labels[j]) {
+                        return .Some("Invalid snapshot: labeled text's parts don't carry its labels.")
+                    }
+                }
+            } else if lv_k == LBL_KIND_FROM {
+                for ii in 0..vm.heap.labeled[p].inputs.len() {
+                    let inp: OriginInput = vm.heap.labeled[p].inputs[ii]
+                    if val_is_lbl(inp.val) {
+                        return .Some("Invalid snapshot: a labeled value holds a labeled value.")
+                    }
+                    if inp.set.to_u64() >= set_count {
+                        return .Some("Invalid snapshot: a label set is out of range.")
+                    }
+                }
+            }
+        } else if k == KIND_PROMISE && p < vm.heap.promises.len() {
+            for ri in 0..vm.heap.promises[p].reactions.len() {
+                if vm.heap.promises[p].reactions[ri].kind == REACT_RELABEL {
+                    has_any_lbl = true
+                    if !has_labels_sec { return .Some("Invalid snapshot: it holds labeled values but no labels.") }
+                    if vm.heap.promises[p].reactions[ri].aux_id.to_u64() >= set_count {
+                        return .Some("Invalid snapshot: a label set is out of range.")
+                    }
+                }
+            }
+        } else if k == KIND_ITER && p < vm.heap.iters.len() {
+            if vm.heap.iters[p].kind == ITER_LABEL {
+                has_any_lbl = true
+                if !has_labels_sec { return .Some("Invalid snapshot: it holds labeled values but no labels.") }
+                if vm.heap.iters[p].limit >= set_count {
+                    return .Some("Invalid snapshot: a label set is out of range.")
+                }
+            }
+        }
+    }
+    for ji in 0..vm.jobs.len() {
+        if vm.jobs[ji].reaction.kind == REACT_RELABEL {
+            has_any_lbl = true
+            if !has_labels_sec { return .Some("Invalid snapshot: it holds labeled values but no labels.") }
+            if vm.jobs[ji].reaction.aux_id.to_u64() >= set_count {
+                return .Some("Invalid snapshot: a label set is out of range.")
+            }
+        }
+    }
+    let _ = has_any_lbl
+    .None
+}
+
+priv fn snap_log_bytes(logs: Vec<str>) -> u64 {
+    let total: u64 = 0u64
+    let n: u64 = logs.len()
+    let i: u64 = 0u64
+    while i < n {
+        total = total + logs[i].len()
+        i += 1u64
+    }
+    total
+}
+
+priv fn snap_console_blank() -> ConsoleState {
+    ConsoleState {
+        counts: Map.new<str, u64>()
+        timers: Map.new<str, i64>()
+        indent: 0u32
+    }
+}
+
+/// A restored counter, capped at half the `u64` range so a later `count + 1` can never wrap.
+priv fn snap_clamp_count(v: u64) -> u64 {
+    let half: u64 = std.u64.MAX / 2u64
+    if v > half { half } else { v }
+}
+
+/// A restored timer mark, clipped to a million billion microseconds either way (about thirty-one
+/// years) so `console.timeEnd`'s `now - mark` cannot overflow.
+priv fn snap_clamp_timer(v: i64) -> i64 {
+    if v > 1_000_000_000_000_000i64 { return 1_000_000_000_000_000i64 }
+    if v < -1_000_000_000_000_000i64 { return -1_000_000_000_000_000i64 }
+    v
+}
+
+/// A restored console indent, clipped to the depth `console.group` actually prints.
+priv fn snap_clamp_indent(v: u64) -> u32 {
+    if v > SNAP_MAX_CONSOLE_INDENT { return SNAP_MAX_CONSOLE_INDENT.to_u32() }
+    v.to_u32()
+}
+
+/// A restored elapsed-budget value, clipped so later elapsed time can be added without overflow.
+priv fn snap_clamp_elapsed(v: u64) -> u64 {
+    if v > SNAP_MAX_ELAPSED_US { SNAP_MAX_ELAPSED_US } else { v }
+}
+
+priv fn snap_r_console(mut r: SnapReader) -> ConsoleState {
+    let out: ConsoleState = snap_console_blank()
+    if !snap_r_obj_open(mut r) {
+        return out
+    }
+    if !snap_r_key(mut r, "counts") {
+        return out
+    }
+    if snap_r_arr_open(mut r) {
+        while snap_r_arr_more(mut r) {
+            if !snap_r_arr_open(mut r) {
+                return out
+            }
+            let k: str = snap_r_str(mut r)
+            snap_r_comma(mut r)
+            let v: u64 = snap_r_uint(mut r)
+            if !snap_r_close_arr(mut r) {
+                return out
+            }
+            out.counts.insert(k, snap_clamp_count(v))
+        }
+    }
+    if !snap_r_key(mut r, "timers") {
+        return out
+    }
+    if snap_r_arr_open(mut r) {
+        while snap_r_arr_more(mut r) {
+            if !snap_r_arr_open(mut r) {
+                return out
+            }
+            let k: str = snap_r_str(mut r)
+            snap_r_comma(mut r)
+            let v: i64 = snap_r_int(mut r)
+            if !snap_r_close_arr(mut r) {
+                return out
+            }
+            out.timers.insert(k, snap_clamp_timer(v))
+        }
+    }
+    if !snap_r_key(mut r, "indent") {
+        return out
+    }
+    out.indent = snap_clamp_indent(snap_r_uint(mut r))
+    if !snap_r_obj_close(mut r) {
+        return out
+    }
+    out
+}
+
+/// Places one restored string at its exact id. Ids already present belong to the built-ins this
+/// build just interned and are left as they are; a gap from a freed entry is filled with dead
+/// placeholders so later ids never move.
+///
+/// Returns `false` when `id` is past `cap`. The payload controls the id, so the cap is what stops a
+/// `"id": 1099511627776` from asking the gap fill for a terabyte of blank entries.
+priv fn snap_restore_one_str(mut tbl: StrTable, id: u64, cap: u64, alive: bool, ascii: bool, move text: str, move units: Vec<u16>) -> bool {
+    if id < tbl.entries.len() {
+        return true
+    }
+    if id > cap {
+        return false
+    }
+    while tbl.entries.len() < id {
+        tbl.entries.push(str_blank_entry())
+    }
+    if !alive {
+        tbl.entries.push(str_blank_entry())
+        return true
+    }
+    if ascii {
+        let h: u64 = str_hash_ascii(text)
+        let key_copy: str = text.clone()
+        tbl.entries.push(StrEntry {
+            utf8: text
+            utf16: Vec.new<u16>()
+            is_ascii: true
+            has_lone_surrogates: false
+            hash: h
+            alive: true
+            interned: false
+        })
+        snap_intern_add(mut tbl, key_copy, id.to_u32())
+        return true
+    }
+    let lone: bool = str_units_have_lone_surrogate(units)
+    let h: u64 = str_hash_units(units)
+    let key_copy: str = if !lone { text.clone() } else { "" }
+    tbl.entries.push(StrEntry {
+        utf8: text
+        utf16: units
+        is_ascii: false
+        has_lone_surrogates: lone
+        hash: h
+        alive: true
+        interned: false
+    })
+    if !lone {
+        snap_intern_add(mut tbl, key_copy, id.to_u32())
+    }
+    true
+}
+
+/// Interns `text` at `id` unless live text already owns that key, so a duplicate spelling never
+/// steals interning from the id built-ins and the program already use.
+priv fn snap_intern_add(mut tbl: StrTable, text: str, id: u32) {
+    if text.len() == 0u64 { return }
+    match tbl.intern.lookup_str(text) {
+        .Some(hit) => {
+            let at: u64 = hit.to_u64()
+            if at < tbl.entries.len() && tbl.entries[at].alive {
+                return
+            }
+            tbl.intern.insert(text.clone(), id)
+            str_mark_interned_flag(mut tbl, id)
+        },
+        .None => {
+            tbl.intern.insert(text.clone(), id)
+            str_mark_interned_flag(mut tbl, id)
+        },
+    }
+}
+
+priv fn snap_restore_strs(mut vm: Vm, mut r: SnapReader) {
+    if !snap_r_arr_open(mut r) {
+        return
+    }
+    while snap_r_arr_more(mut r) {
+        if !snap_r_obj_open(mut r) {
+            return
+        }
+        if !snap_r_key(mut r, "id") {
+            return
+        }
+        let id: u64 = snap_r_uint(mut r)
+        if !snap_r_key(mut r, "alive") {
+            return
+        }
+        let alive: bool = snap_r_bool(mut r)
+        if !snap_r_key(mut r, "ascii") {
+            return
+        }
+        let ascii: bool = snap_r_bool(mut r)
+        let text: str = ""
+        let units: Vec<u16> = []
+        if alive && ascii {
+            if !snap_r_key(mut r, "s") {
+                return
+            }
+            text = snap_r_str(mut r)
+        } else if alive {
+            if !snap_r_key(mut r, "u16") {
+                return
+            }
+            units = snap_r_u16s(mut r)
+            text = str_utf16_to_utf8_lossy(units)
+        }
+        if !snap_r_obj_close(mut r) {
+            return
+        }
+        if !snap_restore_one_str(mut vm.strs, id, r.cap, alive, ascii, text, units) {
+            r.ok = false
+            return
+        }
+    }
+}
+
+priv fn snap_restore_bigints(mut vm: Vm, mut r: SnapReader, cap: u64) {
+    let idx: u64 = 0u64
+    if !snap_r_arr_open(mut r) {
+        return
+    }
+    while snap_r_arr_more(mut r) {
+        if !snap_r_obj_open(mut r) {
+            return
+        }
+        if !snap_r_key(mut r, "neg") {
+            return
+        }
+        let neg: bool = snap_r_bool(mut r)
+        if !snap_r_key(mut r, "limbs") {
+            return
+        }
+        let limbs: Vec<u32> = snap_r_u32s(mut r)
+        if !snap_r_obj_close(mut r) {
+            return
+        }
+        let placed: bool = snap_place_bigint(mut vm.heap, idx, cap, big_pack(limbs, neg))
+        if !placed {
+            r.ok = false
+            return
+        }
+        idx += 1u64
+    }
+}
+
+priv fn snap_restore_accessors(mut vm: Vm, mut r: SnapReader, cap: u64) {
+    let idx: u64 = 0u64
+    if !snap_r_arr_open(mut r) {
+        return
+    }
+    while snap_r_arr_more(mut r) {
+        if !snap_r_arr_open(mut r) {
+            return
+        }
+        let g: Slot = snap_r_slot(mut r)
+        snap_r_comma(mut r)
+        let s: Slot = snap_r_slot(mut r)
+        if !snap_r_close_arr(mut r) {
+            return
+        }
+        let placed: bool = snap_place_accessor(mut vm.heap, idx, cap, AccessorObj {
+            get: g
+            set: s
+        })
+        if !placed {
+            r.ok = false
+            return
+        }
+        idx += 1u64
+    }
+}
+
+priv fn snap_r_combinator(mut vm: Vm, mut r: SnapReader, at: u64, cap: u64) {
+    if !snap_r_obj_open(mut r) {
+        return
+    }
+    if !snap_r_key(mut r, "kind") {
+        return
+    }
+    let ck: u8 = snap_r_uint(mut r).to_u8()
+    if !snap_r_key(mut r, "promise") {
+        return
+    }
+    let promise_id: u32 = snap_r_uint(mut r).to_u32()
+    if !snap_r_key(mut r, "results") {
+        return
+    }
+    let results: Vec<Slot> = snap_r_slots(mut r)
+    if !snap_r_key(mut r, "rem") {
+        return
+    }
+    let remaining: u32 = snap_r_uint(mut r).to_u32()
+    if !snap_r_key(mut r, "done") {
+        return
+    }
+    let done: bool = snap_r_bool(mut r)
+    if !snap_r_obj_close(mut r) {
+        return
+    }
+    if done {
+        promise_id = 0u32
+        results = Vec.new<Slot>()
+        remaining = 0u32
+    }
+    let placed: bool = snap_place_combinator(mut vm.heap, at, cap, CombinatorObj {
+        kind: ck
+        promise_id: promise_id
+        results: results
+        remaining: remaining
+        done: done
+    })
+    if !placed {
+        r.ok = false
+    }
+}
+
+priv fn snap_restore_combinators(mut vm: Vm, mut r: SnapReader, cap: u64) {
+    let idx: u64 = 0u64
+    if !snap_r_arr_open(mut r) {
+        return
+    }
+    while snap_r_arr_more(mut r) {
+        snap_r_combinator(mut vm, mut r, idx, cap)
+        if !r.ok {
+            return
+        }
+        idx += 1u64
+    }
+}
+
+priv fn snap_restore_objs(mut vm: Vm, mut r: SnapReader, cap: u64) {
+    let seen: Vec<bool> = []
+    if !snap_r_arr_open(mut r) {
+        return
+    }
+    while snap_r_arr_more(mut r) {
+        snap_restore_one_obj(mut vm, mut r, cap, mut seen)
+    }
+}
+
+priv fn snap_restore_one_obj(mut vm: Vm, mut r: SnapReader, cap: u64, mut seen: Vec<bool>) {
+    if !snap_r_obj_open(mut r) {
+        return
+    }
+    if !snap_r_key(mut r, "id") {
+        return
+    }
+    let id: u64 = snap_r_uint(mut r)
+    // The payload names its own ids, so each one is checked before it touches an arena: a built-in
+    // is never rewritten, an id past the payload's cap is refused outright, and an id that appears
+    // twice cannot place two different objects at one index (the second would silently win).
+    let watermark: u64 = vm.heap.builtin_watermark.to_u64()
+    if id < watermark || id > cap {
+        r.ok = false
+        return
+    }
+    seen.reserve(if id >= seen.len() { id + 1u64 - seen.len() } else { 0u64 })
+    while seen.len() <= id {
+        seen.push(false)
+    }
+    if seen[id] {
+        r.ok = false
+        return
+    }
+    seen[id] = true
+    if !snap_r_key(mut r, "alive") {
+        return
+    }
+    let alive: bool = snap_r_bool(mut r)
+    if !snap_r_key(mut r, "proto") {
+        return
+    }
+    let proto: i32 = snap_r_int(mut r).to_i32()
+    if !snap_r_key(mut r, "flags") {
+        return
+    }
+    let flags: u8 = snap_r_uint(mut r).to_u8()
+    if !snap_r_key(mut r, "kind") {
+        return
+    }
+    let kind: u8 = snap_r_uint(mut r).to_u8()
+    if !snap_r_key(mut r, "payload") {
+        return
+    }
+    let payload: u32 = snap_r_uint(mut r).to_u32()
+    if !snap_r_key(mut r, "props") {
+        return
+    }
+    let props: Vec<Prop> = snap_r_props(mut r)
+    if !alive {
+        let placed: bool = snap_place_obj(mut vm.heap, id, cap, Obj {
+            proto: proto
+            flags: flags
+            kind: kind
+            payload: payload
+            alive: false
+            visit: 0u32
+            props: props
+            prop_idx: OBJ_NO_PROP_IDX
+        })
+        if !placed {
+            r.ok = false
+            return
+        }
+        if !snap_r_obj_close(mut r) {
+            return
+        }
+        return
+    }
+    snap_restore_obj_payload(mut vm, mut r, kind, payload, cap)
+    let placed: bool = snap_place_obj(mut vm.heap, id, cap, Obj {
+        proto: proto
+        flags: flags
+        kind: kind
+        payload: payload
+        alive: true
+        visit: 0u32
+        props: props
+        prop_idx: OBJ_NO_PROP_IDX
+    })
+    if !placed {
+        r.ok = false
+        return
+    }
+    heap_rebuild_prop_idx(mut vm.heap, id.to_u32())
+    if !snap_r_obj_close(mut r) {
+        return
+    }
+}
+
+priv fn snap_restore_obj_payload(mut vm: Vm, mut r: SnapReader, kind: u8, payload: u32, cap: u64) {
+    let at: u64 = payload.to_u64()
+    if at > cap {
+        r.ok = false
+        return
+    }
+    if kind == KIND_ARRAY || kind == KIND_ARGUMENTS {
+        if !snap_r_key(mut r, "arr") {
+            return
+        }
+        let items: Vec<Slot> = snap_r_slots(mut r)
+        let placed: bool = snap_place_array(mut vm.heap, at, cap, items)
+        if !placed {
+            r.ok = false
+            return
+        }
+        return
+    }
+    if kind == KIND_CLOSURE {
+        if !snap_r_key(mut r, "cl") {
+            return
+        }
+        if !snap_r_obj_open(mut r) {
+            return
+        }
+        if !snap_r_key(mut r, "proto_id") {
+            return
+        }
+        let proto_id: u32 = snap_r_uint(mut r).to_u32()
+        if !snap_r_key(mut r, "upvals") {
+            return
+        }
+        let upvals: Vec<u32> = snap_r_u32s(mut r)
+        if !snap_r_key(mut r, "this") {
+            return
+        }
+        let bound_this: Slot = snap_r_slot(mut r)
+        if !snap_r_key(mut r, "home") {
+            return
+        }
+        let home: Slot = snap_r_slot(mut r)
+        if !snap_r_key(mut r, "fields") {
+            return
+        }
+        let fields: i32 = snap_r_int(mut r).to_i32()
+        if !snap_r_key(mut r, "parent") {
+            return
+        }
+        let parent: i32 = snap_r_int(mut r).to_i32()
+        if !snap_r_obj_close(mut r) {
+            return
+        }
+        let placed: bool = snap_place_closure(mut vm.heap, at, cap, ClosureObj {
+            proto_id: proto_id
+            upvals: upvals
+            bound_this: bound_this
+            home: home
+            fields_proto: fields
+            class_parent: parent
+        })
+        if !placed {
+            r.ok = false
+            return
+        }
+        return
+    }
+    if kind == KIND_NATIVE {
+        if !snap_r_key(mut r, "nat") {
+            return
+        }
+        if !snap_r_obj_open(mut r) {
+            return
+        }
+        if !snap_r_key(mut r, "id") {
+            return
+        }
+        let native_id: u32 = snap_r_uint(mut r).to_u32()
+        if !snap_r_key(mut r, "data") {
+            return
+        }
+        let data: i64 = snap_r_int(mut r)
+        if !snap_r_key(mut r, "name") {
+            return
+        }
+        let name: u32 = snap_r_uint(mut r).to_u32()
+        if !snap_r_key(mut r, "len") {
+            return
+        }
+        let length: u8 = snap_r_uint(mut r).to_u8()
+        if !snap_r_key(mut r, "ctor") {
+            return
+        }
+        let is_ctor: bool = snap_r_bool(mut r)
+        if !snap_r_key(mut r, "host") {
+            return
+        }
+        let is_host: bool = snap_r_bool(mut r)
+        if !snap_r_key(mut r, "host_idx") {
+            return
+        }
+        let host_idx: u32 = snap_r_uint(mut r).to_u32()
+        if !snap_r_obj_close(mut r) {
+            return
+        }
+        let placed: bool = snap_place_native(mut vm.heap, at, cap, NativeObj {
+            native_id: native_id
+            data: data
+            name: name
+            length: length
+            is_ctor: is_ctor
+            is_host: is_host
+            host_fn_idx: host_idx
+        })
+        if !placed {
+            r.ok = false
+            return
+        }
+        return
+    }
+    if kind == KIND_BOUND {
+        if !snap_r_key(mut r, "bnd") {
+            return
+        }
+        if !snap_r_obj_open(mut r) {
+            return
+        }
+        if !snap_r_key(mut r, "target") {
+            return
+        }
+        let target: Slot = snap_r_slot(mut r)
+        if !snap_r_key(mut r, "this") {
+            return
+        }
+        let this_arg: Slot = snap_r_slot(mut r)
+        if !snap_r_key(mut r, "args") {
+            return
+        }
+        let args: Vec<Slot> = snap_r_slots(mut r)
+        if !snap_r_obj_close(mut r) {
+            return
+        }
+        let placed: bool = snap_place_bound(mut vm.heap, at, cap, BoundObj {
+            target: target
+            this_arg: this_arg
+            args: args
+        })
+        if !placed {
+            r.ok = false
+            return
+        }
+        return
+    }
+    if kind == KIND_MAP || kind == KIND_SET || kind == KIND_WEAKMAP || kind == KIND_WEAKSET {
+        if !snap_r_key(mut r, "entries") {
+            return
+        }
+        snap_restore_omap(mut vm, mut r, at, cap)
+        return
+    }
+    if kind == KIND_PROMISE {
+        if !snap_r_key(mut r, "prom") {
+            return
+        }
+        if !snap_r_obj_open(mut r) {
+            return
+        }
+        if !snap_r_key(mut r, "state") {
+            return
+        }
+        let state: u8 = snap_r_uint(mut r).to_u8()
+        if !snap_r_key(mut r, "result") {
+            return
+        }
+        let result: Slot = snap_r_slot(mut r)
+        if !snap_r_key(mut r, "handled") {
+            return
+        }
+        let handled: bool = snap_r_bool(mut r)
+        if !snap_r_key(mut r, "throw_offset") {
+            return
+        }
+        let throw_offset: u32 = snap_r_uint(mut r).to_u32()
+        if !snap_r_key(mut r, "rx") {
+            return
+        }
+        let reactions: Vec<Reaction> = []
+        if snap_r_arr_open(mut r) {
+            while snap_r_arr_more(mut r) {
+                reactions.push(snap_r_reaction(mut r))
+            }
+        }
+        if !snap_r_obj_close(mut r) {
+            return
+        }
+        let placed: bool = snap_place_promise(mut vm.heap, at, cap, PromiseObj {
+            state: state
+            result: result
+            reactions: reactions
+            handled: handled
+            throw_offset: throw_offset
+        })
+        if !placed {
+            r.ok = false
+            return
+        }
+        return
+    }
+    if kind == KIND_GENERATOR || kind == KIND_ASYNC_GENERATOR {
+        if !snap_r_key(mut r, "gen") {
+            return
+        }
+        if !snap_r_obj_open(mut r) {
+            return
+        }
+        if !snap_r_key(mut r, "state") {
+            return
+        }
+        let state: u8 = snap_r_uint(mut r).to_u8()
+        if !snap_r_key(mut r, "async") {
+            return
+        }
+        let is_async: bool = snap_r_bool(mut r)
+        if !snap_r_key(mut r, "sf") {
+            return
+        }
+        let saved: SavedFrame = snap_r_saved(mut r)
+        if !snap_r_key(mut r, "q") {
+            return
+        }
+        let queue: Vec<AsyncGenReq> = []
+        if snap_r_arr_open(mut r) {
+            while snap_r_arr_more(mut r) {
+                if !snap_r_arr_open(mut r) {
+                    return
+                }
+                let req_kind: u8 = snap_r_uint(mut r).to_u8()
+                snap_r_comma(mut r)
+                let arg: Slot = snap_r_slot(mut r)
+                snap_r_comma(mut r)
+                let pid: u32 = snap_r_uint(mut r).to_u32()
+                if !snap_r_close_arr(mut r) {
+                    return
+                }
+                queue.push(AsyncGenReq {
+                    req_kind: req_kind
+                    arg: arg
+                    promise_id: pid
+                })
+            }
+        }
+        if !snap_r_key(mut r, "delegate") {
+            return
+        }
+        let delegate: Slot = snap_r_slot(mut r)
+        if !snap_r_obj_close(mut r) {
+            return
+        }
+        let placed: bool = snap_place_generator(mut vm.heap, at, cap, GenObj {
+            state: state
+            is_async: is_async
+            saved: saved
+            queue: queue
+            delegate_iter: delegate
+        })
+        if !placed {
+            r.ok = false
+            return
+        }
+        return
+    }
+    if kind == KIND_STORAGE {
+        if !snap_r_key(mut r, "sto") {
+            return
+        }
+        if !snap_r_obj_open(mut r) {
+            return
+        }
+        if !snap_r_key(mut r, "data") {
+            return
+        }
+        let data: Vec<u8> = snap_r_hex(mut r)
+        if !snap_r_key(mut r, "detached") {
+            return
+        }
+        let detached: bool = snap_r_bool(mut r)
+        if !snap_r_key(mut r, "buffer") {
+            return
+        }
+        let buffer: i32 = snap_r_int(mut r).to_i32()
+        if !snap_r_obj_close(mut r) {
+            return
+        }
+        let placed: bool = snap_place_storage(mut vm.heap, at, cap, BytesStorage {
+            data: data
+            detached: detached
+            buffer_obj: buffer
+        })
+        if !placed {
+            r.ok = false
+            return
+        }
+        return
+    }
+    if kind == KIND_TYPED_VIEW {
+        if !snap_r_key(mut r, "tv") {
+            return
+        }
+        if !snap_r_obj_open(mut r) {
+            return
+        }
+        if !snap_r_key(mut r, "store") {
+            return
+        }
+        let store: u32 = snap_r_uint(mut r).to_u32()
+        if !snap_r_key(mut r, "off") {
+            return
+        }
+        let byte_offset: u64 = snap_r_uint(mut r)
+        if !snap_r_key(mut r, "blen") {
+            return
+        }
+        let byte_len: u64 = snap_r_uint(mut r)
+        if !snap_r_key(mut r, "elen") {
+            return
+        }
+        let elem_len: u64 = snap_r_uint(mut r)
+        if !snap_r_key(mut r, "elem") {
+            return
+        }
+        let elem_kind: u8 = snap_r_uint(mut r).to_u8()
+        if !snap_r_key(mut r, "buffer") {
+            return
+        }
+        let buffer: i32 = snap_r_int(mut r).to_i32()
+        if !snap_r_obj_close(mut r) {
+            return
+        }
+        let placed: bool = snap_place_typed_view(mut vm.heap, at, cap, TypedViewObj {
+            store_id: store
+            byte_offset: byte_offset
+            byte_len: byte_len
+            elem_len: elem_len
+            elem_kind: elem_kind
+            buffer_obj: buffer
+        })
+        if !placed {
+            r.ok = false
+            return
+        }
+        return
+    }
+    if kind == KIND_REGEXP {
+        if !snap_r_key(mut r, "re") {
+            return
+        }
+        if !snap_r_obj_open(mut r) {
+            return
+        }
+        if !snap_r_key(mut r, "pattern") {
+            return
+        }
+        let pattern: u32 = snap_r_uint(mut r).to_u32()
+        if !snap_r_key(mut r, "flags") {
+            return
+        }
+        let flags: u8 = snap_r_uint(mut r).to_u8()
+        if !snap_r_key(mut r, "last") {
+            return
+        }
+        let last: Slot = snap_r_slot(mut r)
+        if !snap_r_obj_close(mut r) {
+            return
+        }
+        let placed: bool = snap_place_regexp(mut vm.heap, at, cap, RegExpObj {
+            pattern: pattern
+            flags: flags
+            last_index: last
+        })
+        if !placed {
+            r.ok = false
+            return
+        }
+        return
+    }
+    if kind == KIND_DATE {
+        if !snap_r_key(mut r, "date") {
+            return
+        }
+        let bits: u64 = snap_r_uint(mut r)
+        // The payload carries raw f64 bits, so a restored Date can hold an infinity or a time value
+        // far outside the calendar. TimeClip turns any such magnitude into the invalid date `NaN`,
+        // exactly as the language would, so no later date arithmetic ever sees a hostile value.
+        let time: f64 = bi_date_time_clip(std.f64.from_bits(bits))
+        let placed: bool = snap_place_date(mut vm.heap, at, cap, time)
+        if !placed {
+            r.ok = false
+            return
+        }
+        return
+    }
+    if kind == KIND_ERROR {
+        if !snap_r_key(mut r, "err") {
+            return
+        }
+        if !snap_r_obj_open(mut r) {
+            return
+        }
+        if !snap_r_key(mut r, "kind") {
+            return
+        }
+        let kind_name: u32 = snap_r_uint(mut r).to_u32()
+        if !snap_r_key(mut r, "message") {
+            return
+        }
+        let message: u32 = snap_r_uint(mut r).to_u32()
+        if !snap_r_key(mut r, "stack") {
+            return
+        }
+        let stack_str: u32 = snap_r_uint(mut r).to_u32()
+        if !snap_r_key(mut r, "host") {
+            return
+        }
+        let host_kind: str = snap_r_str(mut r)
+        if !snap_r_key(mut r, "off") {
+            return
+        }
+        let offset: u32 = snap_r_uint(mut r).to_u32()
+        if !snap_r_key(mut r, "has_off") {
+            return
+        }
+        let has_offset: bool = snap_r_bool(mut r)
+        if !snap_r_obj_close(mut r) {
+            return
+        }
+        let placed: bool = snap_place_error(mut vm.heap, at, cap, ErrorObj {
+            kind_name: kind_name
+            message: message
+            stack_str: stack_str
+            host_kind: host_kind
+            offset: offset
+            has_offset: has_offset
+            module_id: 0u32
+            suggestions: []
+        })
+        if !placed {
+            r.ok = false
+            return
+        }
+        return
+    }
+    if kind == KIND_ITER {
+        if !snap_r_key(mut r, "iter") {
+            return
+        }
+        if !snap_r_obj_open(mut r) {
+            return
+        }
+        if !snap_r_key(mut r, "kind") {
+            return
+        }
+        let ik: u8 = snap_r_uint(mut r).to_u8()
+        if !snap_r_key(mut r, "target") {
+            return
+        }
+        let target: Slot = snap_r_slot(mut r)
+        if !snap_r_key(mut r, "index") {
+            return
+        }
+        let index: u64 = snap_r_uint(mut r)
+        if !snap_r_key(mut r, "sub") {
+            return
+        }
+        let sub: u8 = snap_r_uint(mut r).to_u8()
+        if !snap_r_key(mut r, "done") {
+            return
+        }
+        let done: bool = snap_r_bool(mut r)
+        if !snap_r_key(mut r, "cb") {
+            return
+        }
+        let callback: Slot = snap_r_slot(mut r)
+        if !snap_r_key(mut r, "limit") {
+            return
+        }
+        let limit: u64 = snap_r_uint(mut r)
+        if !snap_r_key(mut r, "keys") {
+            return
+        }
+        let keys: Vec<u32> = snap_r_u32s(mut r)
+        if !snap_r_key(mut r, "inner") {
+            return
+        }
+        let inner: Slot = snap_r_slot(mut r)
+        if !snap_r_obj_close(mut r) {
+            return
+        }
+        let placed: bool = snap_place_iter(mut vm.heap, at, cap, IterObj {
+            kind: ik
+            target: target
+            index: index
+            sub_kind: sub
+            done: done
+            callback: callback
+            limit: limit
+            extra_keys: keys
+            inner_iter: inner
+        })
+        if !placed {
+            r.ok = false
+            return
+        }
+        return
+    }
+    if kind == KIND_URL {
+        if !snap_r_key(mut r, "url") {
+            return
+        }
+        if !snap_r_obj_open(mut r) {
+            return
+        }
+        if !snap_r_key(mut r, "href") {
+            return
+        }
+        let href: str = snap_r_str(mut r)
+        if !snap_r_key(mut r, "protocol") {
+            return
+        }
+        let protocol: str = snap_r_str(mut r)
+        if !snap_r_key(mut r, "username") {
+            return
+        }
+        let username: str = snap_r_str(mut r)
+        if !snap_r_key(mut r, "password") {
+            return
+        }
+        let password: str = snap_r_str(mut r)
+        if !snap_r_key(mut r, "hostname") {
+            return
+        }
+        let hostname: str = snap_r_str(mut r)
+        if !snap_r_key(mut r, "port") {
+            return
+        }
+        let port: str = snap_r_str(mut r)
+        if !snap_r_key(mut r, "pathname") {
+            return
+        }
+        let pathname: str = snap_r_str(mut r)
+        if !snap_r_key(mut r, "search") {
+            return
+        }
+        let search: str = snap_r_str(mut r)
+        if !snap_r_key(mut r, "hash") {
+            return
+        }
+        let hash: str = snap_r_str(mut r)
+        if !snap_r_key(mut r, "params") {
+            return
+        }
+        let params: i32 = snap_r_int(mut r).to_i32()
+        if !snap_r_obj_close(mut r) {
+            return
+        }
+        let placed: bool = snap_place_url(mut vm.heap, at, cap, UrlObj {
+            href: href
+            protocol: protocol
+            username: username
+            password: password
+            hostname: hostname
+            port: port
+            pathname: pathname
+            search: search
+            hash: hash
+            params_obj: params
+        })
+        if !placed {
+            r.ok = false
+            return
+        }
+        return
+    }
+    if kind == KIND_SEARCH_PARAMS {
+        if !snap_r_key(mut r, "sp") {
+            return
+        }
+        if !snap_r_obj_open(mut r) {
+            return
+        }
+        if !snap_r_key(mut r, "entries") {
+            return
+        }
+        let entries: Vec<KeyValPair> = snap_r_kvpairs(mut r)
+        if !snap_r_key(mut r, "url") {
+            return
+        }
+        let url_obj: i32 = snap_r_int(mut r).to_i32()
+        if !snap_r_obj_close(mut r) {
+            return
+        }
+        let placed: bool = snap_place_search_params(mut vm.heap, at, cap, SearchParamsObj {
+            entries: entries
+            url_obj: url_obj
+        })
+        if !placed {
+            r.ok = false
+            return
+        }
+        return
+    }
+    if kind == KIND_HEADERS {
+        if !snap_r_key(mut r, "hd") {
+            return
+        }
+        if !snap_r_obj_open(mut r) {
+            return
+        }
+        if !snap_r_key(mut r, "entries") {
+            return
+        }
+        let entries: Vec<KeyValPair> = snap_r_kvpairs(mut r)
+        if !snap_r_obj_close(mut r) {
+            return
+        }
+        let placed: bool = snap_place_headers(mut vm.heap, at, cap, HeadersObj {
+            entries: entries
+        })
+        if !placed {
+            r.ok = false
+            return
+        }
+        return
+    }
+    if kind == KIND_NAMESPACE {
+        if !snap_r_key(mut r, "ns") {
+            return
+        }
+        if !snap_r_obj_open(mut r) {
+            return
+        }
+        if !snap_r_key(mut r, "idx") {
+            return
+        }
+        let ns_idx: u32 = snap_r_uint(mut r).to_u32()
+        if !snap_r_key(mut r, "path") {
+            return
+        }
+        let path: Vec<str> = snap_r_strs(mut r)
+        if !snap_r_obj_close(mut r) {
+            return
+        }
+        let placed: bool = snap_place_namespace(mut vm.heap, at, cap, NamespaceObj {
+            ns_idx: ns_idx
+            path: path
+        })
+        if !placed {
+            r.ok = false
+            return
+        }
+        return
+    }
+    if kind == KIND_TEXT_DECODER {
+        if !snap_r_key(mut r, "td") {
+            return
+        }
+        if !snap_r_obj_open(mut r) {
+            return
+        }
+        if !snap_r_key(mut r, "enc") {
+            return
+        }
+        let encoding: str = snap_r_str(mut r)
+        if !snap_r_key(mut r, "fatal") {
+            return
+        }
+        let fatal: bool = snap_r_bool(mut r)
+        if !snap_r_key(mut r, "bom") {
+            return
+        }
+        let ignore_bom: bool = snap_r_bool(mut r)
+        if !snap_r_key(mut r, "seen") {
+            return
+        }
+        let bom_seen: bool = snap_r_bool(mut r)
+        if !snap_r_key(mut r, "pending") {
+            return
+        }
+        let pending: Vec<u8> = snap_r_hex(mut r)
+        if !snap_r_obj_close(mut r) {
+            return
+        }
+        let placed: bool = snap_place_text_decoder(mut vm.heap, at, cap, TextDecoderObj {
+            encoding: encoding
+            fatal: fatal
+            ignore_bom: ignore_bom
+            bom_seen: bom_seen
+            pending: pending
+        })
+        if !placed {
+            r.ok = false
+            return
+        }
+        return
+    }
+    if kind == KIND_BOXED_PRIM {
+        if !snap_r_key(mut r, "box") {
+            return
+        }
+        let val: Slot = snap_r_slot(mut r)
+        let placed: bool = snap_place_boxed(mut vm.heap, at, cap, val)
+        if !placed {
+            r.ok = false
+            return
+        }
+        return
+    }
+    if kind == KIND_LABELED {
+        if !snap_r_key(mut r, "lbl") || !snap_r_obj_open(mut r) {
+            r.ok = false
+            return
+        }
+        if !snap_r_key(mut r, "k") { r.ok = false; return }
+        let lk: u8 = snap_r_uint(mut r).to_u8()
+        if !snap_r_key(mut r, "v") { r.ok = false; return }
+        let lv: Slot = snap_r_slot(mut r)
+        if !snap_r_key(mut r, "s") { r.ok = false; return }
+        let ls: u32 = snap_r_uint(mut r).to_u32()
+        if !snap_r_key(mut r, "p") || !snap_r_arr_open(mut r) { r.ok = false; return }
+        let parts: Vec<TextPart> = []
+        while snap_r_arr_more(mut r) {
+            if parts.len() > LBL_MAX_TEXT_PARTS {
+                r.ok = false
+                return
+            }
+            if !snap_r_arr_open(mut r) { r.ok = false; return }
+            let ps: u32 = snap_r_uint(mut r).to_u32()
+            snap_r_comma(mut r)
+            let pe: u32 = snap_r_uint(mut r).to_u32()
+            snap_r_comma(mut r)
+            let pset: u32 = snap_r_uint(mut r).to_u32()
+            if !snap_r_close_arr(mut r) { r.ok = false; return }
+            parts.push(TextPart { start: ps, end: pe, set: pset })
+        }
+        if !snap_r_key(mut r, "op") { r.ok = false; return }
+        let lop: str = snap_r_str(mut r)
+        if !snap_r_key(mut r, "in") || !snap_r_arr_open(mut r) { r.ok = false; return }
+        let inps: Vec<OriginInput> = []
+        while snap_r_arr_more(mut r) {
+            if inps.len() > 256u64 { r.ok = false; return }
+            if !snap_r_arr_open(mut r) { r.ok = false; return }
+            let iv: Slot = snap_r_slot(mut r)
+            snap_r_comma(mut r)
+            let iset: u32 = snap_r_uint(mut r).to_u32()
+            if !snap_r_close_arr(mut r) { r.ok = false; return }
+            inps.push(OriginInput { val: iv, set: iset })
+        }
+        if !snap_r_obj_close(mut r) { r.ok = false; return }
+        let placed: bool = snap_place_labeled(mut vm.heap, at, cap, LabeledVal {
+            kind: lk
+            inner: lv
+            set: ls
+            parts: move parts
+            op: move lop
+            inputs: move inps
+        })
+        if !placed { r.ok = false; return }
+        return
+    }
+    if kind == KIND_COMBINATOR {
+        if !snap_r_key(mut r, "comb") {
+            return
+        }
+        snap_r_combinator(mut vm, mut r, at, cap)
+        return
+    }
+}
+
+priv fn snap_restore_omap(mut vm: Vm, mut r: SnapReader, idx: u64, cap: u64) {
+    let m: OrderedMapObj = omap_new()
+    if snap_r_arr_open(mut r) {
+        while snap_r_arr_more(mut r) {
+            if !snap_r_arr_open(mut r) {
+                break
+            }
+            let k: Slot = snap_r_slot(mut r)
+            snap_r_comma(mut r)
+            let v: Slot = snap_r_slot(mut r)
+            if !snap_r_close_arr(mut r) {
+                break
+            }
+            omap_set_bigints(mut m, vm.strs, vm.heap.bigints, k, v)
+        }
+    }
+    let placed: bool = snap_place_map(mut vm.heap, idx, cap, m)
+    if !placed {
+        r.ok = false
+        return
+    }
+}
+
+priv fn snap_r_kvpairs(mut r: SnapReader) -> Vec<KeyValPair> {
+    let out: Vec<KeyValPair> = []
+    if !snap_r_arr_open(mut r) {
+        return out
+    }
+    while snap_r_arr_more(mut r) {
+        if out.len() >= r.cap {
+            r.ok = false
+            return out
+        }
+        if !snap_r_arr_open(mut r) {
+            return out
+        }
+        let key: str = snap_r_str(mut r)
+        snap_r_comma(mut r)
+        let val: str = snap_r_str(mut r)
+        if !snap_r_close_arr(mut r) {
+            return out
+        }
+        out.push(KeyValPair {
+            key: key
+            val: val
+        })
+    }
+    out
+}
+
+priv fn snap_restore_globals(mut vm: Vm, mut r: SnapReader) {
+    if !snap_r_arr_open(mut r) {
+        return
+    }
+    while snap_r_arr_more(mut r) {
+        if !snap_r_arr_open(mut r) {
+            return
+        }
+        let name: str = snap_r_str(mut r)
+        snap_r_comma(mut r)
+        let raw: Slot = snap_r_slot(mut r)
+        if !snap_r_close_arr(mut r) {
+            return
+        }
+        vm_define_global(mut vm, name, raw)
+    }
+}
+
+priv fn snap_restore_coroutines(mut vm: Vm, mut r: SnapReader) {
+    if !snap_r_arr_open(mut r) {
+        return
+    }
+    while snap_r_arr_more(mut r) {
+        if !snap_r_obj_open(mut r) {
+            return
+        }
+        if !snap_r_key(mut r, "sf") {
+            return
+        }
+        let saved: SavedFrame = snap_r_saved(mut r)
+        if !snap_r_key(mut r, "promise") {
+            return
+        }
+        let promise_id: i32 = snap_r_int(mut r).to_i32()
+        if !snap_r_key(mut r, "done") {
+            return
+        }
+        let done: bool = snap_r_bool(mut r)
+        if !snap_r_key(mut r, "program") {
+            return
+        }
+        let is_program: bool = snap_r_bool(mut r)
+        if !snap_r_obj_close(mut r) {
+            return
+        }
+        vm.coroutines.push(Coroutine {
+            saved: saved
+            promise_id: promise_id
+            done: done
+            is_program: is_program
+        })
+    }
+}
+
+priv fn snap_restore_jobs(mut vm: Vm, mut r: SnapReader) {
+    if !snap_r_arr_open(mut r) {
+        return
+    }
+    while snap_r_arr_more(mut r) {
+        if !snap_r_obj_open(mut r) {
+            return
+        }
+        if !snap_r_key(mut r, "kind") {
+            return
+        }
+        let kind: u8 = snap_r_uint(mut r).to_u8()
+        if !snap_r_key(mut r, "rx") {
+            return
+        }
+        let rx: Reaction = snap_r_reaction(mut r)
+        if !snap_r_key(mut r, "reject") {
+            return
+        }
+        let is_reject: bool = snap_r_bool(mut r)
+        if !snap_r_key(mut r, "value") {
+            return
+        }
+        let value: Slot = snap_r_slot(mut r)
+        if !snap_r_key(mut r, "promise") {
+            return
+        }
+        let promise_id: u32 = snap_r_uint(mut r).to_u32()
+        if !snap_r_key(mut r, "thenable") {
+            return
+        }
+        let thenable: Slot = snap_r_slot(mut r)
+        if !snap_r_key(mut r, "then_fn") {
+            return
+        }
+        let then_fn: Slot = snap_r_slot(mut r)
+        if !snap_r_obj_close(mut r) {
+            return
+        }
+        vm.jobs.push(Job {
+            kind: kind
+            reaction: rx
+            is_reject: is_reject
+            value: value
+            promise_id: promise_id
+            thenable: thenable
+            then_fn: then_fn
+        })
+    }
+}
+
+priv fn snap_restore_pending_calls(mut vm: Vm, mut r: SnapReader) -> u64 {
+    let next: u64 = vm.next_call_id
+    if !snap_r_arr_open(mut r) {
+        return next
+    }
+    while snap_r_arr_more(mut r) {
+        if !snap_r_obj_open(mut r) {
+            return next
+        }
+        if !snap_r_key(mut r, "call_id") {
+            return next
+        }
+        let call_id: u64 = snap_r_uint(mut r)
+        if !snap_r_key(mut r, "path") {
+            return next
+        }
+        let path: str = snap_r_str(mut r)
+        if !snap_r_key(mut r, "args") {
+            return next
+        }
+        let args_json: str = snap_r_str(mut r)
+        if !snap_r_key(mut r, "promise") {
+            return next
+        }
+        let promise_id: u32 = snap_r_uint(mut r).to_u32()
+        if !snap_r_key(mut r, "flags") {
+            return next
+        }
+        let flags: u32 = snap_r_uint(mut r).to_u32()
+        if !snap_r_key(mut r, "settled") {
+            return next
+        }
+        let settled: bool = snap_r_bool(mut r)
+        if !snap_r_obj_close(mut r) {
+            return next
+        }
+        vm.pending_calls.push(PendingHostCall {
+            call_id: call_id
+            path: path
+            args_json: args_json
+            promise_id: promise_id
+            flags: flags
+            settled: settled
+        })
+        // The id the payload names is attacker-controlled, so a `call_id` at the very top of the
+        // range must not reach `call_id + 1`. Pinning it at the maximum keeps the counter monotone
+        // and lets the state restore reject the overflow before the VM ever mints another id.
+        if call_id >= next {
+            next = if call_id >= std.u64.MAX { std.u64.MAX } else { call_id + 1u64 }
+        }
+    }
+    next
+}
+
+// -- validation: every slot and link a payload can name ------------------------------------
+
+/// The message a payload that names a slot outside the restored arenas is refused with.
+priv fn snap_bad_slot() -> str {
+    "Corrupted snapshot slot."
+}
+
+/// Whether `s` names something the restored heaps actually hold. Numbers, symbols, booleans,
+/// `undefined`, `null` and tokens name nothing, so they always pass.
+priv fn snap_place_labeled(mut heap: Heap, at: u64, cap: u64, move lv: LabeledVal) -> bool {
+    if at >= cap || at >= SNAP_MAX_ARENA_IDX { return false }
+    heap.labeled.reserve(if at >= heap.labeled.len() { at + 1u64 - heap.labeled.len() } else { 0u64 })
+    while heap.labeled.len() <= at {
+        heap.labeled.push(LabeledVal {
+            kind: LBL_KIND_PLAIN
+            inner: SLOT_UNDEF
+            set: 0u32
+            parts: []
+            op: ""
+            inputs: []
+        })
+    }
+    heap.labeled[at] = move lv
+    true
+}
+
+priv fn snap_r_labels(mut r: SnapReader, mut vm: Vm) -> Option<str> {
+    if !snap_r_obj_open(mut r) { return .Some(snap_bad_payload()) }
+    if !snap_r_key(mut r, "sets") || !snap_r_arr_open(mut r) { return .Some(snap_bad_payload()) }
+    let tbl: LabelTable = LabelTable {
+        sets: []
+        flat_index: Map.new<str, u32>()
+        unions: Map.new<u64, u32>()
+        bytes: 0u64
+        unbilled: 0u64
+    }
+    let idx: u64 = 0u64
+    while snap_r_arr_more(mut r) {
+        if idx >= LBL_MAX_SETS { return .Some("Invalid snapshot: a label set is out of range.") }
+        if !snap_r_obj_open(mut r) { return .Some(snap_bad_payload()) }
+        if snap_r_key_opt(mut r, "f") {
+            let ls: Vec<str> = snap_r_strs(mut r)
+            if !r.ok { return .Some("Invalid snapshot: a label set is not a list.") }
+            if idx == 0u64 && ls.len() != 0u64 {
+                return .Some("Invalid snapshot: the label sets don't start with the empty one.")
+            }
+            let sorted: Vec<str> = lbl_sort_dedup(ls)
+            let key: str = lbl_flat_key(sorted)
+            let cost: u64 = 48u64 + 24u64 * sorted.len()
+            tbl.flat_index.insert(key, idx.to_u32())
+            tbl.sets.push(LabelSetEntry { kind: LBL_SET_FLAT, labels: move sorted, left: 0u32, right: 0u32, picked: false })
+            tbl.bytes += cost
+        } else if snap_r_key_opt(mut r, "u") {
+            if idx == 0u64 { return .Some("Invalid snapshot: the label sets don't start with the empty one.") }
+            if !snap_r_arr_open(mut r) { return .Some(snap_bad_payload()) }
+            let a: u64 = snap_r_uint(mut r)
+            snap_r_comma(mut r)
+            let b: u64 = snap_r_uint(mut r)
+            if !snap_r_close_arr(mut r) || !r.ok { return .Some(snap_bad_payload()) }
+            if a >= idx || b >= idx {
+                return .Some("Invalid snapshot: a label set is out of range.")
+            }
+            tbl.sets.push(LabelSetEntry { kind: LBL_SET_UNION, labels: [], left: a.to_u32(), right: b.to_u32(), picked: false })
+            tbl.bytes += 16u64
+        } else {
+            return .Some(snap_bad_payload())
+        }
+        if !snap_r_obj_close(mut r) { return .Some(snap_bad_payload()) }
+        idx += 1u64
+    }
+    if tbl.sets.len() == 0u64 {
+        return .Some("Invalid snapshot: the label sets don't start with the empty one.")
+    }
+    if !snap_r_key(mut r, "crossed") { return .Some(snap_bad_payload()) }
+    let crossed: u64 = snap_r_uint(mut r)
+    if crossed >= tbl.sets.len() {
+        return .Some("Invalid snapshot: a label set is out of range.")
+    }
+    if !snap_r_obj_close(mut r) || !r.ok { return .Some(snap_bad_payload()) }
+    vm.labels.table = move tbl
+    vm.labels.crossed = crossed.to_u32()
+    vm.labels.live = vm.labels.table.sets.len() > 1u64
+    .None
+}
+
+priv fn snap_str_alive(vm: Vm, sid: u32) -> bool {
+    let at: u64 = sid.to_u64()
+    at < vm.strs.entries.len() && vm.strs.entries[at].alive
+}
+
+priv fn snap_obj_is_kind(vm: Vm, id: u32, want: u8) -> bool {
+    let at: u64 = id.to_u64()
+    at < vm.heap.objs.len() && vm.heap.objs[at].alive && vm.heap.objs[at].kind == want
+}
+
+priv fn snap_slot_ok(vm: Vm, s: Slot) -> bool {
+    if val_is_lbl(s) {
+        let oid: u64 = val_as_id(s).to_u64()
+        return oid < vm.heap.objs.len() && vm.heap.objs[oid].alive && vm.heap.objs[oid].kind == KIND_LABELED
+    }
+    if val_is_obj(s) {
+        let oid: u64 = val_as_id(s).to_u64()
+        return oid < vm.heap.objs.len() && vm.heap.objs[oid].alive && vm.heap.objs[oid].kind != KIND_LABELED
+    }
+    if val_is_str(s) {
+        return snap_str_alive(vm, val_as_id(s))
+    }
+    if val_is_big(s) {
+        return val_as_id(s).to_u64() < vm.heap.bigints.len()
+    }
+    true
+}
+
+/// Whether every slot of `v` is valid.
+priv fn snap_slots_ok(vm: Vm, v: Vec<Slot>) -> bool {
+    let n: u64 = v.len()
+    let i: u64 = 0u64
+    while i < n {
+        if !snap_slot_ok(vm, v[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Whether each cell index of `v` exists in the restored cell arena.
+priv fn snap_upvals_ok(vm: Vm, v: Vec<u32>) -> bool {
+    let n: u64 = v.len()
+    let cells: u64 = vm.cells.len()
+    let i: u64 = 0u64
+    while i < n {
+        if v[i].to_u64() >= cells {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Whether every property of `v` is valid: string keys must be live, data values must be valid
+/// slots, and accessors must name a restored `AccessorObj` with valid get/set slots.
+priv fn snap_props_ok(vm: Vm, v: Vec<Prop>) -> bool {
+    let n: u64 = v.len()
+    let i: u64 = 0u64
+    while i < n {
+        let p: Prop = v[i]
+        if !p.is_sym && !snap_str_alive(vm, p.key) {
+            return false
+        }
+        if (p.flags & PROP_ACCESSOR) != 0u8 {
+            let aid: u64 = val_as_id(p.val).to_u64()
+            if aid >= vm.heap.accessors.len() {
+                return false
+            }
+            if !snap_slot_ok(vm, vm.heap.accessors[aid].get) || !snap_slot_ok(vm, vm.heap.accessors[aid].set) {
+                return false
+            }
+        } else if !snap_slot_ok(vm, p.val) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Whether a saved frame's proto, pc, handlers, slots, args_obj, and captured cells are all valid.
+priv fn snap_saved_ok(vm: Vm, f: SavedFrame) -> bool {
+    let pid: u64 = f.proto_id.to_u64()
+    if pid >= vm.program.protos.len() {
+        return false
+    }
+    let code_len: u64 = vm.program.protos[pid].code.len()
+    if f.pc.to_u64() > code_len {
+        return false
+    }
+    let cap_n: u64 = vm.program.protos[pid].captures.len()
+    if f.upvals.len() != 0u64 && f.upvals.len() != cap_n {
+        return false
+    }
+    if !snap_obj_ref_ok(vm, f.args_obj) {
+        return false
+    }
+    let total_slots: u64 = f.locals.len() + f.stack.len()
+    let hn: u64 = f.handlers.len()
+    let hi: u64 = 0u64
+    while hi < hn {
+        let h: Handler = f.handlers[hi]
+        if h.pc.to_u64() > code_len || h.sp.to_u64() > total_slots {
+            return false
+        }
+        hi += 1u64
+    }
+    if !snap_slots_ok(vm, f.locals) {
+        return false
+    }
+    if !snap_slots_ok(vm, f.stack) {
+        return false
+    }
+    if !snap_slot_ok(vm, f.this_val) {
+        return false
+    }
+    if !snap_slot_ok(vm, f.callee_val) {
+        return false
+    }
+    if !snap_slot_ok(vm, f.ctor_obj) {
+        return false
+    }
+    snap_upvals_ok(vm, f.upvals)
+}
+
+/// Whether `id` is a usable non-labeled object reference: `-1` (none), or a live non-labeled object.
+priv fn snap_obj_ref_ok(vm: Vm, id: i32) -> bool {
+    if id == -1i32 {
+        return true
+    }
+    if id < 0i32 {
+        return false
+    }
+    let at: u64 = id.to_u64()
+    if at >= vm.heap.objs.len() {
+        return false
+    }
+    vm.heap.objs[at].alive && vm.heap.objs[at].kind != KIND_LABELED
+}
+
+/// Whether a restored typed view stays inside its storage.
+///
+/// Every field is payload-controlled, so these four bounds are what keep `byte_offset + byte_len`
+/// and `elem_len * width` inside the storage's bytes: a view that names more than its storage holds
+/// is refused here, rather than left for the first element access to read out of bounds.
+priv fn snap_typed_ok(vm: Vm, t: TypedViewObj) -> bool {
+    let store: u64 = t.store_id.to_u64()
+    if store >= vm.heap.storages.len() {
+        return false
+    }
+    if t.elem_kind > ELEM_BIG_U64 {
+        return false
+    }
+    let data_len: u64 = vm.heap.storages[store].data.len()
+    if t.byte_offset > data_len {
+        return false
+    }
+    if t.byte_len > data_len - t.byte_offset {
+        return false
+    }
+    if t.elem_kind == ELEM_ARRAY_BUFFER || t.elem_kind == ELEM_DATA_VIEW {
+        return true
+    }
+    let width: u64 = obj_elem_size(t.elem_kind)
+    if width == 0u64 {
+        return false
+    }
+    t.elem_len <= t.byte_len / width
+}
+
+/// Whether an `OrderedMapObj`'s live entries all name valid slots. A Map, Set, WeakMap and WeakSet
+/// share this arena, so one check covers every insertion-ordered container.
+priv fn snap_omap_ok(vm: Vm, m: OrderedMapObj) -> bool {
+    let n: u64 = m.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        let e: MapEntry = m.entries[i]
+        if e.alive {
+            if !snap_slot_ok(vm, e.key) {
+                return false
+            }
+            if !snap_slot_ok(vm, e.val) {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Whether a live object's kind-specific payload names only valid slots and object references.
+priv fn snap_obj_payload_ok(vm: Vm, kind: u8, p: u64) -> bool {
+    if kind == KIND_ARRAY || kind == KIND_ARGUMENTS {
+        if p >= vm.heap.arrays.len() {
+            return false
+        }
+        return snap_slots_ok(vm, vm.heap.arrays[p])
+    }
+    if kind == KIND_MAP || kind == KIND_SET || kind == KIND_WEAKMAP || kind == KIND_WEAKSET {
+        if p >= vm.heap.maps.len() {
+            return false
+        }
+        if !snap_omap_ok(vm, vm.heap.maps[p]) {
+            return false
+        }
+        if kind == KIND_WEAKMAP || kind == KIND_WEAKSET {
+            let en: u64 = vm.heap.maps[p].entries.len()
+            let ei: u64 = 0u64
+            while ei < en {
+                let e: MapEntry = vm.heap.maps[p].entries[ei]
+                if e.alive && val_is_obj(e.key) {
+                    let kid: u64 = val_as_id(e.key).to_u64()
+                    if kid < vm.heap.objs.len() && vm.heap.objs[kid].kind == KIND_NAMESPACE {
+                        return false
+                    }
+                }
+                ei += 1u64
+            }
+        }
+        return true
+    }
+    if kind == KIND_CLOSURE {
+        if p >= vm.heap.closures.len() {
+            return false
+        }
+        let cpid: u64 = vm.heap.closures[p].proto_id.to_u64()
+        if cpid >= vm.program.protos.len() {
+            return false
+        }
+        if vm.heap.closures[p].upvals.len() != vm.program.protos[cpid].captures.len() {
+            return false
+        }
+        if !snap_slot_ok(vm, vm.heap.closures[p].bound_this) {
+            return false
+        }
+        if !snap_upvals_ok(vm, vm.heap.closures[p].upvals) {
+            return false
+        }
+        let chome: Slot = vm.heap.closures[p].home
+        if !val_is_uninit(chome) && !snap_slot_ok(vm, chome) {
+            return false
+        }
+        if !snap_obj_ref_ok(vm, vm.heap.closures[p].fields_proto) {
+            return false
+        }
+        return snap_obj_ref_ok(vm, vm.heap.closures[p].class_parent)
+    }
+    if kind == KIND_BOUND {
+        if p >= vm.heap.bounds.len() {
+            return false
+        }
+        if !snap_slot_ok(vm, vm.heap.bounds[p].target) {
+            return false
+        }
+        if !snap_slot_ok(vm, vm.heap.bounds[p].this_arg) {
+            return false
+        }
+        return snap_slots_ok(vm, vm.heap.bounds[p].args)
+    }
+    if kind == KIND_PROMISE {
+        if p >= vm.heap.promises.len() {
+            return false
+        }
+        if !snap_slot_ok(vm, vm.heap.promises[p].result) {
+            return false
+        }
+        let n: u64 = vm.heap.promises[p].reactions.len()
+        let i: u64 = 0u64
+        while i < n {
+            if !snap_reaction_ok(vm, vm.heap.promises[p].reactions[i]) {
+                return false
+            }
+            i += 1u64
+        }
+        return true
+    }
+    if kind == KIND_GENERATOR || kind == KIND_ASYNC_GENERATOR {
+        if p >= vm.heap.generators.len() {
+            return false
+        }
+        if vm.heap.generators[p].state > GEN_AWAITING_RETURN {
+            return false
+        }
+        if vm.heap.generators[p].is_async != (kind == KIND_ASYNC_GENERATOR) {
+            return false
+        }
+        if !snap_saved_ok(vm, vm.heap.generators[p].saved) {
+            return false
+        }
+        if !snap_slot_ok(vm, vm.heap.generators[p].delegate_iter) {
+            return false
+        }
+        let n: u64 = vm.heap.generators[p].queue.len()
+        let i: u64 = 0u64
+        while i < n {
+            if !snap_slot_ok(vm, vm.heap.generators[p].queue[i].arg) {
+                return false
+            }
+            if !snap_obj_is_kind(vm, vm.heap.generators[p].queue[i].promise_id, KIND_PROMISE) {
+                return false
+            }
+            i += 1u64
+        }
+        return true
+    }
+    if kind == KIND_COMBINATOR {
+        if p >= vm.heap.combinators.len() {
+            return false
+        }
+        if !snap_obj_is_kind(vm, vm.heap.combinators[p].promise_id, KIND_PROMISE) {
+            return false
+        }
+        if vm.heap.combinators[p].remaining.to_u64() > vm.heap.combinators[p].results.len() {
+            return false
+        }
+        return snap_slots_ok(vm, vm.heap.combinators[p].results)
+    }
+    if kind == KIND_NAMESPACE {
+        return p < vm.heap.namespaces.len()
+    }
+    if kind == KIND_ITER {
+        if p >= vm.heap.iters.len() {
+            return false
+        }
+        if !snap_slot_ok(vm, vm.heap.iters[p].target) {
+            return false
+        }
+        if !snap_slot_ok(vm, vm.heap.iters[p].callback) {
+            return false
+        }
+        return snap_slot_ok(vm, vm.heap.iters[p].inner_iter)
+    }
+    if kind == KIND_REGEXP {
+        if p >= vm.heap.regexps.len() {
+            return false
+        }
+        return snap_slot_ok(vm, vm.heap.regexps[p].last_index)
+    }
+    if kind == KIND_BOXED_PRIM {
+        if p >= vm.heap.boxed_prims.len() {
+            return false
+        }
+        return snap_slot_ok(vm, vm.heap.boxed_prims[p])
+    }
+    if kind == KIND_LABELED {
+        if p >= vm.heap.labeled.len() { return false }
+        if !snap_slot_ok(vm, vm.heap.labeled[p].inner) { return false }
+        for ii in 0..vm.heap.labeled[p].inputs.len() {
+            if !snap_slot_ok(vm, vm.heap.labeled[p].inputs[ii].val) { return false }
+        }
+        return true
+    }
+    if kind == KIND_TYPED_VIEW {
+        if p >= vm.heap.typed_views.len() {
+            return false
+        }
+        return snap_typed_ok(vm, vm.heap.typed_views[p])
+    }
+    if kind == KIND_URL {
+        if p >= vm.heap.urls.len() {
+            return false
+        }
+        return snap_obj_ref_ok(vm, vm.heap.urls[p].params_obj)
+    }
+    if kind == KIND_SEARCH_PARAMS {
+        if p >= vm.heap.search_params.len() {
+            return false
+        }
+        return snap_obj_ref_ok(vm, vm.heap.search_params[p].url_obj)
+    }
+    true
+}
+
+/// Whether every live object's prototype chain ends at `-1` instead of looping.
+///
+/// The walk is iterative and stamps each object it passes: `0` unvisited, `1` on the current chain,
+/// `2` known to reach the root. Meeting a `1` again inside one walk is a cycle, which no JavaScript
+/// program can build and which every later prototype lookup would spin on forever.
+priv fn snap_proto_acyclic(vm: Vm) -> bool {
+    let n: u64 = vm.heap.objs.len()
+    let state: Vec<u8> = Vec.filled(n, 0u8)
+    let i: u64 = vm.heap.builtin_watermark.to_u64()
+    while i < n {
+        if !vm.heap.objs[i].alive || state[i] != 0u8 {
+            i += 1u64
+            continue
+        }
+        let path: Vec<u32> = []
+        let cur: u64 = i
+        let hops: u64 = 0u64
+        while hops <= n {
+            if cur >= n {
+                break
+            }
+            let st: u8 = state[cur]
+            if st == 2u8 {
+                break
+            }
+            if st == 1u8 {
+                return false
+            }
+            state[cur] = 1u8
+            path.push(cur.to_u32())
+            let proto: i32 = vm.heap.objs[cur].proto
+            if proto < 0i32 {
+                break
+            }
+            cur = proto.to_u64()
+            hops += 1u64
+        }
+        let k: u64 = 0u64
+        let pn: u64 = path.len()
+        while k < pn {
+            state[path[k].to_u64()] = 2u8
+            k += 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Validates one promise reaction (both on a `KIND_PROMISE` and inside a queued `JOB_REACTION`).
+priv fn snap_reaction_ok(vm: Vm, rx: Reaction) -> bool {
+    if !snap_slot_ok(vm, rx.on_fulfill) || !snap_slot_ok(vm, rx.on_reject) {
+        return false
+    }
+    if rx.child_promise >= 0i32 && !snap_obj_is_kind(vm, rx.child_promise.to_u32(), KIND_PROMISE) {
+        return false
+    }
+    if rx.kind == REACT_AWAIT {
+        return rx.aux_id.to_u64() < vm.coroutines.len()
+    }
+    if rx.kind == REACT_AWAIT_GEN || rx.kind == REACT_GEN_RETURN {
+        return snap_obj_is_kind(vm, rx.aux_id, KIND_ASYNC_GENERATOR)
+    }
+    if rx.kind == REACT_COMB_ALL || rx.kind == REACT_COMB_SETTLED || rx.kind == REACT_COMB_ANY || rx.kind == REACT_COMB_RACE {
+        let cid: u64 = rx.aux_id.to_u64()
+        if cid >= vm.heap.combinators.len() {
+            return false
+        }
+        if vm.heap.combinators[cid].done {
+            return true
+        }
+        if !snap_obj_is_kind(vm, vm.heap.combinators[cid].promise_id, KIND_PROMISE) {
+            return false
+        }
+        if rx.kind != REACT_COMB_RACE {
+            let rlen: u64 = vm.heap.combinators[cid].results.len()
+            if rx.aux_idx.to_u64() >= rlen {
+                return false
+            }
+            if vm.heap.combinators[cid].remaining.to_u64() > rlen {
+                return false
+            }
+            if vm.heap.combinators[cid].remaining == 0u32 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Whether every live `KIND_BOUND` target chain terminates without a cycle (unwrapping `KIND_LABELED`).
+priv fn snap_bound_acyclic(vm: Vm) -> bool {
+    let n: u64 = vm.heap.objs.len()
+    let state: Vec<u8> = Vec.filled(n, 0u8)
+    let i: u64 = 0u64
+    while i < n {
+        if !vm.heap.objs[i].alive || vm.heap.objs[i].kind != KIND_BOUND || state[i] != 0u8 {
+            i += 1u64
+            continue
+        }
+        let path: Vec<u32> = []
+        let cur: u64 = i
+        let hops: u64 = 0u64
+        while hops <= n {
+            if cur >= n || !vm.heap.objs[cur].alive || vm.heap.objs[cur].kind != KIND_BOUND {
+                break
+            }
+            let st: u8 = state[cur]
+            if st == 2u8 { break }
+            if st == 1u8 { return false }
+            state[cur] = 1u8
+            path.push(cur.to_u32())
+            let bp: u64 = vm.heap.objs[cur].payload.to_u64()
+            if bp >= vm.heap.bounds.len() { break }
+            let tgt: Slot = vm.heap.bounds[bp].target
+            let lhops: u64 = 0u64
+            while val_is_lbl(tgt) && lhops <= n {
+                let lid: u64 = val_as_id(tgt).to_u64()
+                if lid >= n || !vm.heap.objs[lid].alive || vm.heap.objs[lid].kind != KIND_LABELED {
+                    break
+                }
+                let lp: u64 = vm.heap.objs[lid].payload.to_u64()
+                if lp >= vm.heap.labeled.len() { break }
+                tgt = vm.heap.labeled[lp].inner
+                lhops += 1u64
+            }
+            if !val_is_obj(tgt) { break }
+            cur = val_as_id(tgt).to_u64()
+            hops += 1u64
+        }
+        let pn: u64 = path.len()
+        for k in 0u64..pn { state[path[k].to_u64()] = 2u8 }
+        i += 1u64
+    }
+    true
+}
+
+/// Verifies every built-in prototype id on `vm.protos` is a live non-labeled heap object.
+priv fn snap_protos_ok(vm: Vm) -> bool {
+    let p: BuiltinProtos = vm.protos
+    if !snap_obj_ref_ok(vm, p.object_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.function_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.array_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.string_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.number_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.boolean_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.symbol_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.bigint_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.error_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.promise_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.gen_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.async_gen_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.map_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.set_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.weakmap_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.weakset_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.regexp_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.date_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.array_buffer_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.typed_array_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.data_view_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.url_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.search_params_proto.to_i32()) { return false }
+    if !snap_obj_ref_ok(vm, p.headers_proto.to_i32()) { return false }
+    true
+}
+
+/// Validates everything the restore assembled.
+///
+/// Parsing only proves the payload was well formed. This proves every slot, prototype link,
+/// bound-function chain, combinator reaction, generator invariant and typed view inside it names
+/// something the restored heaps actually hold, so no code that runs afterwards can index an arena
+/// with an id the payload invented.
+priv fn snap_validate_restored(vm: Vm) -> Option<str> {
+    if !snap_protos_ok(vm) {
+        return .Some(snap_bad_slot())
+    }
+    if !snap_slots_ok(vm, vm.cells) {
+        return .Some(snap_bad_slot())
+    }
+    if !snap_slots_ok(vm, vm.globals.values()) {
+        return .Some(snap_bad_slot())
+    }
+    if !snap_slot_ok(vm, vm.session_exports) {
+        return .Some(snap_bad_slot())
+    }
+    if !snap_slot_ok(vm, vm.program_result) {
+        return .Some(snap_bad_slot())
+    }
+    if !snap_slot_ok(vm, vm.exception) {
+        return .Some(snap_bad_slot())
+    }
+    let cn: u64 = vm.coroutines.len()
+    let ci: u64 = 0u64
+    while ci < cn {
+        if !snap_saved_ok(vm, vm.coroutines[ci].saved) {
+            return .Some(snap_bad_slot())
+        }
+        let cpid: i32 = vm.coroutines[ci].promise_id
+        if cpid >= 0i32 && !snap_obj_is_kind(vm, cpid.to_u32(), KIND_PROMISE) {
+            return .Some(snap_bad_slot())
+        }
+        ci += 1u64
+    }
+    let jn: u64 = vm.jobs.len()
+    let ji: u64 = 0u64
+    while ji < jn {
+        if !snap_slot_ok(vm, vm.jobs[ji].value) {
+            return .Some(snap_bad_slot())
+        }
+        if !snap_slot_ok(vm, vm.jobs[ji].thenable) {
+            return .Some(snap_bad_slot())
+        }
+        if !snap_slot_ok(vm, vm.jobs[ji].then_fn) {
+            return .Some(snap_bad_slot())
+        }
+        if vm.jobs[ji].kind == JOB_REACTION {
+            if !snap_reaction_ok(vm, vm.jobs[ji].reaction) {
+                return .Some(snap_bad_slot())
+            }
+        } else if vm.jobs[ji].kind == JOB_THENABLE {
+            if !snap_obj_is_kind(vm, vm.jobs[ji].promise_id, KIND_PROMISE) {
+                return .Some(snap_bad_slot())
+            }
+        }
+        ji += 1u64
+    }
+    let cbn: u64 = vm.heap.combinators.len()
+    let cbi: u64 = 0u64
+    while cbi < cbn {
+        if !vm.heap.combinators[cbi].done && !snap_obj_payload_ok(vm, KIND_COMBINATOR, cbi) {
+            return .Some(snap_bad_slot())
+        }
+        cbi += 1u64
+    }
+    let n: u64 = vm.heap.objs.len()
+    let oid: u64 = vm.heap.builtin_watermark.to_u64()
+    let running_gens: u64 = 0u64
+    while oid < n {
+        if vm.heap.objs[oid].alive {
+            if !snap_obj_ref_ok(vm, vm.heap.objs[oid].proto) {
+                return .Some(snap_bad_slot())
+            }
+            if !snap_props_ok(vm, vm.heap.objs[oid].props) {
+                return .Some(snap_bad_slot())
+            }
+            let kind: u8 = vm.heap.objs[oid].kind
+            let payload: u64 = vm.heap.objs[oid].payload.to_u64()
+            if !snap_obj_payload_ok(vm, kind, payload) {
+                return .Some(snap_bad_slot())
+            }
+            if (kind == KIND_GENERATOR || kind == KIND_ASYNC_GENERATOR) && payload < vm.heap.generators.len() {
+                if vm.heap.generators[payload].state == GEN_EXECUTING {
+                    running_gens += 1u64
+                    if running_gens > 1u64 {
+                        return .Some(snap_bad_slot())
+                    }
+                }
+            }
+        }
+        oid += 1u64
+    }
+    if !snap_proto_acyclic(vm) {
+        return .Some(snap_bad_slot())
+    }
+    if !snap_bound_acyclic(vm) {
+        return .Some(snap_bad_slot())
+    }
+    .None
+}
+
+/// Rebuilds the object free list from the restored arena: every dead slot above the built-in
+/// watermark is available for reuse and nothing below it ever is. One clean pass replaces whatever
+/// order the payload's dead entries happened to arrive in.
+priv fn snap_rebuild_free_objs(mut vm: Vm) {
+    let free: Vec<u32> = []
+    let i: u64 = vm.heap.builtin_watermark.to_u64()
+    let n: u64 = vm.heap.objs.len()
+    while i < n {
+        if !vm.heap.objs[i].alive {
+            free.push(i.to_u32())
+        }
+        i += 1u64
+    }
+    vm.heap.free_objs = free
+}
+
+// -- arena placement: always at the exact index the payload names -------------------------
+//
+// Each helper refuses an index past `cap` before it grows anything, so a payload that names an
+// absurd id (or one whose gap would be enormous for its own size) fails the restore instead of
+// filling an arena. A refused placement returns `false`; the caller marks the reader corrupt.
+
+priv fn snap_place_obj(mut heap: Heap, id: u64, cap: u64, move o: Obj) -> bool {
+    if id > cap {
+        return false
+    }
+    while heap.objs.len() < id {
+        heap.objs.push(heap_obj_new(KIND_ORDINARY, -1i32, 0u32))
+    }
+    if id < heap.objs.len() {
+        heap.objs[id] = o
+        return true
+    }
+    heap.objs.push(o)
+    true
+}
+
+priv fn snap_place_array(mut heap: Heap, idx: u64, cap: u64, move v: Vec<Slot>) -> bool {
+    if idx > cap {
+        return false
+    }
+    while heap.arrays.len() < idx {
+        heap.arrays.push(Vec.new<Slot>())
+    }
+    if idx < heap.arrays.len() {
+        heap.arrays[idx] = v
+        return true
+    }
+    heap.arrays.push(v)
+    true
+}
+
+priv fn snap_place_closure(mut heap: Heap, idx: u64, cap: u64, move c: ClosureObj) -> bool {
+    if idx > cap {
+        return false
+    }
+    while heap.closures.len() < idx {
+        heap.closures.push(ClosureObj {
+            proto_id: 0u32
+            upvals: Vec.new<u32>()
+            bound_this: SLOT_UNINIT
+            home: SLOT_UNINIT
+            fields_proto: -1i32
+            class_parent: -1i32
+        })
+    }
+    if idx < heap.closures.len() {
+        heap.closures[idx] = c
+        return true
+    }
+    heap.closures.push(c)
+    true
+}
+
+priv fn snap_place_native(mut heap: Heap, idx: u64, cap: u64, move n: NativeObj) -> bool {
+    if idx > cap {
+        return false
+    }
+    heap.natives.reserve(if idx > heap.natives.len() { idx - heap.natives.len() } else { 0u64 })
+    while heap.natives.len() < idx {
+        heap.natives.push(NativeObj {
+            native_id: 0u32
+            data: 0i64
+            name: ATOM_EMPTY
+            length: 0u8
+            is_ctor: false
+            is_host: false
+            host_fn_idx: 0u32
+        })
+    }
+    if idx < heap.natives.len() {
+        heap.natives[idx] = n
+        return true
+    }
+    heap.natives.push(n)
+    true
+}
+
+priv fn snap_place_bound(mut heap: Heap, idx: u64, cap: u64, move v: BoundObj) -> bool {
+    if idx > cap {
+        return false
+    }
+    while heap.bounds.len() < idx {
+        heap.bounds.push(BoundObj {
+            target: SLOT_UNDEF
+            this_arg: SLOT_UNDEF
+            args: Vec.new<Slot>()
+        })
+    }
+    if idx < heap.bounds.len() {
+        heap.bounds[idx] = v
+        return true
+    }
+    heap.bounds.push(v)
+    true
+}
+
+priv fn snap_place_accessor(mut heap: Heap, idx: u64, cap: u64, move a: AccessorObj) -> bool {
+    if idx > cap {
+        return false
+    }
+    heap.accessors.reserve(if idx > heap.accessors.len() { idx - heap.accessors.len() } else { 0u64 })
+    while heap.accessors.len() < idx {
+        heap.accessors.push(AccessorObj {
+            get: SLOT_UNDEF
+            set: SLOT_UNDEF
+        })
+    }
+    if idx < heap.accessors.len() {
+        heap.accessors[idx] = a
+        return true
+    }
+    heap.accessors.push(a)
+    true
+}
+
+priv fn snap_place_map(mut heap: Heap, idx: u64, cap: u64, move m: OrderedMapObj) -> bool {
+    if idx > cap {
+        return false
+    }
+    while heap.maps.len() < idx {
+        heap.maps.push(omap_new())
+    }
+    if idx < heap.maps.len() {
+        heap.maps[idx] = m
+        return true
+    }
+    heap.maps.push(m)
+    true
+}
+
+priv fn snap_place_promise(mut heap: Heap, idx: u64, cap: u64, move p: PromiseObj) -> bool {
+    if idx > cap {
+        return false
+    }
+    while heap.promises.len() < idx {
+        heap.promises.push(PromiseObj {
+            state: PROM_PENDING
+            result: SLOT_UNDEF
+            reactions: Vec.new<Reaction>()
+            handled: false
+            throw_offset: 0u32
+        })
+    }
+    if idx < heap.promises.len() {
+        heap.promises[idx] = p
+        return true
+    }
+    heap.promises.push(p)
+    true
+}
+
+priv fn snap_place_combinator(mut heap: Heap, idx: u64, cap: u64, move c: CombinatorObj) -> bool {
+    if idx > cap {
+        return false
+    }
+    while heap.combinators.len() < idx {
+        heap.combinators.push(CombinatorObj {
+            kind: 0u8
+            promise_id: 0u32
+            results: Vec.new<Slot>()
+            remaining: 0u32
+            done: false
+        })
+    }
+    if idx < heap.combinators.len() {
+        heap.combinators[idx] = c
+        return true
+    }
+    heap.combinators.push(c)
+    true
+}
+
+priv fn snap_place_generator(mut heap: Heap, idx: u64, cap: u64, move g: GenObj) -> bool {
+    if idx > cap {
+        return false
+    }
+    while heap.generators.len() < idx {
+        heap.generators.push(GenObj {
+            state: GEN_SUSPENDED_START
+            is_async: false
+            saved: heap_saved_frame_blank()
+            queue: Vec.new<AsyncGenReq>()
+            delegate_iter: SLOT_UNDEF
+        })
+    }
+    if idx < heap.generators.len() {
+        heap.generators[idx] = g
+        return true
+    }
+    heap.generators.push(g)
+    true
+}
+
+priv fn snap_place_storage(mut heap: Heap, idx: u64, cap: u64, move s: BytesStorage) -> bool {
+    if idx > cap {
+        return false
+    }
+    while heap.storages.len() < idx {
+        heap.storages.push(BytesStorage {
+            data: Vec.new<u8>()
+            detached: false
+            buffer_obj: -1i32
+        })
+    }
+    if idx < heap.storages.len() {
+        heap.storages[idx] = s
+        return true
+    }
+    heap.storages.push(s)
+    true
+}
+
+priv fn snap_place_typed_view(mut heap: Heap, idx: u64, cap: u64, move v: TypedViewObj) -> bool {
+    if idx > cap {
+        return false
+    }
+    heap.typed_views.reserve(if idx > heap.typed_views.len() { idx - heap.typed_views.len() } else { 0u64 })
+    while heap.typed_views.len() < idx {
+        heap.typed_views.push(TypedViewObj {
+            store_id: 0u32
+            byte_offset: 0u64
+            byte_len: 0u64
+            elem_len: 0u64
+            elem_kind: ELEM_U8
+            buffer_obj: -1i32
+        })
+    }
+    if idx < heap.typed_views.len() {
+        heap.typed_views[idx] = v
+        return true
+    }
+    heap.typed_views.push(v)
+    true
+}
+
+priv fn snap_place_bigint(mut heap: Heap, idx: u64, cap: u64, move b: BigIntVal) -> bool {
+    if idx > cap {
+        return false
+    }
+    while heap.bigints.len() < idx {
+        heap.bigints.push(big_zero())
+    }
+    if idx < heap.bigints.len() {
+        heap.bigints[idx] = b
+        return true
+    }
+    heap.bigints.push(b)
+    true
+}
+
+priv fn snap_place_regexp(mut heap: Heap, idx: u64, cap: u64, move x: RegExpObj) -> bool {
+    if idx > cap {
+        return false
+    }
+    heap.regexps.reserve(if idx > heap.regexps.len() { idx - heap.regexps.len() } else { 0u64 })
+    while heap.regexps.len() < idx {
+        heap.regexps.push(RegExpObj {
+            pattern: ATOM_EMPTY
+            flags: 0u8
+            last_index: SLOT_ZERO
+        })
+    }
+    if idx < heap.regexps.len() {
+        heap.regexps[idx] = x
+        return true
+    }
+    heap.regexps.push(x)
+    true
+}
+
+priv fn snap_place_date(mut heap: Heap, idx: u64, cap: u64, t: f64) -> bool {
+    if idx > cap {
+        return false
+    }
+    heap.dates.reserve(if idx > heap.dates.len() { idx - heap.dates.len() } else { 0u64 })
+    while heap.dates.len() < idx {
+        heap.dates.push(0.0f64)
+    }
+    if idx < heap.dates.len() {
+        heap.dates[idx] = t
+        return true
+    }
+    heap.dates.push(t)
+    true
+}
+
+priv fn snap_place_error(mut heap: Heap, idx: u64, cap: u64, move e: ErrorObj) -> bool {
+    if idx > cap {
+        return false
+    }
+    heap.errors.reserve(if idx > heap.errors.len() { idx - heap.errors.len() } else { 0u64 })
+    while heap.errors.len() < idx {
+        heap.errors.push(ErrorObj {
+            kind_name: ATOM_EMPTY
+            message: ATOM_EMPTY
+            stack_str: ATOM_EMPTY
+            host_kind: ""
+            offset: 0u32
+            has_offset: false
+            module_id: 0u32
+            suggestions: []
+        })
+    }
+    if idx < heap.errors.len() {
+        heap.errors[idx] = e
+        return true
+    }
+    heap.errors.push(e)
+    true
+}
+
+priv fn snap_place_iter(mut heap: Heap, idx: u64, cap: u64, move v: IterObj) -> bool {
+    if idx > cap {
+        return false
+    }
+    while heap.iters.len() < idx {
+        heap.iters.push(IterObj {
+            kind: ITER_ARRAY
+            target: SLOT_UNDEF
+            index: 0u64
+            sub_kind: 0u8
+            done: false
+            callback: SLOT_UNDEF
+            limit: 0u64
+            extra_keys: Vec.new<u32>()
+            inner_iter: SLOT_UNDEF
+        })
+    }
+    if idx < heap.iters.len() {
+        heap.iters[idx] = v
+        return true
+    }
+    heap.iters.push(v)
+    true
+}
+
+priv fn snap_place_url(mut heap: Heap, idx: u64, cap: u64, move u: UrlObj) -> bool {
+    if idx > cap {
+        return false
+    }
+    heap.urls.reserve(if idx > heap.urls.len() { idx - heap.urls.len() } else { 0u64 })
+    while heap.urls.len() < idx {
+        heap.urls.push(UrlObj {
+            href: ""
+            protocol: ""
+            username: ""
+            password: ""
+            hostname: ""
+            port: ""
+            pathname: ""
+            search: ""
+            hash: ""
+            params_obj: -1i32
+        })
+    }
+    if idx < heap.urls.len() {
+        heap.urls[idx] = u
+        return true
+    }
+    heap.urls.push(u)
+    true
+}
+
+priv fn snap_place_search_params(mut heap: Heap, idx: u64, cap: u64, move s: SearchParamsObj) -> bool {
+    if idx > cap {
+        return false
+    }
+    while heap.search_params.len() < idx {
+        heap.search_params.push(SearchParamsObj {
+            entries: Vec.new<KeyValPair>()
+            url_obj: -1i32
+        })
+    }
+    if idx < heap.search_params.len() {
+        heap.search_params[idx] = s
+        return true
+    }
+    heap.search_params.push(s)
+    true
+}
+
+priv fn snap_place_headers(mut heap: Heap, idx: u64, cap: u64, move h: HeadersObj) -> bool {
+    if idx > cap {
+        return false
+    }
+    while heap.headers.len() < idx {
+        heap.headers.push(HeadersObj {
+            entries: Vec.new<KeyValPair>()
+        })
+    }
+    if idx < heap.headers.len() {
+        heap.headers[idx] = h
+        return true
+    }
+    heap.headers.push(h)
+    true
+}
+
+priv fn snap_place_namespace(mut heap: Heap, idx: u64, cap: u64, move n: NamespaceObj) -> bool {
+    if idx > cap {
+        return false
+    }
+    while heap.namespaces.len() < idx {
+        heap.namespaces.push(NamespaceObj {
+            ns_idx: 0u32
+            path: Vec.new<str>()
+        })
+    }
+    if idx < heap.namespaces.len() {
+        heap.namespaces[idx] = n
+        return true
+    }
+    heap.namespaces.push(n)
+    true
+}
+
+priv fn snap_place_text_decoder(mut heap: Heap, idx: u64, cap: u64, move d: TextDecoderObj) -> bool {
+    if idx > cap {
+        return false
+    }
+    while heap.text_decoders.len() < idx {
+        heap.text_decoders.push(TextDecoderObj {
+            encoding: ""
+            fatal: false
+            ignore_bom: false
+            bom_seen: false
+            pending: Vec.new<u8>()
+        })
+    }
+    if idx < heap.text_decoders.len() {
+        heap.text_decoders[idx] = d
+        return true
+    }
+    heap.text_decoders.push(d)
+    true
+}
+
+priv fn snap_place_boxed(mut heap: Heap, idx: u64, cap: u64, v: Slot) -> bool {
+    if idx > cap {
+        return false
+    }
+    heap.boxed_prims.reserve(if idx > heap.boxed_prims.len() { idx - heap.boxed_prims.len() } else { 0u64 })
+    while heap.boxed_prims.len() < idx {
+        heap.boxed_prims.push(SLOT_UNDEF)
+    }
+    if idx < heap.boxed_prims.len() {
+        heap.boxed_prims[idx] = v
+        return true
+    }
+    heap.boxed_prims.push(v)
+    true
+}

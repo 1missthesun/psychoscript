@@ -46,12 +46,12 @@ Internal splits inside `psychoscript/src/` are plain subfolders sharing the flat
      - `100..=199`: `vm/iter.blood` (iterators and generators)
      - `200..=299`: `builtin/core.blood`
      - `300..=399`: `builtin/array.blood`
-     - `400..=499`: `builtin/string_json.blood`
-     - `500..=599`: `builtin/collections_date.blood`
+     - `400..=499`: `builtin/string.blood`, `builtin/json.blood`
+     - `500..=599`: `builtin/collections.blood`, `builtin/bigint.blood`, `builtin/date.blood`
      - `600..=699`: `builtin/typed.blood`
-     - `700..=799`: `builtin/regexp_web.blood`
-4. **Standard Library Host Modules (`psychoscript-std`):** `std/host.blood`, `std/seal.blood`, `std/crypto.blood` (delegating to `std.crypto.*` with only Salsa20/XSalsa20-Poly1305 glue retained), `std/zip.blood` (delegating RFC 1951 deflate/inflate to `std.compress.deflate.*`).
-5. **Runtime, Snapshots & Entry Points:** `runtime.blood`, `snapshot.blood`, `diagnostic.blood`, `host.blood`, `os_abi.blood`, `api.blood`, `abi_support.blood`, plus `psychoscript/host/src/host.blood`, `psychoscript/ffi/src/{c_abi_os,abi}.blood`, and `psychoscript-cli/src/main.blood`.
+     - `700..=799`: `builtin/regexp.blood`, `builtin/web.blood`
+4. **Standard Library Host Modules (`psychoscript-std`):** `std/host.blood`, `std/fetch.blood` (SSRF `HttpScope`, URL/proxy helpers, and `fetch`), `std/seal.blood`, `std/crypto.blood` (delegating to `std.crypto.*` with only Salsa20/XSalsa20-Poly1305 glue retained), `std/zip.blood` (delegating RFC 1951 deflate/inflate to `std.compress.deflate.*`).
+5. **Runtime, Snapshots & Entry Points:** `runtime.blood`, `snapshot.blood` (facade over `snapshot/{encode,decode}.blood`), `diagnostic.blood`, `host.blood`, `os_abi.blood`, `api.blood`, `abi_support.blood`, plus `psychoscript/host/src/host.blood`, `psychoscript/ffi/src/{c_abi_os,abi}.blood`, and `psychoscript-cli/src/main.blood`.
 
 ## Native Blood API & OS Service Split
 

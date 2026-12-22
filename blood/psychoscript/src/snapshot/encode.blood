@@ -1,0 +1,1077 @@
+/// Snapshot JSON writer primitives and VM state encoder (see `snapshot.blood`).
+namespace ps
+
+// -- JSON writer: every push goes into one Bytes ------------------------------------------
+
+priv fn snap_w_bool(mut b: std.bytes.Bytes, x: bool) {
+    if x {
+        b.push_str("true")
+    } else {
+        b.push_str("false")
+    }
+}
+
+/// `\uXXXX` for a code unit.
+@overflow(wrap)
+priv fn snap_w_hex4(mut b: std.bytes.Bytes, v: u16) {
+    b.push_str("\\u")
+    b.push_byte(std.enc.hex_digit_lower(((v >> 12u16) & 0x0fu16).to_u64()))
+    b.push_byte(std.enc.hex_digit_lower(((v >> 8u16) & 0x0fu16).to_u64()))
+    b.push_byte(std.enc.hex_digit_lower(((v >> 4u16) & 0x0fu16).to_u64()))
+    b.push_byte(std.enc.hex_digit_lower((v & 0x0fu16).to_u64()))
+}
+
+/// `s` as a quoted JSON string. Control characters, the quote and the backslash are escaped;
+/// UTF-8 text (which a Blood `str` always is) passes through byte for byte.
+priv fn snap_w_escaped(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte(0x22u8)
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c == 0x22u8 || c == 0x5cu8 || c < 0x20u8 {
+            if i > start {
+                b.push_str_range(s, start, i - start)
+            }
+            if c == 0x22u8 {
+                b.push_str("\\\"")
+            } else if c == 0x5cu8 {
+                b.push_str("\\\\")
+            } else {
+                snap_w_hex4(mut b, c.to_u16())
+            }
+            i += 1u64
+            start = i
+        } else {
+            i += 1u64
+        }
+    }
+    if s.len() > start {
+        b.push_str_range(s, start, s.len() - start)
+    }
+    b.push_byte(0x22u8)
+}
+
+/// The bytes of `d` as a lowercase hex string, quoted.
+@overflow(wrap)
+priv fn snap_w_hex(mut b: std.bytes.Bytes, d: Vec<u8>) {
+    b.push_byte(0x22u8)
+    let n: u64 = d.len()
+    let i: u64 = 0u64
+    while i < n {
+        b.push_byte(std.enc.hex_digit_lower((d[i] >> 4u8).to_u64()))
+        b.push_byte(std.enc.hex_digit_lower((d[i] & 0x0fu8).to_u64()))
+        i += 1u64
+    }
+    b.push_byte(0x22u8)
+}
+
+priv fn snap_w_slots(mut b: std.bytes.Bytes, v: Vec<Slot>) {
+    b.push_byte(0x5bu8)
+    let n: u64 = v.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 {
+            b.push_byte(0x2cu8)
+        }
+        b.push_u64(v[i].raw)
+        i += 1u64
+    }
+    b.push_byte(0x5du8)
+}
+
+priv fn snap_w_u32s(mut b: std.bytes.Bytes, v: Vec<u32>) {
+    b.push_byte(0x5bu8)
+    let n: u64 = v.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 {
+            b.push_byte(0x2cu8)
+        }
+        b.push_u64(v[i].to_u64())
+        i += 1u64
+    }
+    b.push_byte(0x5du8)
+}
+
+priv fn snap_w_u16s(mut b: std.bytes.Bytes, v: Vec<u16>) {
+    b.push_byte(0x5bu8)
+    let n: u64 = v.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 {
+            b.push_byte(0x2cu8)
+        }
+        b.push_u64(v[i].to_u64())
+        i += 1u64
+    }
+    b.push_byte(0x5du8)
+}
+
+priv fn snap_w_strs(mut b: std.bytes.Bytes, v: Vec<str>) {
+    b.push_byte(0x5bu8)
+    let n: u64 = v.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 {
+            b.push_byte(0x2cu8)
+        }
+        snap_w_escaped(mut b, v[i])
+        i += 1u64
+    }
+    b.push_byte(0x5du8)
+}
+
+priv fn snap_w_handlers(mut b: std.bytes.Bytes, v: Vec<Handler>) {
+    b.push_byte(0x5bu8)
+    let n: u64 = v.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 {
+            b.push_byte(0x2cu8)
+        }
+        let h: Handler = v[i]
+        b.push_byte(0x5bu8)
+        b.push_u64(h.pc.to_u64())
+        b.push_byte(0x2cu8)
+        b.push_u64(h.sp.to_u64())
+        b.push_byte(0x2cu8)
+        snap_w_bool(mut b, h.is_finally)
+        b.push_byte(0x2cu8)
+        b.push_u64(h.frame_idx.to_u64())
+        b.push_byte(0x5du8)
+        i += 1u64
+    }
+    b.push_byte(0x5du8)
+}
+
+priv fn snap_w_props(mut b: std.bytes.Bytes, v: Vec<Prop>) {
+    b.push_byte(0x5bu8)
+    let n: u64 = v.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 {
+            b.push_byte(0x2cu8)
+        }
+        let p: Prop = v[i]
+        b.push_byte(0x5bu8)
+        b.push_u64(p.key.to_u64())
+        b.push_byte(0x2cu8)
+        snap_w_bool(mut b, p.is_sym)
+        b.push_byte(0x2cu8)
+        b.push_u64(p.flags.to_u64())
+        b.push_byte(0x2cu8)
+        b.push_u64(p.val.raw)
+        b.push_byte(0x5du8)
+        i += 1u64
+    }
+    b.push_byte(0x5du8)
+}
+
+priv fn snap_w_reaction(mut b: std.bytes.Bytes, x: Reaction) {
+    b.push_byte(0x5bu8)
+    b.push_u64(x.kind.to_u64())
+    b.push_byte(0x2cu8)
+    b.push_u64(x.on_fulfill.raw)
+    b.push_byte(0x2cu8)
+    b.push_u64(x.on_reject.raw)
+    b.push_byte(0x2cu8)
+    b.push_i64(x.child_promise.to_i64())
+    b.push_byte(0x2cu8)
+    b.push_u64(x.aux_id.to_u64())
+    b.push_byte(0x2cu8)
+    b.push_u64(x.aux_idx.to_u64())
+    b.push_byte(0x5du8)
+}
+
+priv fn snap_w_saved(mut b: std.bytes.Bytes, f: SavedFrame) {
+    b.push_byte(0x7bu8)
+    b.push_str("\"proto_id\":")
+    b.push_u64(f.proto_id.to_u64())
+    b.push_str(",\"pc\":")
+    b.push_u64(f.pc.to_u64())
+    b.push_str(",\"locals\":")
+    snap_w_slots(mut b, f.locals)
+    b.push_str(",\"upvals\":")
+    snap_w_u32s(mut b, f.upvals)
+    b.push_str(",\"stack\":")
+    snap_w_slots(mut b, f.stack)
+    b.push_str(",\"h\":")
+    snap_w_handlers(mut b, f.handlers)
+    b.push_str(",\"this\":")
+    b.push_u64(f.this_val.raw)
+    b.push_str(",\"callee\":")
+    b.push_u64(f.callee_val.raw)
+    b.push_str(",\"args_obj\":")
+    b.push_i64(f.args_obj.to_i64())
+    b.push_str(",\"yield_pc\":")
+    b.push_u64(f.yield_pc.to_u64())
+    b.push_str(",\"is_ctor\":")
+    snap_w_bool(mut b, f.is_ctor)
+    b.push_str(",\"ctor\":")
+    b.push_u64(f.ctor_obj.raw)
+    b.push_byte(0x7du8)
+}
+
+// -- capture ------------------------------------------------------------------------------
+
+priv fn snap_write_state(mut b: std.bytes.Bytes, vm: Vm) {
+    b.push_byte(0x7bu8)
+    b.push_str("\"source\":")
+    snap_w_escaped(mut b, vm.program.source)
+    b.push_str(",\"module_name\":")
+    snap_w_escaped(mut b, vm.program.module_name)
+    b.push_str(",\"source_hash\":")
+    b.push_u64(snap_fnv_str(vm.program.source))
+    b.push_str(",\"steps\":")
+    b.push_u64(vm.steps)
+    b.push_str(",\"rng_state\":")
+    b.push_u64(vm.rng_state)
+    b.push_str(",\"metadata_json\":")
+    snap_w_escaped(mut b, vm.metadata_json)
+    b.push_str(",\"logs\":")
+    snap_w_strs(mut b, vm.logs)
+    b.push_str(",\"dropped_logs\":")
+    b.push_u64(vm.dropped_logs)
+    snap_w_console(mut b, vm.console)
+    b.push_str(",\"builtin_watermark\":")
+    b.push_u64(vm.heap.builtin_watermark.to_u64())
+    b.push_str(",\"str_base\":")
+    b.push_u64(vm.strs.base_count.to_u64())
+    b.push_str(",\"user_strs\":")
+    snap_w_user_strs(mut b, vm)
+    b.push_str(",\"user_bigints\":")
+    snap_w_bigints(mut b, vm)
+    b.push_str(",\"user_accessors\":")
+    snap_w_accessors(mut b, vm)
+    b.push_str(",\"user_objs\":")
+    snap_w_objs(mut b, vm)
+    if vm.heap.combinators.len() > 0u64 {
+        b.push_str(",\"combinators\":")
+        snap_w_combinators(mut b, vm)
+    }
+    b.push_str(",\"cells\":")
+    snap_w_slots(mut b, vm.cells)
+    b.push_str(",\"globals\":")
+    snap_w_globals(mut b, vm)
+    b.push_str(",\"coroutines\":")
+    snap_w_coroutines(mut b, vm)
+    b.push_str(",\"jobs\":")
+    snap_w_jobs(mut b, vm)
+    b.push_str(",\"pending_calls\":")
+    snap_w_pending_calls(mut b, vm)
+    b.push_str(",\"session_exports\":")
+    b.push_u64(vm.session_exports.raw)
+    b.push_str(",\"program_done\":")
+    snap_w_bool(mut b, vm.program_done)
+    b.push_str(",\"program_rejected\":")
+    snap_w_bool(mut b, vm.program_rejected)
+    b.push_str(",\"program_result\":")
+    b.push_u64(vm.program_result.raw)
+    b.push_str(",\"next_call_id\":")
+    b.push_u64(vm.next_call_id)
+    b.push_str(",\"suspended\":")
+    snap_w_bool(mut b, vm.suspended)
+    b.push_str(",\"resumable\":")
+    snap_w_bool(mut b, vm.resumable)
+    if vm.batch_calls {
+        b.push_str(",\"batch_calls\":true")
+    }
+    // The budgets already spent travel with the state, so a suspend/resume cycle cannot hand the
+    // program a fresh `timeout_ms` or `slice_ms`. The runtime folds each run's elapsed time into
+    // these two counters right before it suspends, which is why reading them here needs no clock.
+    b.push_str(",\"active_us\":")
+    b.push_u64(vm.carried_active_us)
+    b.push_str(",\"slice_us\":")
+    b.push_u64(vm.carried_slice_us)
+    if vm.limits.has_max_result_bytes {
+        b.push_str(",\"maxResultBytes\":")
+        b.push_u64(vm.limits.max_result_bytes)
+    }
+    if vm.limits.has_max_objects {
+        b.push_str(",\"maxObjects\":")
+        b.push_u64(vm.limits.max_objects)
+    }
+    if vm.limits.has_max_strings {
+        b.push_str(",\"maxStrings\":")
+        b.push_u64(vm.limits.max_strings)
+    }
+    if vm.labels.live {
+        b.push_str(",\"labels\":")
+        snap_w_labels(mut b, vm.labels)
+    }
+    b.push_byte(0x7du8)
+}
+
+priv fn snap_w_labels(mut b: std.bytes.Bytes, st: LabelState) {
+    b.push_byte(0x7bu8)
+    b.push_str("\"sets\":[")
+    let n: u64 = st.table.sets.len()
+    for i in 0..n {
+        if i > 0u64 { b.push_byte(0x2cu8) }
+        b.push_byte(0x7bu8)
+        if st.table.sets[i].kind == LBL_SET_FLAT {
+            b.push_str("\"f\":")
+            snap_w_strs(mut b, st.table.sets[i].labels)
+        } else {
+            b.push_str("\"u\":[")
+            b.push_u64(st.table.sets[i].left.to_u64())
+            b.push_byte(0x2cu8)
+            b.push_u64(st.table.sets[i].right.to_u64())
+            b.push_byte(0x5du8)
+        }
+        b.push_byte(0x7du8)
+    }
+    b.push_str("],\"crossed\":")
+    b.push_u64(st.crossed.to_u64())
+    b.push_byte(0x7du8)
+}
+
+priv fn snap_w_console(mut b: std.bytes.Bytes, c: ConsoleState) {
+    b.push_str(",\"console\":")
+    b.push_byte(0x7bu8)
+    b.push_str("\"counts\":")
+    snap_w_pairs_u64(mut b, c.counts.keys(), c.counts.values())
+    b.push_str(",\"timers\":")
+    snap_w_pairs_i64(mut b, c.timers.keys(), c.timers.values())
+    b.push_str(",\"indent\":")
+    b.push_u64(c.indent.to_u64())
+    b.push_byte(0x7du8)
+}
+
+priv fn snap_w_pairs_u64(mut b: std.bytes.Bytes, ks: Vec<str>, vs: Vec<u64>) {
+    b.push_byte(0x5bu8)
+    let n: u64 = ks.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 {
+            b.push_byte(0x2cu8)
+        }
+        b.push_byte(0x5bu8)
+        snap_w_escaped(mut b, ks[i])
+        b.push_byte(0x2cu8)
+        b.push_u64(vs[i])
+        b.push_byte(0x5du8)
+        i += 1u64
+    }
+    b.push_byte(0x5du8)
+}
+
+priv fn snap_w_pairs_i64(mut b: std.bytes.Bytes, ks: Vec<str>, vs: Vec<i64>) {
+    b.push_byte(0x5bu8)
+    let n: u64 = ks.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 {
+            b.push_byte(0x2cu8)
+        }
+        b.push_byte(0x5bu8)
+        snap_w_escaped(mut b, ks[i])
+        b.push_byte(0x2cu8)
+        b.push_i64(vs[i])
+        b.push_byte(0x5du8)
+        i += 1u64
+    }
+    b.push_byte(0x5du8)
+}
+
+/// Every string from `base_count` on, with the UTF-16 code units of any non-ASCII entry (which
+/// is also how a lone surrogate keeps its exact spelling). Built-in atoms below the base are
+/// recreated by `str_table_new` and never travel.
+priv fn snap_w_user_strs(mut b: std.bytes.Bytes, vm: Vm) {
+    b.push_byte(0x5bu8)
+    let base: u64 = vm.strs.base_count.to_u64()
+    let n: u64 = vm.strs.entries.len()
+    let i: u64 = base
+    while i < n {
+        if i > base {
+            b.push_byte(0x2cu8)
+        }
+        b.push_byte(0x7bu8)
+        b.push_str("\"id\":")
+        b.push_u64(i)
+        b.push_str(",\"alive\":")
+        snap_w_bool(mut b, vm.strs.entries[i].alive)
+        b.push_str(",\"ascii\":")
+        let ascii: bool = vm.strs.entries[i].alive && vm.strs.entries[i].is_ascii
+        snap_w_bool(mut b, ascii)
+        if ascii {
+            b.push_str(",\"s\":")
+            snap_w_escaped(mut b, str_get_utf8(vm.strs, i.to_u32()))
+        } else if vm.strs.entries[i].alive {
+            b.push_str(",\"u16\":")
+            snap_w_u16s(mut b, vm.strs.entries[i].utf16)
+        }
+        b.push_byte(0x7du8)
+        i += 1u64
+    }
+    b.push_byte(0x5du8)
+}
+
+priv fn snap_w_bigints(mut b: std.bytes.Bytes, vm: Vm) {
+    b.push_byte(0x5bu8)
+    let n: u64 = vm.heap.bigints.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 {
+            b.push_byte(0x2cu8)
+        }
+        b.push_byte(0x7bu8)
+        b.push_str("\"neg\":")
+        snap_w_bool(mut b, vm.heap.bigints[i].neg)
+        b.push_str(",\"limbs\":")
+        snap_w_u32s(mut b, vm.heap.bigints[i].limbs)
+        b.push_byte(0x7du8)
+        i += 1u64
+    }
+    b.push_byte(0x5du8)
+}
+
+priv fn snap_w_accessors(mut b: std.bytes.Bytes, vm: Vm) {
+    b.push_byte(0x5bu8)
+    let n: u64 = vm.heap.accessors.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 {
+            b.push_byte(0x2cu8)
+        }
+        let a: AccessorObj = vm.heap.accessors[i]
+        b.push_byte(0x5bu8)
+        b.push_u64(a.get.raw)
+        b.push_byte(0x2cu8)
+        b.push_u64(a.set.raw)
+        b.push_byte(0x5du8)
+        i += 1u64
+    }
+    b.push_byte(0x5du8)
+}
+
+priv fn snap_w_combinator(mut b: std.bytes.Bytes, vm: Vm, at: u64) {
+    b.push_byte(0x7bu8)
+    b.push_str("\"kind\":")
+    b.push_u64(vm.heap.combinators[at].kind.to_u64())
+    if vm.heap.combinators[at].done {
+        b.push_str(",\"promise\":0,\"results\":[],\"rem\":0,\"done\":true")
+    } else {
+        b.push_str(",\"promise\":")
+        b.push_u64(vm.heap.combinators[at].promise_id.to_u64())
+        b.push_str(",\"results\":")
+        snap_w_slots(mut b, vm.heap.combinators[at].results)
+        b.push_str(",\"rem\":")
+        b.push_u64(vm.heap.combinators[at].remaining.to_u64())
+        b.push_str(",\"done\":false")
+    }
+    b.push_byte(0x7du8)
+}
+
+/// Writes `vm.heap.combinators` in arena order. `heap_alloc_combinator` stores combinators outside
+/// `vm.heap.objs`, so `snap_w_objs` never visits them; finished slots are emitted blank because the
+/// collector stops rooting them once `done` is set.
+priv fn snap_w_combinators(mut b: std.bytes.Bytes, vm: Vm) {
+    b.push_byte(0x5bu8)
+    let n: u64 = vm.heap.combinators.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 {
+            b.push_byte(0x2cu8)
+        }
+        snap_w_combinator(mut b, vm, i)
+        i += 1u64
+    }
+    b.push_byte(0x5du8)
+}
+
+priv fn snap_w_objs(mut b: std.bytes.Bytes, vm: Vm) {
+    b.push_byte(0x5bu8)
+    let wm: u64 = vm.heap.builtin_watermark.to_u64()
+    let n: u64 = vm.heap.objs.len()
+    let i: u64 = wm
+    while i < n {
+        if i > wm {
+            b.push_byte(0x2cu8)
+        }
+        snap_w_one_obj(mut b, vm, i)
+        i += 1u64
+    }
+    b.push_byte(0x5du8)
+}
+
+priv fn snap_w_one_obj(mut b: std.bytes.Bytes, vm: Vm, id: u64) {
+    let alive: bool = vm.heap.objs[id].alive
+    let kind: u8 = vm.heap.objs[id].kind
+    let payload: u32 = vm.heap.objs[id].payload
+    b.push_byte(0x7bu8)
+    b.push_str("\"id\":")
+    b.push_u64(id)
+    b.push_str(",\"alive\":")
+    snap_w_bool(mut b, alive)
+    b.push_str(",\"proto\":")
+    b.push_i64(vm.heap.objs[id].proto.to_i64())
+    b.push_str(",\"flags\":")
+    b.push_u64(vm.heap.objs[id].flags.to_u64())
+    b.push_str(",\"kind\":")
+    b.push_u64(kind.to_u64())
+    b.push_str(",\"payload\":")
+    b.push_u64(payload.to_u64())
+    b.push_str(",\"props\":")
+    snap_w_props(mut b, vm.heap.objs[id].props)
+    if alive {
+        snap_w_obj_payload(mut b, vm, kind, payload)
+    }
+    b.push_byte(0x7du8)
+}
+
+priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, vm: Vm, kind: u8, payload: u32) {
+    let at: u64 = payload.to_u64()
+    if kind == KIND_ARRAY || kind == KIND_ARGUMENTS {
+        b.push_str(",\"arr\":")
+        if at < vm.heap.arrays.len() {
+            snap_w_slots(mut b, vm.heap.arrays[at])
+        } else {
+            b.push_str("[]")
+        }
+        return
+    }
+    if kind == KIND_CLOSURE {
+        if at >= vm.heap.closures.len() {
+            return
+        }
+        b.push_str(",\"cl\":")
+        b.push_byte(0x7bu8)
+        b.push_str("\"proto_id\":")
+        b.push_u64(vm.heap.closures[at].proto_id.to_u64())
+        b.push_str(",\"upvals\":")
+        snap_w_u32s(mut b, vm.heap.closures[at].upvals)
+        b.push_str(",\"this\":")
+        b.push_u64(vm.heap.closures[at].bound_this.raw)
+        b.push_str(",\"home\":")
+        b.push_u64(vm.heap.closures[at].home.raw)
+        b.push_str(",\"fields\":")
+        b.push_i64(vm.heap.closures[at].fields_proto.to_i64())
+        b.push_str(",\"parent\":")
+        b.push_i64(vm.heap.closures[at].class_parent.to_i64())
+        b.push_byte(0x7du8)
+        return
+    }
+    if kind == KIND_NATIVE {
+        if at >= vm.heap.natives.len() {
+            return
+        }
+        b.push_str(",\"nat\":")
+        b.push_byte(0x7bu8)
+        b.push_str("\"id\":")
+        b.push_u64(vm.heap.natives[at].native_id.to_u64())
+        b.push_str(",\"data\":")
+        b.push_i64(vm.heap.natives[at].data)
+        b.push_str(",\"name\":")
+        b.push_u64(vm.heap.natives[at].name.to_u64())
+        b.push_str(",\"len\":")
+        b.push_u64(vm.heap.natives[at].length.to_u64())
+        b.push_str(",\"ctor\":")
+        snap_w_bool(mut b, vm.heap.natives[at].is_ctor)
+        b.push_str(",\"host\":")
+        snap_w_bool(mut b, vm.heap.natives[at].is_host)
+        b.push_str(",\"host_idx\":")
+        b.push_u64(vm.heap.natives[at].host_fn_idx.to_u64())
+        b.push_byte(0x7du8)
+        return
+    }
+    if kind == KIND_BOUND {
+        if at >= vm.heap.bounds.len() {
+            return
+        }
+        b.push_str(",\"bnd\":")
+        b.push_byte(0x7bu8)
+        b.push_str("\"target\":")
+        b.push_u64(vm.heap.bounds[at].target.raw)
+        b.push_str(",\"this\":")
+        b.push_u64(vm.heap.bounds[at].this_arg.raw)
+        b.push_str(",\"args\":")
+        snap_w_slots(mut b, vm.heap.bounds[at].args)
+        b.push_byte(0x7du8)
+        return
+    }
+    if kind == KIND_MAP || kind == KIND_SET || kind == KIND_WEAKMAP || kind == KIND_WEAKSET {
+        b.push_str(",\"entries\":")
+        snap_w_omap(mut b, vm, at)
+        return
+    }
+    if kind == KIND_PROMISE {
+        if at >= vm.heap.promises.len() {
+            return
+        }
+        b.push_str(",\"prom\":")
+        b.push_byte(0x7bu8)
+        b.push_str("\"state\":")
+        b.push_u64(vm.heap.promises[at].state.to_u64())
+        b.push_str(",\"result\":")
+        b.push_u64(vm.heap.promises[at].result.raw)
+        b.push_str(",\"handled\":")
+        snap_w_bool(mut b, vm.heap.promises[at].handled)
+        b.push_str(",\"throw_offset\":")
+        b.push_u64(vm.heap.promises[at].throw_offset.to_u64())
+        b.push_str(",\"rx\":")
+        b.push_byte(0x5bu8)
+        let wrote_rx: u64 = 0u64
+        if heap_prom_has_r0(vm.heap, at) {
+            snap_w_reaction(mut b, vm.heap.prom_r0[at])
+            wrote_rx = 1u64
+        }
+        let rn: u64 = vm.heap.promises[at].reactions.len()
+        let ri: u64 = 0u64
+        while ri < rn {
+            if wrote_rx > 0u64 {
+                b.push_byte(0x2cu8)
+            }
+            snap_w_reaction(mut b, vm.heap.promises[at].reactions[ri])
+            wrote_rx += 1u64
+            ri += 1u64
+        }
+        b.push_byte(0x5du8)
+        b.push_byte(0x7du8)
+        return
+    }
+    if kind == KIND_GENERATOR || kind == KIND_ASYNC_GENERATOR {
+        if at >= vm.heap.generators.len() {
+            return
+        }
+        b.push_str(",\"gen\":")
+        b.push_byte(0x7bu8)
+        b.push_str("\"state\":")
+        b.push_u64(vm.heap.generators[at].state.to_u64())
+        b.push_str(",\"async\":")
+        snap_w_bool(mut b, vm.heap.generators[at].is_async)
+        b.push_str(",\"sf\":")
+        snap_w_saved(mut b, vm.heap.generators[at].saved)
+        b.push_str(",\"q\":")
+        b.push_byte(0x5bu8)
+        let qn: u64 = vm.heap.generators[at].queue.len()
+        let qi: u64 = 0u64
+        while qi < qn {
+            if qi > 0u64 {
+                b.push_byte(0x2cu8)
+            }
+            b.push_byte(0x5bu8)
+            b.push_u64(vm.heap.generators[at].queue[qi].req_kind.to_u64())
+            b.push_byte(0x2cu8)
+            b.push_u64(vm.heap.generators[at].queue[qi].arg.raw)
+            b.push_byte(0x2cu8)
+            b.push_u64(vm.heap.generators[at].queue[qi].promise_id.to_u64())
+            b.push_byte(0x5du8)
+            qi += 1u64
+        }
+        b.push_byte(0x5du8)
+        b.push_str(",\"delegate\":")
+        b.push_u64(vm.heap.generators[at].delegate_iter.raw)
+        b.push_byte(0x7du8)
+        return
+    }
+    if kind == KIND_STORAGE {
+        if at >= vm.heap.storages.len() {
+            return
+        }
+        b.push_str(",\"sto\":")
+        b.push_byte(0x7bu8)
+        b.push_str("\"data\":")
+        snap_w_hex(mut b, vm.heap.storages[at].data)
+        b.push_str(",\"detached\":")
+        snap_w_bool(mut b, vm.heap.storages[at].detached)
+        b.push_str(",\"buffer\":")
+        b.push_i64(vm.heap.storages[at].buffer_obj.to_i64())
+        b.push_byte(0x7du8)
+        return
+    }
+    if kind == KIND_TYPED_VIEW {
+        if at >= vm.heap.typed_views.len() {
+            return
+        }
+        b.push_str(",\"tv\":")
+        b.push_byte(0x7bu8)
+        b.push_str("\"store\":")
+        b.push_u64(vm.heap.typed_views[at].store_id.to_u64())
+        b.push_str(",\"off\":")
+        b.push_u64(vm.heap.typed_views[at].byte_offset)
+        b.push_str(",\"blen\":")
+        b.push_u64(vm.heap.typed_views[at].byte_len)
+        b.push_str(",\"elen\":")
+        b.push_u64(vm.heap.typed_views[at].elem_len)
+        b.push_str(",\"elem\":")
+        b.push_u64(vm.heap.typed_views[at].elem_kind.to_u64())
+        b.push_str(",\"buffer\":")
+        b.push_i64(vm.heap.typed_views[at].buffer_obj.to_i64())
+        b.push_byte(0x7du8)
+        return
+    }
+    if kind == KIND_REGEXP {
+        if at >= vm.heap.regexps.len() {
+            return
+        }
+        b.push_str(",\"re\":")
+        b.push_byte(0x7bu8)
+        b.push_str("\"pattern\":")
+        b.push_u64(vm.heap.regexps[at].pattern.to_u64())
+        b.push_str(",\"flags\":")
+        b.push_u64(vm.heap.regexps[at].flags.to_u64())
+        b.push_str(",\"last\":")
+        b.push_u64(vm.heap.regexps[at].last_index.raw)
+        b.push_byte(0x7du8)
+        return
+    }
+    if kind == KIND_DATE {
+        if at >= vm.heap.dates.len() {
+            return
+        }
+        b.push_str(",\"date\":")
+        b.push_u64(vm.heap.dates[at].to_bits())
+        return
+    }
+    if kind == KIND_ERROR {
+        if at >= vm.heap.errors.len() {
+            return
+        }
+        b.push_str(",\"err\":")
+        b.push_byte(0x7bu8)
+        b.push_str("\"kind\":")
+        b.push_u64(vm.heap.errors[at].kind_name.to_u64())
+        b.push_str(",\"message\":")
+        b.push_u64(vm.heap.errors[at].message.to_u64())
+        b.push_str(",\"stack\":")
+        b.push_u64(vm.heap.errors[at].stack_str.to_u64())
+        b.push_str(",\"host\":")
+        snap_w_escaped(mut b, vm.heap.errors[at].host_kind)
+        b.push_str(",\"off\":")
+        b.push_u64(vm.heap.errors[at].offset.to_u64())
+        b.push_str(",\"has_off\":")
+        snap_w_bool(mut b, vm.heap.errors[at].has_offset)
+        b.push_byte(0x7du8)
+        return
+    }
+    if kind == KIND_ITER {
+        if at >= vm.heap.iters.len() {
+            return
+        }
+        b.push_str(",\"iter\":")
+        b.push_byte(0x7bu8)
+        b.push_str("\"kind\":")
+        b.push_u64(vm.heap.iters[at].kind.to_u64())
+        b.push_str(",\"target\":")
+        b.push_u64(vm.heap.iters[at].target.raw)
+        b.push_str(",\"index\":")
+        b.push_u64(vm.heap.iters[at].index)
+        b.push_str(",\"sub\":")
+        b.push_u64(vm.heap.iters[at].sub_kind.to_u64())
+        b.push_str(",\"done\":")
+        snap_w_bool(mut b, vm.heap.iters[at].done)
+        b.push_str(",\"cb\":")
+        b.push_u64(vm.heap.iters[at].callback.raw)
+        b.push_str(",\"limit\":")
+        b.push_u64(vm.heap.iters[at].limit)
+        b.push_str(",\"keys\":")
+        snap_w_u32s(mut b, vm.heap.iters[at].extra_keys)
+        b.push_str(",\"inner\":")
+        b.push_u64(vm.heap.iters[at].inner_iter.raw)
+        b.push_byte(0x7du8)
+        return
+    }
+    if kind == KIND_URL {
+        if at >= vm.heap.urls.len() {
+            return
+        }
+        b.push_str(",\"url\":")
+        b.push_byte(0x7bu8)
+        b.push_str("\"href\":")
+        snap_w_escaped(mut b, vm.heap.urls[at].href)
+        b.push_str(",\"protocol\":")
+        snap_w_escaped(mut b, vm.heap.urls[at].protocol)
+        b.push_str(",\"username\":")
+        snap_w_escaped(mut b, vm.heap.urls[at].username)
+        b.push_str(",\"password\":")
+        snap_w_escaped(mut b, vm.heap.urls[at].password)
+        b.push_str(",\"hostname\":")
+        snap_w_escaped(mut b, vm.heap.urls[at].hostname)
+        b.push_str(",\"port\":")
+        snap_w_escaped(mut b, vm.heap.urls[at].port)
+        b.push_str(",\"pathname\":")
+        snap_w_escaped(mut b, vm.heap.urls[at].pathname)
+        b.push_str(",\"search\":")
+        snap_w_escaped(mut b, vm.heap.urls[at].search)
+        b.push_str(",\"hash\":")
+        snap_w_escaped(mut b, vm.heap.urls[at].hash)
+        b.push_str(",\"params\":")
+        b.push_i64(vm.heap.urls[at].params_obj.to_i64())
+        b.push_byte(0x7du8)
+        return
+    }
+    if kind == KIND_SEARCH_PARAMS {
+        if at >= vm.heap.search_params.len() {
+            return
+        }
+        b.push_str(",\"sp\":")
+        b.push_byte(0x7bu8)
+        b.push_str("\"entries\":")
+        snap_w_kvpairs(mut b, vm.heap.search_params[at].entries)
+        b.push_str(",\"url\":")
+        b.push_i64(vm.heap.search_params[at].url_obj.to_i64())
+        b.push_byte(0x7du8)
+        return
+    }
+    if kind == KIND_HEADERS {
+        if at >= vm.heap.headers.len() {
+            return
+        }
+        b.push_str(",\"hd\":")
+        b.push_byte(0x7bu8)
+        b.push_str("\"entries\":")
+        snap_w_kvpairs(mut b, vm.heap.headers[at].entries)
+        b.push_byte(0x7du8)
+        return
+    }
+    if kind == KIND_NAMESPACE {
+        if at >= vm.heap.namespaces.len() {
+            return
+        }
+        b.push_str(",\"ns\":")
+        b.push_byte(0x7bu8)
+        b.push_str("\"idx\":")
+        b.push_u64(vm.heap.namespaces[at].ns_idx.to_u64())
+        b.push_str(",\"path\":")
+        snap_w_strs(mut b, vm.heap.namespaces[at].path)
+        b.push_byte(0x7du8)
+        return
+    }
+    if kind == KIND_TEXT_DECODER {
+        if at >= vm.heap.text_decoders.len() {
+            return
+        }
+        b.push_str(",\"td\":")
+        b.push_byte(0x7bu8)
+        b.push_str("\"enc\":")
+        snap_w_escaped(mut b, vm.heap.text_decoders[at].encoding)
+        b.push_str(",\"fatal\":")
+        snap_w_bool(mut b, vm.heap.text_decoders[at].fatal)
+        b.push_str(",\"bom\":")
+        snap_w_bool(mut b, vm.heap.text_decoders[at].ignore_bom)
+        b.push_str(",\"seen\":")
+        snap_w_bool(mut b, vm.heap.text_decoders[at].bom_seen)
+        b.push_str(",\"pending\":")
+        snap_w_hex(mut b, vm.heap.text_decoders[at].pending)
+        b.push_byte(0x7du8)
+        return
+    }
+    if kind == KIND_BOXED_PRIM {
+        if at >= vm.heap.boxed_prims.len() {
+            return
+        }
+        b.push_str(",\"box\":")
+        b.push_u64(vm.heap.boxed_prims[at].raw)
+        return
+    }
+    if kind == KIND_LABELED {
+        if at >= vm.heap.labeled.len() {
+            return
+        }
+        b.push_str(",\"lbl\":{\"k\":")
+        b.push_u64(vm.heap.labeled[at].kind.to_u64())
+        b.push_str(",\"v\":")
+        b.push_u64(vm.heap.labeled[at].inner.raw)
+        b.push_str(",\"s\":")
+        b.push_u64(vm.heap.labeled[at].set.to_u64())
+        b.push_str(",\"p\":[")
+        let pn: u64 = vm.heap.labeled[at].parts.len()
+        for pi in 0..pn {
+            if pi > 0u64 { b.push_byte(0x2cu8) }
+            b.push_byte(0x5bu8)
+            b.push_u64(vm.heap.labeled[at].parts[pi].start.to_u64())
+            b.push_byte(0x2cu8)
+            b.push_u64(vm.heap.labeled[at].parts[pi].end.to_u64())
+            b.push_byte(0x2cu8)
+            b.push_u64(vm.heap.labeled[at].parts[pi].set.to_u64())
+            b.push_byte(0x5du8)
+        }
+        b.push_str("],\"op\":")
+        snap_w_escaped(mut b, vm.heap.labeled[at].op)
+        b.push_str(",\"in\":[")
+        let inn: u64 = vm.heap.labeled[at].inputs.len()
+        for ii in 0..inn {
+            if ii > 0u64 { b.push_byte(0x2cu8) }
+            b.push_byte(0x5bu8)
+            b.push_u64(vm.heap.labeled[at].inputs[ii].val.raw)
+            b.push_byte(0x2cu8)
+            b.push_u64(vm.heap.labeled[at].inputs[ii].set.to_u64())
+            b.push_byte(0x5du8)
+        }
+        b.push_str("]}")
+        return
+    }
+    if kind == KIND_COMBINATOR {
+        if at >= vm.heap.combinators.len() {
+            return
+        }
+        b.push_str(",\"comb\":")
+        snap_w_combinator(mut b, vm, at)
+        return
+    }
+}
+
+priv fn snap_w_omap(mut b: std.bytes.Bytes, vm: Vm, at: u64) {
+    b.push_byte(0x5bu8)
+    if at < vm.heap.maps.len() {
+        let n: u64 = vm.heap.maps[at].entries.len()
+        let i: u64 = 0u64
+        let wrote: bool = false
+        while i < n {
+            if vm.heap.maps[at].entries[i].alive {
+                if wrote {
+                    b.push_byte(0x2cu8)
+                }
+                wrote = true
+                b.push_byte(0x5bu8)
+                b.push_u64(vm.heap.maps[at].entries[i].key.raw)
+                b.push_byte(0x2cu8)
+                b.push_u64(vm.heap.maps[at].entries[i].val.raw)
+                b.push_byte(0x5du8)
+            }
+            i += 1u64
+        }
+    }
+    b.push_byte(0x5du8)
+}
+
+priv fn snap_w_kvpairs(mut b: std.bytes.Bytes, v: Vec<KeyValPair>) {
+    b.push_byte(0x5bu8)
+    let n: u64 = v.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 {
+            b.push_byte(0x2cu8)
+        }
+        b.push_byte(0x5bu8)
+        snap_w_escaped(mut b, v[i].key)
+        b.push_byte(0x2cu8)
+        snap_w_escaped(mut b, v[i].val)
+        b.push_byte(0x5du8)
+        i += 1u64
+    }
+    b.push_byte(0x5du8)
+}
+
+/// Whether `raw` names a built-in object (one the restoring build recreates identically). Those
+/// global bindings are left out; everything else, including a built-in global the program
+/// overwrote with a number or a user object, is written.
+priv fn snap_global_builtin(vm: Vm, raw: Slot) -> bool {
+    if !val_is_obj(raw) {
+        return false
+    }
+    let id: u64 = val_as_id(raw).to_u64()
+    if id >= vm.heap.objs.len() {
+        return false
+    }
+    (vm.heap.objs[id].flags & OBJ_BUILTIN) != 0u8
+}
+
+priv fn snap_w_globals(mut b: std.bytes.Bytes, vm: Vm) {
+    b.push_byte(0x5bu8)
+    let ks: Vec<u32> = vm.globals.keys()
+    let vs: Vec<Slot> = vm.globals.values()
+    let n: u64 = ks.len()
+    let i: u64 = 0u64
+    let wrote: bool = false
+    while i < n {
+        let raw: Slot = vs[i]
+        if !snap_global_builtin(vm, raw) {
+            if wrote {
+                b.push_byte(0x2cu8)
+            }
+            wrote = true
+            b.push_byte(0x5bu8)
+            snap_w_escaped(mut b, str_get_utf8(vm.strs, ks[i]))
+            b.push_byte(0x2cu8)
+            b.push_u64(raw.raw)
+            b.push_byte(0x5du8)
+        }
+        i += 1u64
+    }
+    b.push_byte(0x5du8)
+}
+
+priv fn snap_w_coroutines(mut b: std.bytes.Bytes, vm: Vm) {
+    b.push_byte(0x5bu8)
+    let n: u64 = vm.coroutines.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 {
+            b.push_byte(0x2cu8)
+        }
+        b.push_byte(0x7bu8)
+        b.push_str("\"sf\":")
+        snap_w_saved(mut b, vm.coroutines[i].saved)
+        b.push_str(",\"promise\":")
+        b.push_i64(vm.coroutines[i].promise_id.to_i64())
+        b.push_str(",\"done\":")
+        snap_w_bool(mut b, vm.coroutines[i].done)
+        b.push_str(",\"program\":")
+        snap_w_bool(mut b, vm.coroutines[i].is_program)
+        b.push_byte(0x7du8)
+        i += 1u64
+    }
+    b.push_byte(0x5du8)
+}
+
+priv fn snap_w_jobs(mut b: std.bytes.Bytes, vm: Vm) {
+    b.push_byte(0x5bu8)
+    let n: u64 = vm.jobs.len()
+    let i: u64 = vm.jobs_head
+    let wrote: bool = false
+    while i < n {
+        if wrote {
+            b.push_byte(0x2cu8)
+        }
+        wrote = true
+        b.push_byte(0x7bu8)
+        b.push_str("\"kind\":")
+        b.push_u64(vm.jobs[i].kind.to_u64())
+        b.push_str(",\"rx\":")
+        snap_w_reaction(mut b, vm.jobs[i].reaction)
+        b.push_str(",\"reject\":")
+        snap_w_bool(mut b, vm.jobs[i].is_reject)
+        b.push_str(",\"value\":")
+        b.push_u64(vm.jobs[i].value.raw)
+        b.push_str(",\"promise\":")
+        b.push_u64(vm.jobs[i].promise_id.to_u64())
+        b.push_str(",\"thenable\":")
+        b.push_u64(vm.jobs[i].thenable.raw)
+        b.push_str(",\"then_fn\":")
+        b.push_u64(vm.jobs[i].then_fn.raw)
+        b.push_byte(0x7du8)
+        i += 1u64
+    }
+    b.push_byte(0x5du8)
+}
+
+priv fn snap_w_pending_calls(mut b: std.bytes.Bytes, vm: Vm) {
+    b.push_byte(0x5bu8)
+    let n: u64 = vm.pending_calls.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 {
+            b.push_byte(0x2cu8)
+        }
+        b.push_byte(0x7bu8)
+        b.push_str("\"call_id\":")
+        b.push_u64(vm.pending_calls[i].call_id)
+        b.push_str(",\"path\":")
+        snap_w_escaped(mut b, vm.pending_calls[i].path)
+        b.push_str(",\"args\":")
+        snap_w_escaped(mut b, vm.pending_calls[i].args_json)
+        b.push_str(",\"promise\":")
+        b.push_u64(vm.pending_calls[i].promise_id.to_u64())
+        b.push_str(",\"flags\":")
+        b.push_u64(vm.pending_calls[i].flags.to_u64())
+        b.push_str(",\"settled\":")
+        snap_w_bool(mut b, vm.pending_calls[i].settled)
+        b.push_byte(0x7du8)
+        i += 1u64
+    }
+    b.push_byte(0x5du8)
+}
+
