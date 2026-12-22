@@ -4,7 +4,7 @@ set -euo pipefail
 # Build the pure-Blood PsychoScript runtime shared library, C11 header, and native CLI.
 #
 # Outputs (in blood/bin/):
-#   libpsychoscript_blood.{dylib,so}  C11 shared library (22 ps_* entry points)
+#   libpsychoscript_blood.{dylib,so}  C11 shared library (34 public ps_* entry points)
 #   psychoscript_blood.h              Generated C11 header
 #   psychoscript-blood                Native Blood CLI (--eval, --file, --bench)
 #
@@ -56,19 +56,14 @@ CLI_OUT="bin/psychoscript-blood"
 
 BLOOD_REPO=${BLOOD_REPO:-../../blood-private} ./psychoscript/deps.sh
 
-echo "==> blood load ."
-blood load .
+echo "==> blood load --stage-only ."
+blood load --stage-only .
 
 echo "==> blood build ps.main --cdylib -> ${LIB_OUT} (+ ${HEADER_OUT})"
 blood build ps.main --cdylib --emit-header "$HEADER_OUT" -o "$LIB_OUT"
 
 echo "==> blood build ps.main -> ${CLI_OUT}"
 blood build ps.main -o "$CLI_OUT"
-
-if [ "$OS" = "Darwin" ]; then
-    echo "==> codesign (macOS ad-hoc)"
-    codesign --force -s - "$LIB_OUT" "$CLI_OUT"
-fi
 
 if [ "$RUN_SMOKE" -eq 1 ]; then
     CC="${CC:-cc}"
