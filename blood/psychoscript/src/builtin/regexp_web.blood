@@ -2559,46 +2559,37 @@ priv fn bi_web_parse_url(input: str, base: Option<BiWebUrlParts>) -> Option<BiWe
     .None
 }
 
-// Serialize the parts into an href.
-priv fn bi_web_url_serialize(protocol: str, username: str, password: str, hostname: str, port: str, pathname: str, search: str, hash: str) -> str {
-    let out: str = std.text.with_capacity(protocol.len + username.len + password.len + hostname.len + port.len + pathname.len + search.len + hash.len + 8u64)
-    out.push(protocol)
-    let scheme: str = if protocol.len > 0u64 { protocol[0u64..(protocol.len - 1u64)].clone() } else { "" }
-    let authority: bool = bi_web_is_special(scheme) || hostname.len > 0u64 || username.len > 0u64 || password.len > 0u64 || port.len > 0u64
+// Serialize the parts of `u` into an href.
+priv fn bi_web_url_serialize(u: UrlObj) -> str {
+    let out: str = std.text.with_capacity(u.protocol.len + u.username.len + u.password.len + u.hostname.len + u.port.len + u.pathname.len + u.search.len + u.hash.len + 8u64)
+    out.push(u.protocol)
+    let scheme: str = if u.protocol.len > 0u64 { u.protocol[0u64..(u.protocol.len - 1u64)].clone() } else { "" }
+    let authority: bool = bi_web_is_special(scheme) || u.hostname.len > 0u64 || u.username.len > 0u64 || u.password.len > 0u64 || u.port.len > 0u64
     if authority {
         out.push("//")
-        if username.len > 0u64 || password.len > 0u64 {
-            out.push(username)
-            if password.len > 0u64 {
+        if u.username.len > 0u64 || u.password.len > 0u64 {
+            out.push(u.username)
+            if u.password.len > 0u64 {
                 out.push(":")
-                out.push(password)
+                out.push(u.password)
             }
             out.push("@")
         }
-        out.push(hostname)
-        if port.len > 0u64 {
+        out.push(u.hostname)
+        if u.port.len > 0u64 {
             out.push(":")
-            out.push(port)
+            out.push(u.port)
         }
     }
-    out.push(pathname)
-    out.push(search)
-    out.push(hash)
+    out.push(u.pathname)
+    out.push(u.search)
+    out.push(u.hash)
     out
 }
 
 // Recompute href for the URL at arena index p.
 priv fn bi_web_url_rebuild_at(mut vm: Vm, p: u64) {
-    let href: str = bi_web_url_serialize(
-        vm.heap.urls[p].protocol,
-        vm.heap.urls[p].username,
-        vm.heap.urls[p].password,
-        vm.heap.urls[p].hostname,
-        vm.heap.urls[p].port,
-        vm.heap.urls[p].pathname,
-        vm.heap.urls[p].search,
-        vm.heap.urls[p].hash,
-    )
+    let href: str = bi_web_url_serialize(vm.heap.urls[p])
     vm.heap.urls[p].href = href
 }
 
@@ -3569,7 +3560,7 @@ priv fn bi_web_headers_append(mut entries: Vec<KeyValPair>, pair: KeyValPair) {
     let i: u64 = 0u64
     while i < entries.len() {
         if entries[i].key == pair.key && pair.key != "set-cookie" {
-            let joined: str = bi_web_concat3(entries[i].val, ", ", pair.val.clone())
+            let joined: str = bi_web_concat3(entries[i].val, ", ", pair.val)
             entries[i].val = joined
             return
         }

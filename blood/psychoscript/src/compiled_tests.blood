@@ -289,12 +289,12 @@ test "compiled: respects source, module name, mode, labels, limits, and script v
 
         // 4. Limits respected even on cache hit & pre-compiled script (max_source_bytes, max_array_length, timeout_ms)
         let lim_src: ps.Script = ps.Script { name: "lim.js", code: "const x = '012345678901234567890123456789'; return x.length;" }
-        let ok_lim: ps.Outcome = ps.run_pure_cached(ps.run_spec_default(), lim_src.clone())
+        let ok_lim: ps.Outcome = ps.run_pure_cached(ps.run_spec_default(), lim_src)
         assert ok_lim.result is ps.RunResult.Done { .. }
 
         let small_spec: ps.RunSpec = ps.run_spec_default()
         small_spec.limits.max_source_bytes = .Some(16u64)
-        let rej_cached: ps.Outcome = ps.run_pure_cached(small_spec.clone(), lim_src.clone())
+        let rej_cached: ps.Outcome = ps.run_pure_cached(small_spec, lim_src)
         match rej_cached.result {
             ps.RunResult.Failed { error } => assert error.kind == "ParseError" && error.message.contains("larger than 16 bytes"),
             _ => assert false,
@@ -323,7 +323,7 @@ test "compiled: respects source, module name, mode, labels, limits, and script v
         let as_script: ps.Outcome = ps.run_pure_cached(ps.run_spec_default(), ps.Script { name: "same.js", code: await_code.clone() })
         match as_script.result { ps.RunResult.Done { value: ps.Value.Number { value: n } } => assert n == 99.0f64, _ => assert false }
 
-        TccModCtrl.set("same.js", await_code.clone(), "other.js", "return 0;")
+        TccModCtrl.set("same.js", await_code, "other.js", "return 0;")
         let as_mod: ps.Outcome = ps.run_pure_cached(ps.run_spec_default(), ps.Script { name: "caller.js", code: "return __ps_module('mod_a');" })
         match as_mod.result {
             ps.RunResult.Failed { error } => assert error.message.contains("await"),
@@ -363,7 +363,7 @@ test "compiled: labels false vs true preserve exact decision/derivation places w
         spec_on.labels = true
         spec_on.derive_prefixes = ["pending:"]
         spec_on.globals = [ps.Global.HostFn { name: "__h_pending_num" }]
-        let out_on: ps.Outcome = ps.run_pure_cached(spec_on.clone(), script.clone())
+        let out_on: ps.Outcome = ps.run_pure_cached(spec_on, script)
         assert out_on.result is ps.RunResult.Done { .. }
         let drvs: Vec<ps.Derivation> = TthMockCtrl.derivations_snapshot()
         let decs: Vec<ps.Decision> = TthMockCtrl.decisions_snapshot()

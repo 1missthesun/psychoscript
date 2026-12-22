@@ -27,20 +27,20 @@ priv fn tlbl_run_with(cfg: LabelConfig, bindings: str, code: str) -> (OutcomeDat
         if berr is .Some(msg) {
             vm.has_fatal = true
             vm.fatal = diag_new(DIAG_EXECUTION_FAILURE, msg)
-            let od: OutcomeData = diag_outcome_err(vm.fatal.clone(), [], [], false, "")
+            let od: OutcomeData = diag_outcome_err(vm.fatal, [], [], false, "")
             return (od, [], [])
         }
         let comp: CompileResult = comp_compile(code, "", lim.max_source_bytes, mut vm.strs)
         if !comp.ok {
-            let od: OutcomeData = diag_outcome_err(comp.error.clone(), [], [], false, "")
+            let od: OutcomeData = diag_outcome_err(comp.error, [], [], false, "")
             return (od, [], [])
         }
         vm_load_program(mut vm, move comp.program)
         vm_run_program(mut vm)
         let od: OutcomeData = if vm.labels.has_aborted {
-            diag_outcome_err(vm.labels.aborted.clone(), vm.logs.clone(), [], false, vm.metadata_json)
+            diag_outcome_err(vm.labels.aborted, vm.logs, [], false, vm.metadata_json)
         } else if vm.has_fatal {
-            diag_outcome_err(vm.fatal.clone(), vm.logs.clone(), vm.warnings.clone(), false, vm.metadata_json)
+            diag_outcome_err(vm.fatal, vm.logs, vm.warnings, false, vm.metadata_json)
         } else if vm.program_rejected || vm.has_exception {
             let thrown: Slot = if vm.has_exception { vm.exception } else { vm.program_result }
             if vm.labels.live {
@@ -52,16 +52,16 @@ priv fn tlbl_run_with(cfg: LabelConfig, bindings: str, code: str) -> (OutcomeDat
                         let d: Diagnostic = vm.labels.aborted.clone()
                         let decs: Vec<DecisionRecord> = vm.labels.decisions.clone()
                         let ders: Vec<DerivationRecord> = vm.labels.derivations.clone()
-                        return (diag_outcome_err(d, vm.logs.clone(), [], false, ""), decs, ders)
+                        return (diag_outcome_err(d, vm.logs, [], false, ""), decs, ders)
                     }
                     let emsg: str = rt_show_err_msg(vm, vm.exception)
                     let decs: Vec<DecisionRecord> = vm.labels.decisions.clone()
                     let ders: Vec<DerivationRecord> = vm.labels.derivations.clone()
-                    return (diag_outcome_err(diag_host("LabelCut", emsg), vm.logs.clone(), [], false, ""), decs, ders)
+                    return (diag_outcome_err(diag_host("LabelCut", emsg), vm.logs, [], false, ""), decs, ders)
                 }
             }
             let emsg: str = rt_show_err_msg(vm, thrown)
-            diag_outcome_err(diag_new(DIAG_EXECUTION_FAILURE, emsg), vm.logs.clone(), [], false, "")
+            diag_outcome_err(diag_new(DIAG_EXECUTION_FAILURE, emsg), vm.logs, [], false, "")
         } else {
             let res: Slot = vm.program_result
             if vm.labels.live {
@@ -72,18 +72,18 @@ priv fn tlbl_run_with(cfg: LabelConfig, bindings: str, code: str) -> (OutcomeDat
                         let d: Diagnostic = vm.labels.aborted.clone()
                         let decs: Vec<DecisionRecord> = vm.labels.decisions.clone()
                         let ders: Vec<DerivationRecord> = vm.labels.derivations.clone()
-                        return (diag_outcome_err(d, vm.logs.clone(), [], false, ""), decs, ders)
+                        return (diag_outcome_err(d, vm.logs, [], false, ""), decs, ders)
                     }
                     let emsg: str = rt_show_err_msg(vm, vm.exception)
                     let decs: Vec<DecisionRecord> = vm.labels.decisions.clone()
                     let ders: Vec<DerivationRecord> = vm.labels.derivations.clone()
-                    return (diag_outcome_err(diag_host("LabelCut", emsg), vm.logs.clone(), [], false, ""), decs, ders)
+                    return (diag_outcome_err(diag_host("LabelCut", emsg), vm.logs, [], false, ""), decs, ders)
                 }
             }
             let j: Result<str, Diagnostic> = ops_value_to_json(mut vm, res, lim.max_value_depth)
             match j {
-                .Ok(s) => diag_outcome_ok(s, vm.logs.clone(), vm.warnings.clone(), false, vm.metadata_json)
-                .Err(e) => diag_outcome_err(e, vm.logs.clone(), vm.warnings.clone(), false, vm.metadata_json)
+                .Ok(s) => diag_outcome_ok(s, vm.logs, vm.warnings, false, vm.metadata_json)
+                .Err(e) => diag_outcome_err(e, vm.logs, vm.warnings, false, vm.metadata_json)
             }
         }
         let decs: Vec<DecisionRecord> = vm.labels.decisions.clone()

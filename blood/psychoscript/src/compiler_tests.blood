@@ -679,9 +679,9 @@ test "compiler clones a captured for let cell" {
     let r: CompileResult = comp_compile(src, "mod", TC_MAX_SOURCE, mut strs);
     assert r.ok;
     let code: Vec<Inst> = r.program.protos[0].code.clone();
-    assert tc_count_op(code.clone(), OP_NEW_CELL) >= 2u64;
-    assert !tc_has_op(code.clone(), OP_FOR_LOOP_LT);
-    assert tc_has_op(code.clone(), OP_GET_CELL);
+    assert tc_count_op(code, OP_NEW_CELL) >= 2u64;
+    assert !tc_has_op(code, OP_FOR_LOOP_LT);
+    assert tc_has_op(code, OP_GET_CELL);
     assert tc_has_op(code, OP_CLOSURE);
 }
 
@@ -691,8 +691,8 @@ test "compiler fuses a counted for loop" {
     let r: CompileResult = comp_compile(src, "mod", TC_MAX_SOURCE, mut strs);
     assert r.ok;
     let code: Vec<Inst> = r.program.protos[0].code.clone();
-    assert tc_has_op(code.clone(), OP_FOR_LOOP_LT);
-    assert tc_has_op(code.clone(), OP_INC_LOCAL);
+    assert tc_has_op(code, OP_FOR_LOOP_LT);
+    assert tc_has_op(code, OP_INC_LOCAL);
     assert !tc_has_op(code, OP_NEW_CELL);
 }
 

@@ -386,7 +386,6 @@ priv fn lex_is_unicode_space(cp: u32) -> bool {
 // Cooked-value accumulator
 // ---------------------------------------------------------------------------
 
-@overflow(wrap)
 priv fn lex_acc_new(cap: u64) -> LexAcc {
     LexAcc {
         text: std.text.with_capacity(cap),

@@ -341,14 +341,14 @@ priv fn compiled_load_script_into_vm(mut vm: Vm, move compiled: ps.Compiled) {
                 prog.consts[i] = val_str(compiled_remap_sid(remap, val_as_id(s)))
             }
         }
-        for i in 0..prog.const_strs.len() {
-            prog.const_strs[i] = compiled_remap_sid(remap, prog.const_strs[i])
+        for s in mut prog.const_strs {
+            s = compiled_remap_sid(remap, s)
         }
-        for i in 0..prog.globals.len() {
-            prog.globals[i] = compiled_remap_sid(remap, prog.globals[i])
+        for g in mut prog.globals {
+            g = compiled_remap_sid(remap, g)
         }
-        for i in 0..prog.regex_pats.len() {
-            prog.regex_pats[i] = compiled_remap_sid(remap, prog.regex_pats[i])
+        for rp in mut prog.regex_pats {
+            rp = compiled_remap_sid(remap, rp)
         }
         for i in 0..prog.templates.len() {
             for j in 0..prog.templates[i].raw.len() {
@@ -361,15 +361,14 @@ priv fn compiled_load_script_into_vm(mut vm: Vm, move compiled: ps.Compiled) {
                 }
             }
         }
-        for pi in 0..prog.protos.len() {
-            prog.protos[pi].name = compiled_remap_sid(remap, prog.protos[pi].name)
-            for ki in 0..prog.protos[pi].callees.len() {
-                let pair: (u32, u32) = prog.protos[pi].callees[ki]
-                prog.protos[pi].callees[ki] = (pair.0, compiled_remap_sid(remap, pair.1))
+        for proto in mut prog.protos {
+            proto.name = compiled_remap_sid(remap, proto.name)
+            for pair in mut proto.callees {
+                pair = (pair.0, compiled_remap_sid(remap, pair.1))
             }
-            let clen: u64 = prog.protos[pi].code.len()
+            let clen: u64 = proto.code.len()
             for ci in 0..clen {
-                prog.protos[pi].code[ci] = compiled_remap_inst_strs(prog.protos[pi].code[ci], remap)
+                proto.code[ci] = compiled_remap_inst_strs(proto.code[ci], remap)
             }
         }
     }
@@ -418,8 +417,8 @@ priv fn compiled_merge_module_into_vm(mut vm: Vm, compiled: ps.Compiled, mod_nam
     for i in 0..compiled.program.templates.len() {
         let site: TemplateSite = compiled.program.templates[i].clone()
         if has_remap {
-            for j in 0..site.raw.len() {
-                site.raw[j] = compiled_remap_sid(remap, site.raw[j])
+            for r in mut site.raw {
+                r = compiled_remap_sid(remap, r)
             }
             for j in 0..site.cooked.len() {
                 let ck: i32 = site.cooked[j]
@@ -444,9 +443,8 @@ priv fn compiled_merge_module_into_vm(mut vm: Vm, compiled: ps.Compiled, mod_nam
         proto.module_id = mod_id
         if has_remap {
             proto.name = compiled_remap_sid(remap, proto.name)
-            for ki in 0..proto.callees.len() {
-                let pair: (u32, u32) = proto.callees[ki]
-                proto.callees[ki] = (pair.0, compiled_remap_sid(remap, pair.1))
+            for pair in mut proto.callees {
+                pair = (pair.0, compiled_remap_sid(remap, pair.1))
             }
         }
         let clen: u64 = proto.code.len()
@@ -489,6 +487,7 @@ priv fn compiled_merge_module_into_vm(mut vm: Vm, compiled: ps.Compiled, mod_nam
         for ci in 0..clen { vm.code_flat.push(proto.code[ci]) }
         vm.program.protos.push(move proto)
     }
+    vm.ic.reserve(if next_ic > vm.ic.len() { next_ic - vm.ic.len() } else { 0u64 })
     while vm.ic.len() < next_ic {
         vm.ic.push(0xffff_ffffu32)
     }

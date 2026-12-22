@@ -1014,7 +1014,7 @@ priv fn vm_take_args(mut vm: Vm, argc: u64) -> Vec<Slot> {
 }
 
 /// Pops one array-or-arguments slot and copies its elements out as call arguments.
-priv fn vm_take_args_array(mut vm: Vm) -> Vec<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore } {
+priv fn vm_take_args_array(mut vm: Vm) -> Vec<Slot> needs { ps.Host, ps.OsAbi } {
     let out: Vec<Slot> = []
     let raw_arr: Slot = vm_pop(mut vm)
     let arr_set: u32 = lbl_set_of(vm, raw_arr)
@@ -1247,6 +1247,7 @@ priv fn vm_proto_line_col(mut vm: Vm, pid: u32, offset: u32) -> (u32, u32, str, 
         if mid > 0u32 {
             let ei: u64 = (mid - 1u32).to_u64()
             if ei < vm.extra_mod_names.len() && ei < vm.extra_mod_sources.len() {
+                vm.extra_mod_line_starts.reserve(if ei >= vm.extra_mod_line_starts.len() { ei + 1u64 - vm.extra_mod_line_starts.len() } else { 0u64 })
                 while vm.extra_mod_line_starts.len() <= ei {
                     vm.extra_mod_line_starts.push([])
                 }
@@ -1376,6 +1377,7 @@ priv fn vm_merge_module_program(mut vm: Vm, move prog: ProgramData, mod_name: st
         for ci in 0..clen { vm.code_flat.push(proto.code[ci]) }
         vm.program.protos.push(move proto)
     }
+    vm.ic.reserve(if next_ic > vm.ic.len() { next_ic - vm.ic.len() } else { 0u64 })
     while vm.ic.len() < next_ic {
         vm.ic.push(0xffff_ffffu32)
     }

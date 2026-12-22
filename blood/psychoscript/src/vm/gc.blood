@@ -102,6 +102,7 @@ priv struct GcState {
 /// meter never measures on its own: the VM asks with `gc_meter_needs_measure`, measures with
 /// `gc_measure_bytes`, records with `gc_meter_record`, and only then learns whether the heap limit
 /// was exceeded.
+@derive(Copy)
 priv struct HeapMeter {
     limit: u64
     has_limit: bool
@@ -348,6 +349,7 @@ priv fn gc_str_marks(strs: StrTable) -> Vec<u8> {
 /// Grow `marks` to `want` with `fill`, or shrink it to `want`. A shrink is safe because ids at or
 /// past the new length no longer exist.
 priv fn gc_fit(mut marks: Vec<u8>, want: u64, fill: u8) {
+    marks.reserve(if want > marks.len() { want - marks.len() } else { 0u64 })
     while marks.len() < want { marks.push(fill) }
     if marks.len() > want { marks.truncate(want) }
 }
@@ -1136,6 +1138,7 @@ priv fn gc_store_bytes(heap: Heap, store: u32, mut counted: Vec<u32>) -> u64 {
 /// (`GC_WHITE` is zero, so a zeroed cell vector is an unmarked one).
 priv fn gc_zeroes(n: u64) -> Vec<u8> {
     let out: Vec<u8> = []
+    out.reserve(n)
     while out.len() < n { out.push(0u8) }
     out
 }

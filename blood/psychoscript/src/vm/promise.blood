@@ -1000,7 +1000,7 @@ priv fn prom_queue_reactions_at(mut vm: Vm, pid: u32, payload: u64) {
     let count: u64 = vm.heap.promises[payload].reactions.len()
     if count == 0u64 {
         if prom_has_r0(vm, payload) {
-            let first: Reaction = vm.heap.prom_r0[payload].clone()
+            let first: Reaction = vm.heap.prom_r0[payload]
             vm.jobs.push(Job {
                 kind: JOB_REACTION,
                 reaction: first,
@@ -1021,7 +1021,7 @@ priv fn prom_queue_reactions_at(mut vm: Vm, pid: u32, payload: u64) {
         // The inline slot is read straight out and blanked with its bit, the same two stores
         // `heap_prom_clear_r0` makes: the general path already knows the slot is occupied, so a
         // helper that asks again would only add the second table walk it exists to avoid.
-        let first: Reaction = vm.heap.prom_r0[payload].clone()
+        let first: Reaction = vm.heap.prom_r0[payload]
         vm.heap.prom_r0[payload] = prom_reaction_blank()
         vm.heap.prom_r0_set[payload] = false
         let first_job: Job = prom_reaction_job(pid, first, is_reject, value)
@@ -1029,7 +1029,7 @@ priv fn prom_queue_reactions_at(mut vm: Vm, pid: u32, payload: u64) {
     }
     let i: u64 = 0u64
     while i < count {
-        let reaction: Reaction = vm.heap.promises[payload].reactions[i].clone()
+        let reaction: Reaction = vm.heap.promises[payload].reactions[i]
         let job: Job = prom_reaction_job(pid, reaction, is_reject, value)
         prom_enqueue_job(mut vm, job)
         i += 1u64

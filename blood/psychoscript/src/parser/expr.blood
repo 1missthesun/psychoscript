@@ -212,12 +212,14 @@ priv struct ObjPropNode {
     val_expr: u32
 }
 
+@derive(Copy)
 priv struct VarDeclNode {
     pos: u32
     pat: u32
     init: u32
 }
 
+@derive(Copy)
 priv struct SwitchCaseNode {
     pos: u32
     test_expr: u32
@@ -1399,7 +1401,7 @@ priv fn pe_parse_object_prop(mut p: Parser) -> ObjPropNode {
     if p.lex.cur.kind == TOK_LPAREN {
         // A shorthand method is a method, not an initializer; accessors keep their kind.
         let mkind: u8 = if kind == PROP_KIND_INIT { PROP_KIND_METHOD } else { kind }
-        let f: u32 = pe_parse_method_value(mut p, pos, key_str.clone(), is_async, is_gen)
+        let f: u32 = pe_parse_method_value(mut p, pos, key_str, is_async, is_gen)
         let pr: ObjPropNode = pe_prop_shell(mkind, pos)
         pr.computed = computed
         pr.key_str = key_str

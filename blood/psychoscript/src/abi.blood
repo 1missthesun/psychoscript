@@ -137,7 +137,7 @@ priv fn abi_make_limits(flags: u32, max_steps: u64, timeout_ms: u64, max_heap_by
     }
 }
 
-priv fn abi_apply_limits(mut held: PsRuntime, flags: u32, max_steps: u64, timeout_ms: u64, max_heap_bytes: u64, max_value_depth: u32, max_output_bytes: u64, max_source_bytes: u64, slice_ms: u64) -> i32 needs { std.sys.Clock } {
+priv fn abi_apply_limits(mut held: PsRuntime, flags: u32, max_steps: u64, timeout_ms: u64, max_heap_bytes: u64, max_value_depth: u32, max_output_bytes: u64, max_source_bytes: u64, slice_ms: u64) -> i32 {
     if (flags & ABI_LIMIT_KNOWN) != flags { return PS_ERR_ARG.to_i32() }
     let lim: VmLimits = abi_make_limits(flags, max_steps, timeout_ms, max_heap_bytes, max_value_depth, max_output_bytes, max_source_bytes, slice_ms)
     match rt_set_limits(mut held, lim) {
@@ -146,7 +146,7 @@ priv fn abi_apply_limits(mut held: PsRuntime, flags: u32, max_steps: u64, timeou
     }
 }
 
-priv fn abi_apply_limits_ext(mut held: PsRuntime, ext_flags: u32, max_objects: u64, max_strings: u64, max_result_bytes: u64, max_array_length: u64) -> i32 needs { std.sys.Clock } {
+priv fn abi_apply_limits_ext(mut held: PsRuntime, ext_flags: u32, max_objects: u64, max_strings: u64, max_result_bytes: u64, max_array_length: u64) -> i32 {
     if (ext_flags & ABI_EXT_LIMIT_KNOWN) != ext_flags { return PS_ERR_ARG.to_i32() }
     let lim: VmLimits = vm_limits_copy(held.limits)
     lim.has_max_objects = (ext_flags & ABI_EXT_LIMIT_MAX_OBJECTS) != 0u32
@@ -174,7 +174,7 @@ priv fn abi_opt_limit_name(src: [u8]) -> Result<Option<str>, i32> {
     }
 }
 
-priv fn abi_apply_limit_names(mut held: PsRuntime, max_objects: [u8], max_strings: [u8], max_heap_bytes: [u8], max_result_bytes: [u8]) -> i32 needs { std.sys.Clock } {
+priv fn abi_apply_limit_names(mut held: PsRuntime, max_objects: [u8], max_strings: [u8], max_heap_bytes: [u8], max_result_bytes: [u8]) -> i32 {
     let mo: Option<str> = match abi_opt_limit_name(max_objects) { .Ok(v) => v, .Err(c) => return c }
     let ms: Option<str> = match abi_opt_limit_name(max_strings) { .Ok(v) => v, .Err(c) => return c }
     let mh: Option<str> = match abi_opt_limit_name(max_heap_bytes) { .Ok(v) => v, .Err(c) => return c }
@@ -192,7 +192,7 @@ priv fn abi_apply_limit_names(mut held: PsRuntime, max_objects: [u8], max_string
     }
 }
 
-priv fn abi_apply_translate(mut held: PsRuntime, functions_mode: u32, promises_mode: u32) -> i32 needs { std.sys.Clock } {
+priv fn abi_apply_translate(mut held: PsRuntime, functions_mode: u32, promises_mode: u32) -> i32 {
     if functions_mode > 3u32 { return PS_ERR_ARG.to_i32() }
     if promises_mode > 1u32 { return PS_ERR_ARG.to_i32() }
     let cfg: TranslateCfg = TranslateCfg { functions_mode: functions_mode, promises_mode: promises_mode }
@@ -200,7 +200,7 @@ priv fn abi_apply_translate(mut held: PsRuntime, functions_mode: u32, promises_m
     0i32
 }
 
-priv fn abi_register_host_fn(mut held: PsRuntime, name: [u8], arity: u32, flags: u32, cb_fn: u64, user_data: u64) -> i32 needs { std.sys.Clock } {
+priv fn abi_register_host_fn(mut held: PsRuntime, name: [u8], arity: u32, flags: u32, cb_fn: u64, user_data: u64) -> i32 {
     let s: str = match abi_text(name) {
         .Some(value) => value,
         .None => return PS_ERR_ARG.to_i32(),
@@ -210,7 +210,7 @@ priv fn abi_register_host_fn(mut held: PsRuntime, name: [u8], arity: u32, flags:
     0i32
 }
 
-priv fn abi_register_namespace(mut held: PsRuntime, name: [u8], keys_cb: u64, resolve_cb: u64, call_cb: u64, user_data: u64) -> i32 needs { std.sys.Clock } {
+priv fn abi_register_namespace(mut held: PsRuntime, name: [u8], keys_cb: u64, resolve_cb: u64, call_cb: u64, user_data: u64) -> i32 {
     let s: str = match abi_text(name) {
         .Some(value) => value,
         .None => return PS_ERR_ARG.to_i32(),
@@ -220,7 +220,7 @@ priv fn abi_register_namespace(mut held: PsRuntime, name: [u8], keys_cb: u64, re
     0i32
 }
 
-priv fn abi_set_bindings(mut held: PsRuntime, json: [u8]) -> i32 needs { std.sys.Clock } {
+priv fn abi_set_bindings(mut held: PsRuntime, json: [u8]) -> i32 {
     let s: str = match abi_text(json) {
         .Some(value) => value,
         .None => return PS_ERR_ARG.to_i32(),
@@ -235,9 +235,9 @@ priv fn abi_set_bindings(mut held: PsRuntime, json: [u8]) -> i32 needs { std.sys
 /// `rt_outcome_envelope` answers an owned `str`, so routing through it clones the whole envelope
 /// (megabytes for a large result) only for `abi_write_out` to read it once. The blank outcome that
 /// precedes the first run has no JSON text banked yet, and only that path builds it.
-priv fn abi_outcome_out(mut held: PsRuntime, mut out_buf: [u8]) -> i64 needs { std.sys.Clock } {
+priv fn abi_outcome_out(mut held: PsRuntime, mut out_buf: [u8]) -> i64 {
     if held.last_outcome_json.len == 0u64 {
-        held.last_outcome_json = diag_outcome_to_json(held.last_outcome.clone())
+        held.last_outcome_json = diag_outcome_to_json(held.last_outcome)
     }
     abi_write_out(held.last_outcome_json, mut out_buf)
 }
@@ -270,7 +270,7 @@ priv fn abi_eval_resumable(mut held: PsRuntime, source: [u8], mut out_buf: [u8])
     abi_outcome_out(mut held, mut out_buf)
 }
 
-priv fn abi_compile(mut held: PsRuntime, source: [u8]) -> i64 needs { std.sys.Clock } {
+priv fn abi_compile(mut held: PsRuntime, source: [u8]) -> i64 {
     let s: str = match abi_text(source) {
         .Some(value) => value,
         .None => return PS_ERR_ARG,
@@ -282,7 +282,7 @@ priv fn abi_compile(mut held: PsRuntime, source: [u8]) -> i64 needs { std.sys.Cl
     }
 }
 
-priv fn abi_pending(held: PsRuntime, mut out_buf: [u8]) -> i64 needs { std.sys.Clock } {
+priv fn abi_pending(held: PsRuntime, mut out_buf: [u8]) -> i64 {
     let json: str = rt_pending_call_json(held)
     abi_write_out(json, mut out_buf)
 }
@@ -306,7 +306,7 @@ priv fn abi_resume(mut held: PsRuntime, call_id: u64, is_err: u32, err_kind: [u8
 /// promise whose one dependent still sits in `Heap.prom_r0` would otherwise lose that dependent,
 /// its handlers and its derived promise across a snapshot. The flush is skipped when there is no
 /// active run, because `rt_snapshot_to_bytes` refuses that runtime before reading the heap.
-priv fn abi_snapshot_out(mut held: PsRuntime, mut out_buf: [u8]) -> i64 needs { std.sys.Clock } {
+priv fn abi_snapshot_out(mut held: PsRuntime, mut out_buf: [u8]) -> i64 {
     if held.has_active_vm {
         heap_flush_prom_r0(mut held.active_vm.heap)
     }

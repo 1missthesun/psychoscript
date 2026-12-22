@@ -2845,7 +2845,7 @@ priv fn bi_typed_u8_from_base64(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> 
 }
 
 /// `Uint8Array.fromHex(str)`.
-priv fn bi_typed_u8_from_hex(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn bi_typed_u8_from_hex(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot {
     if args.len() == 0u64 || !val_is_str(args[0]) {
         vm_throw_type(mut vm, "Uint8Array.fromHex expects a string.")
         return SLOT_UNDEF
@@ -3403,7 +3403,7 @@ priv fn bi_typed_buffer_payload(mut vm: Vm, src: Slot) -> Slot needs { ps.Host, 
 
 /// `Buffer.fromHex(text)` and `Buffer.fromBase64(text)`: the bytes of the Uint8Array statics,
 /// as a Buffer.
-priv fn bi_typed_buf_from_codec(mut vm: Vm, args: Vec<Slot>, base64: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn bi_typed_buf_from_codec(mut vm: Vm, args: Vec<Slot>, base64: bool) -> Slot {
     let label: str = if base64 { "Buffer.fromBase64" } else { "Buffer.fromHex" }
     if args.len() == 0u64 || !val_is_str(args[0]) {
         vm_throw_type(mut vm, "$label expects a string.")
@@ -4251,7 +4251,7 @@ priv fn bi_typed_buf_big_bits(mut vm: Vm, val: Slot, signed: bool) -> Option<u64
 }
 
 /// One `Buffer.prototype.read*` (codes 0..17 fixed-width, 18..21 variable-width 1..6 bytes).
-priv fn bi_typed_buf_read(mut vm: Vm, code: u32, this_val: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn bi_typed_buf_read(mut vm: Vm, code: u32, this_val: Slot, args: Vec<Slot>) -> Slot {
     let self_opt: Option<u32> = bi_typed_buf_self(mut vm, this_val)
     if self_opt is .Some(id) {
         let vopt: Option<TypedViewObj> = bi_typed_view_of(vm, id)

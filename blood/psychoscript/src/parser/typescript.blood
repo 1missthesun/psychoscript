@@ -2515,7 +2515,7 @@ priv fn ts_strip_expr_tail(mut st: TsStripper, expr_start: u32, stop_comma: bool
 
 /// Strips erasable TypeScript syntax from `src`, preserving all line breaks and column offsets.
 priv fn ts_strip(src: str) -> TsStripResult {
-    let st: TsStripper = ts_stripper_new(src.clone())
+    let st: TsStripper = ts_stripper_new(src)
     while st.lex.cur.kind != TOK_EOF && !st.failed {
         let before: u32 = st.lex.cur.start
         ts_strip_stmt(mut st, true)

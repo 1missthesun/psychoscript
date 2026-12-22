@@ -1289,21 +1289,21 @@ priv fn ops_arith(mut vm: Vm, a: Slot, b: Slot, op: u8) -> Option<Slot> needs { 
         }
         let bx: BigIntVal = ops_big_val(vm, x)
         let by: BigIntVal = ops_big_val(vm, y)
-        if op == OP_SUB { return ops_big_done(mut vm, big_sub(bx.clone(), by.clone())) }
-        if op == OP_MUL { return ops_big_done(mut vm, big_mul(bx.clone(), by.clone())) }
+        if op == OP_SUB { return ops_big_done(mut vm, big_sub(bx, by)) }
+        if op == OP_MUL { return ops_big_done(mut vm, big_mul(bx, by)) }
         if op == OP_DIV {
-            if ops_big_zero(by.clone()) {
+            if ops_big_zero(by) {
                 vm_throw_range(mut vm, "Division by zero")
                 return .None
             }
-            return ops_big_done(mut vm, big_div(bx.clone(), by.clone()))
+            return ops_big_done(mut vm, big_div(bx, by))
         }
         if op == OP_MOD {
-            if ops_big_zero(by.clone()) {
+            if ops_big_zero(by) {
                 vm_throw_range(mut vm, "Division by zero")
                 return .None
             }
-            return ops_big_done(mut vm, big_rem(bx.clone(), by.clone()))
+            return ops_big_done(mut vm, big_rem(bx, by))
         }
         if by.neg {
             vm_throw_range(mut vm, "Exponent must be non-negative")
@@ -1569,26 +1569,26 @@ priv fn ops_bitop(mut vm: Vm, op: u8, a: Slot, b: Slot) -> Option<Slot> needs { 
         let bx: BigIntVal = ops_big_val(vm, va)
         let by: BigIntVal = ops_big_val(vm, vb)
         if op == OP_BIT_AND {
-            let r: BigIntVal = big_bitand(bx.clone(), by.clone())
+            let r: BigIntVal = big_bitand(bx, by)
             return .Some(val_big(heap_alloc_bigint(mut vm.heap, r)))
         }
         if op == OP_BIT_OR {
-            let r: BigIntVal = big_bitor(bx.clone(), by.clone())
+            let r: BigIntVal = big_bitor(bx, by)
             return .Some(val_big(heap_alloc_bigint(mut vm.heap, r)))
         }
         if op == OP_BIT_XOR {
-            let r: BigIntVal = big_bitxor(bx.clone(), by.clone())
+            let r: BigIntVal = big_bitxor(bx, by)
             return .Some(val_big(heap_alloc_bigint(mut vm.heap, r)))
         }
         if op == OP_SHL {
             if by.neg {
-                let shifted: Option<BigIntVal> = big_shr(bx.clone(), big_neg(by.clone()))
+                let shifted: Option<BigIntVal> = big_shr(bx, big_neg(by))
                 return ops_big_done(mut vm, shifted)
             }
             return ops_big_done(mut vm, big_shl(bx, by))
         }
         if by.neg {
-            let shifted: Option<BigIntVal> = big_shl(bx.clone(), big_neg(by.clone()))
+            let shifted: Option<BigIntVal> = big_shl(bx, big_neg(by))
             return ops_big_done(mut vm, shifted)
         }
         return ops_big_done(mut vm, big_shr(bx, by))
@@ -2632,7 +2632,7 @@ priv fn ops_own_keys_full(mut vm: Vm, obj_id: u32, include_non_enum: bool, inclu
 /// Separate from `ops_own_keys_full` because listing host names needs `PsHostAbi`: the ordinary key
 /// walk declares no capability, so a caller that already holds the host (for example the Object.keys
 /// built-in) asks for these keys here when the value is a namespace.
-priv fn ops_ns_keys(mut vm: Vm, obj_id: u32) -> Option<Vec<PropKey>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn ops_ns_keys(mut vm: Vm, obj_id: u32) -> Option<Vec<PropKey>> needs { ps.OsAbi } {
     let out: Vec<PropKey> = Vec.new<PropKey>()
     let names: Option<Vec<str>> = host_ns_keys(mut vm, obj_id)
     if names is .Some(list) {
@@ -3363,7 +3363,7 @@ priv fn ops_object_spread(mut vm: Vm, target: Slot, src: Slot) -> bool needs { p
         }
         return true
     }
-    let target: Slot = plain_target
+    let dst: Slot = plain_target
     if val_is_nullish(src) { return true }
     if val_is_obj(src) {
         let sid: u32 = val_as_id(src)
@@ -3381,9 +3381,9 @@ priv fn ops_object_spread(mut vm: Vm, target: Slot, src: Slot) -> bool needs { p
     let keys_opt: Option<Vec<PropKey>> = ops_spread_keys(mut vm, src)
     if keys_opt is .None { return false }
     let keys: Vec<PropKey> = if keys_opt is .Some(x) { x } else { Vec.new<PropKey>() }
-    let tid: u32 = val_as_id(target)
+    let tid: u32 = val_as_id(dst)
     let root_mark: u64 = vm.stack.len()
-    vm.stack.push(target)
+    vm.stack.push(dst)
     vm.stack.push(src)
     let i: u64 = 0u64
     while i < keys.len() {
@@ -3404,7 +3404,7 @@ priv fn ops_object_spread(mut vm: Vm, target: Slot, src: Slot) -> bool needs { p
         i += 1u64
     }
     vm.stack.truncate(root_mark)
-    vm_heap_point_slot(mut vm, target)
+    vm_heap_point_slot(mut vm, dst)
 }
 
 /// Array spread `[...iterable]`: appends every value the iterable yields, then closes the iterator.

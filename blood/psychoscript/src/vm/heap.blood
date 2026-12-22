@@ -168,6 +168,7 @@ priv struct ClosureObj {
 }
 
 /// What a builtin or host function object holds; `native_id` selects the implementation.
+@derive(Copy)
 priv struct NativeObj {
     native_id: u32,
     data: i64,
@@ -225,6 +226,7 @@ priv struct OrderedMapObj {
 }
 
 /// One job attached to a settled (or settling) promise.
+@derive(Copy)
 priv struct Reaction {
     kind: u8,
     on_fulfill: Slot,
@@ -268,6 +270,7 @@ priv struct SavedFrame {
 }
 
 /// One queued `next` / `return` / `throw` on an async generator.
+@derive(Copy)
 priv struct AsyncGenReq {
     req_kind: u8,
     arg: Slot,
@@ -300,6 +303,7 @@ priv struct TypedViewObj {
     buffer_obj: i32,
 }
 
+@derive(Copy)
 priv struct RegExpObj {
     pattern: u32,
     flags: u8,
@@ -749,10 +753,11 @@ priv fn heap_prom_set_r0(mut heap: Heap, p: u64, r: Reaction) {
     while heap.prom_r0.len() <= p {
         heap.prom_r0.push(heap_reaction_blank())
     }
+    heap.prom_r0_set.reserve(if p >= heap.prom_r0_set.len() { p + 1u64 - heap.prom_r0_set.len() } else { 0u64 })
     while heap.prom_r0_set.len() <= p {
         heap.prom_r0_set.push(false)
     }
-    heap.prom_r0[p] = r.clone()
+    heap.prom_r0[p] = r
     heap.prom_r0_set[p] = true
 }
 
@@ -761,7 +766,7 @@ priv fn heap_prom_get_r0(heap: Heap, p: u64) -> Option<Reaction> {
     if !heap_prom_has_r0(heap, p) {
         return .None
     }
-    .Some(heap.prom_r0[p].clone())
+    .Some(heap.prom_r0[p])
 }
 
 /// Removes the inline reaction of the promise at payload `p` and hands it to the caller; `.None`
@@ -770,7 +775,7 @@ priv fn heap_prom_take_r0(mut heap: Heap, p: u64) -> Option<Reaction> {
     if !heap_prom_has_r0(heap, p) {
         return .None
     }
-    let r: Reaction = heap.prom_r0[p].clone()
+    let r: Reaction = heap.prom_r0[p]
     heap.prom_r0[p] = heap_reaction_blank()
     heap.prom_r0_set[p] = false
     .Some(r)
@@ -802,13 +807,13 @@ priv fn heap_flush_prom_r0(mut heap: Heap) {
     let p: u64 = 0u64
     while p < n {
         if heap_prom_has_r0(heap, p) && p < heap.promises.len() {
-            let first: Reaction = heap.prom_r0[p].clone()
+            let first: Reaction = heap.prom_r0[p]
             let merged: Vec<Reaction> = []
             merged.push(first)
             let count: u64 = heap.promises[p].reactions.len()
             let i: u64 = 0u64
             while i < count {
-                merged.push(heap.promises[p].reactions[i].clone())
+                merged.push(heap.promises[p].reactions[i])
                 i += 1u64
             }
             heap.promises[p].reactions = merged

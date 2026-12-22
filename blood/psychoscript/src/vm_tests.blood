@@ -60,7 +60,7 @@ priv fn tvm_value(src: str) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.Cod
         let name: str = diag_kind_name(out.error)
         return "!err:${out.error.kind.to_u64()}:${name}:${out.error.message}"
     }
-    tvm_unquote(out.value_json.clone())
+    tvm_unquote(out.value_json)
 }
 
 /// `src`'s value under `lim` (a JSON string result unquoted), or
@@ -74,7 +74,7 @@ priv fn tvm_value_limited(src: str, lim: VmLimits) -> str needs { ps.Host, ps.Se
         let name: str = diag_kind_name(out.error)
         return "!err:${out.error.kind.to_u64()}:${name}:${out.error.message}"
     }
-    tvm_unquote(out.value_json.clone())
+    tvm_unquote(out.value_json)
 }
 
 /// The diagnostic kind `src` failed with under `lim`, 255 when it succeeded, 254 when `lim` is

@@ -198,7 +198,7 @@ layer TthMockHost: ps.Host needs { TthMockCtrl } {
     }
 
     fn decide(d: ps.Decision) -> ps.Verdict {
-        TthMockCtrl.record_decision(d.clone())
+        TthMockCtrl.record_decision(d)
         // Prelude decisions always pass, just like Thermite's eval/decide.rs!
         if d.at.module is .Some(m) {
             if m == "thermite:prelude" { return ps.Verdict.Allow }
@@ -231,7 +231,7 @@ layer TthMockHost: ps.Host needs { TthMockCtrl } {
     }
 
     fn derive(d: ps.Derivation) -> ps.Derived {
-        TthMockCtrl.record_derivation(d.clone())
+        TthMockCtrl.record_derivation(d)
         let mode: u8 = TthMockCtrl.get_derive_mode()
         if mode == 1u8 && d.op == "typeof" {
             return ps.Derived.Give { value: ps.str("number") }
@@ -318,7 +318,7 @@ return { at, makeStrict, checkInPrelude, boomFromPrelude };
     }
 
     fn fetch(req: ps.FetchRequest) -> ps.FetchResponse {
-        TthMockCtrl.record_fetch(req.clone())
+        TthMockCtrl.record_fetch(req)
         if req.url == "https://api.example.test/worker-multipart" {
             let body_s: str = "--cfBnd42\r\nContent-Disposition: form-data; name=\"metadata\"\r\n\r\n{\"main_module\":\"worker.js\"}\r\n--cfBnd42\r\nContent-Disposition: form-data; name=\"worker.js\"; filename=\"worker.js\"\r\nContent-Type: application/javascript+module\r\n\r\nexport default { fetch() { return 1 } }\r\n--cfBnd42--\r\n"
             let rb: [u8] = body_s
@@ -505,7 +505,7 @@ test "thermite: ps.run structured Values, >128KiB host reply, labels, decide/der
         spec.bindings = [
             ps.Global.Value { name: "__stage", value: ps.str("prod") },
         ]
-        let out1: ps.Outcome = ps.run(spec.clone(), ps.Script {
+        let out1: ps.Outcome = ps.run(spec, ps.Script {
             name: "thermite.js",
             code: """
 const big = __h_big_reply();
@@ -563,7 +563,7 @@ return {
         TthMockCtrl.reset()
         TthMockCtrl.set_derive_mode(1u8) // Give "number" on typeof
         TthMockCtrl.set_decide_mode(1u8) // Take(true) on branch
-        let out2: ps.Outcome = ps.run(spec.clone(), ps.Script {
+        let out2: ps.Outcome = ps.run(spec, ps.Script {
             name: "prog.js",
             code: """
 const n = __h_pending_num();
@@ -589,7 +589,7 @@ return { t, branch };
         // 3. Decide Abort is uncatchable (bypasses try/catch AND finally!)
         TthMockCtrl.reset()
         TthMockCtrl.set_decide_mode(4u8)
-        let out_abort: ps.Outcome = ps.run(spec.clone(), ps.Script {
+        let out_abort: ps.Outcome = ps.run(spec, ps.Script {
             name: "cut.js",
             code: """
 const p = __h_pending_str();
@@ -613,7 +613,7 @@ try {
 
         // 4. Return.Interrupt is uncatchable (bypasses try/catch AND finally!)
         TthMockCtrl.reset()
-        let out_int: ps.Outcome = ps.run(spec.clone(), ps.Script {
+        let out_int: ps.Outcome = ps.run(spec, ps.Script {
             name: "int.js",
             code: """
 try {
@@ -816,7 +816,7 @@ test "thermite: plan mode matches thermite planmode.rs UTC dates and located clo
         spec.mode = ps.Mode.Plan { no_clock: no_clock.clone(), no_random: no_random.clone() }
 
         // 1. Explicit date is UTC and does not read the clock
-        let out_date: ps.Outcome = ps.run(spec.clone(), ps.Script {
+        let out_date: ps.Outcome = ps.run(spec, ps.Script {
             name: "<program>",
             code: """
 const noon = new Date(2026, 0, 1, 12)
@@ -873,7 +873,7 @@ return [noon.getTime() === Date.UTC(2026, 0, 1, 12), noon.getTimezoneOffset(), n
         }
 
         // 4. Refusals are catchable JS Errors
-        let caught: ps.Outcome = ps.run(spec.clone(), ps.Script {
+        let caught: ps.Outcome = ps.run(spec, ps.Script {
             name: "<program>",
             code: """
 const caught = []
@@ -909,7 +909,7 @@ test "thermite: Limits.max_array_length (default 10M, raised to 2^30) and exact 
         // Raised to 2^30 (1_073_741_824) succeeds in O(1) memory, rejects 2^30 + 1
         let big_spec: ps.RunSpec = ps.run_spec_default()
         big_spec.limits.max_array_length = .Some(1_073_741_824u64)
-        let big_out: ps.Outcome = ps.run(big_spec.clone(), ps.Script {
+        let big_out: ps.Outcome = ps.run(big_spec, ps.Script {
             name: "<program>",
             code: """
 const a = new Array(1073741824);
@@ -956,7 +956,7 @@ test "thermite: host-owned ps.Secrets (split with json layers + seal) and HTTPS 
         let spec: ps.RunSpec = ps.run_spec_default()
         spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/test" })
         spec.bindings = [
-            ps.Global.Value { name: "__tok", value: ps.str(tok.clone()) },
+            ps.Global.Value { name: "__tok", value: ps.str(tok) },
             // Token with 1 JSON string escape layer (`j`)
             ps.Global.Value { name: "__tok_j", value: ps.str("__sTEST_0j__") },
         ]
@@ -1028,7 +1028,7 @@ return { status: resp.status, newSecretTok: data.newSecret, randTok, digSealed, 
         // Also exercise pure-Blood StdSysOs fs.write/read + process.exec (with stdin & secret redaction) — ZERO PsHostAbi!
         let drv_spec: ps.RunSpec = ps.run_spec_default()
         drv_spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/test" })
-        drv_spec.bindings = [ps.Global.Value { name: "__tok", value: ps.str(tok.clone()) }]
+        drv_spec.bindings = [ps.Global.Value { name: "__tok", value: ps.str(tok) }]
         let drv_out: ps.Outcome = provide { std.sys.ProcSys } { ps.run_direct(drv_spec, ps.Script {
             name: "driver_sys.js",
             code: """
@@ -1115,7 +1115,7 @@ test "thermite: exact Rust 0.8.0 places for wrap(pend()), if/while comparisons, 
         //    line 2:   if (value === null || typeof value !== "object") return value
         //            col 3=if, col 7=value, col 25=typeof
         TthMockCtrl.reset()
-        let out_wrap: ps.Outcome = ps.run(spec.clone(), ps.Script {
+        let out_wrap: ps.Outcome = ps.run(spec, ps.Script {
             name: "<program>",
             code: "function wrap(value) {\n  if (value === null || typeof value !== \"object\") return value\n  return 1\n}\nwrap(__h_pending_num())",
         })
@@ -1136,7 +1136,7 @@ test "thermite: exact Rust 0.8.0 places for wrap(pend()), if/while comparisons, 
 
         // 2. Fused if (p > 2) and while (p < 0): both derive >/< AND decide Branch at comparison start (matching Rust 0.8.0)!
         TthMockCtrl.reset()
-        let out_cmp: ps.Outcome = ps.run(spec.clone(), ps.Script {
+        let out_cmp: ps.Outcome = ps.run(spec, ps.Script {
             name: "<program>",
             code: "const p = __h_pending_num()\n  if (p > 2) {}\n  while (p < 0) {}",
         })
@@ -1152,7 +1152,7 @@ test "thermite: exact Rust 0.8.0 places for wrap(pend()), if/while comparisons, 
 
         // 3. String(p).slice(0, 1) and other constructor/static/prototype derivation op names
         TthMockCtrl.reset()
-        let out_str: ps.Outcome = ps.run(spec.clone(), ps.Script {
+        let out_str: ps.Outcome = ps.run(spec, ps.Script {
             name: "<program>",
             code: "const p = __h_pending_num(); const s = String(p).slice(0, 1); const b = Boolean(p); const n = Number(s); const a = Array.isArray(p); const c = String.fromCharCode(p); return [s, b, n, a, c];",
         })
@@ -1224,7 +1224,7 @@ test "thermite PR386: R2/R3 optional computed member, R1 catch lexicals, R4 rege
         spec.globals = [ps.Global.HostFn { name: "__h_pending_str" }, ps.Global.HostFn { name: "__h_inspect_labeled" }]
 
         // R2: o?.["a"] (was a bounds_check trap!)
-        let r2: ps.Outcome = ps.run(spec.clone(), ps.Script {
+        let r2: ps.Outcome = ps.run(spec, ps.Script {
             name: "<program>",
             code: "const o = { a: 1 }\nconst r = o?.[\"a\"]\nreturn r",
         })
@@ -1234,7 +1234,7 @@ test "thermite PR386: R2/R3 optional computed member, R1 catch lexicals, R4 rege
         }
 
         // R3 + full optional computed matrix: chained, short-circuit, method call, delete, labeled
-        let r3: ps.Outcome = ps.run(spec.clone(), ps.Script {
+        let r3: ps.Outcome = ps.run(spec, ps.Script {
             name: "<program>",
             code: """
 const o = { a: 1, m() { return this.a + 10 } };
@@ -1288,7 +1288,7 @@ return {
         }
 
         // R1: const/let declared in catch block (with param, binding-less, in fn, nested, captured by closure)
-        let r1: ps.Outcome = ps.run(spec.clone(), ps.Script {
+        let r1: ps.Outcome = ps.run(spec, ps.Script {
             name: "<program>",
             code: """
 let a = 0;
@@ -1319,7 +1319,7 @@ return [a, inFn(), noBind];
         }
 
         // R4: RegExp character class with unescaped [ and escaped ]
-        let r4: ps.Outcome = ps.run(spec.clone(), ps.Script {
+        let r4: ps.Outcome = ps.run(spec, ps.Script {
             name: "<program>",
             code: """
 return "a.b[0]".match(/[^.[\\]]+|\\[[^\\]]*\\]/g)
@@ -1336,7 +1336,7 @@ return "a.b[0]".match(/[^.[\\]]+|\\[[^\\]]*\\]/g)
         }
 
         // TDZ: exact ReferenceError message naming the binding + trailing period
-        let tdz: ps.Outcome = ps.run(spec.clone(), ps.Script {
+        let tdz: ps.Outcome = ps.run(spec, ps.Script {
             name: "<program>",
             code: """
 let m1 = "", m2 = "", m3 = "";
@@ -1363,7 +1363,7 @@ test "thermite PR386: A7 time.sleep + User-Agent on ps.Host.fetch, A11 if compar
         TthMockCtrl.reset()
         let std_spec: ps.RunSpec = ps.run_spec_default()
         std_spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
-        let out_a7: ps.Outcome = ps.run(std_spec.clone(), ps.Script {
+        let out_a7: ps.Outcome = ps.run(std_spec, ps.Script {
             name: "<program>",
             code: """
 const t0 = time.now();
@@ -1441,7 +1441,7 @@ return {
         let fail_spec: ps.RunSpec = ps.run_spec_default()
         fail_spec.globals = [ps.Global.HostFn { name: "__h_fail_ehost" }]
         // 1) Uncaught: kind == "E_HOST", message == "Error: boom failed\n    at <program>:1:1"
-        let out_uncaught: ps.Outcome = ps.run(fail_spec.clone(), ps.Script {
+        let out_uncaught: ps.Outcome = ps.run(fail_spec, ps.Script {
             name: "<program>",
             code: "__h_fail_ehost()",
         })
@@ -1453,7 +1453,7 @@ return {
             _ => assert false,
         }
         // 2) Caught: e.name === "Error" (NOT "E_HOST")
-        let out_caught: ps.Outcome = ps.run(fail_spec.clone(), ps.Script {
+        let out_caught: ps.Outcome = ps.run(fail_spec, ps.Script {
             name: "<program>",
             code: "try { __h_fail_ehost() } catch (e) { return [e.name, e.message] }",
         })
@@ -1486,7 +1486,7 @@ test "thermite PR386: all 7 early compile SyntaxErrors, sloppy let = 3, and Rust
         check_spec.purpose = ps.Purpose.Check
 
         // 1. Duplicate parameter in strict mode ("use strict" directive in body)
-        let e1: ps.Outcome = ps.run(base_spec.clone(), ps.Script {
+        let e1: ps.Outcome = ps.run(base_spec, ps.Script {
             name: "dup.js",
             code: "function f(a, a) { \"use strict\"; }",
         })
@@ -1502,7 +1502,7 @@ test "thermite PR386: all 7 early compile SyntaxErrors, sloppy let = 3, and Rust
         }
 
         // 2. Invalid RegExp literal validated at compile time (exact Rust 0.8.0 "Unterminated group")
-        let e2: ps.Outcome = ps.run(check_spec.clone(), ps.Script {
+        let e2: ps.Outcome = ps.run(check_spec, ps.Script {
             name: "re.js",
             code: "const r = /(/",
         })
@@ -1513,7 +1513,7 @@ test "thermite PR386: all 7 early compile SyntaxErrors, sloppy let = 3, and Rust
             }
             _ => assert false,
         }
-        let e2b: ps.Outcome = ps.run(base_spec.clone(), ps.Script {
+        let e2b: ps.Outcome = ps.run(base_spec, ps.Script {
             name: "re2.js",
             code: "function never() { const r = /(/ }\nreturn 1",
         })
@@ -1526,7 +1526,7 @@ test "thermite PR386: all 7 early compile SyntaxErrors, sloppy let = 3, and Rust
         }
 
         // 3. Top-level await refused in synchronous module (Purpose.Check AND __ps_module)
-        let e3: ps.Outcome = ps.run(check_spec.clone(), ps.Script {
+        let e3: ps.Outcome = ps.run(check_spec, ps.Script {
             name: "mod.js",
             code: "const v = await 1",
         })
@@ -1552,7 +1552,7 @@ test "thermite PR386: all 7 early compile SyntaxErrors, sloppy let = 3, and Rust
         }
 
         // 4. super() outside derived subclass constructor fails at compile time
-        let e4: ps.Outcome = ps.run(base_spec.clone(), ps.Script {
+        let e4: ps.Outcome = ps.run(base_spec, ps.Script {
             name: "sup.js",
             code: "class A { constructor() { super() } }\nreturn 1",
         })
@@ -1565,7 +1565,7 @@ test "thermite PR386: all 7 early compile SyntaxErrors, sloppy let = 3, and Rust
         }
 
         // 5. break/continue outside loop/switch fails at compile time with exact Rust 0.8.0 "Unsyntactic break/continue"
-        let e5: ps.Outcome = ps.run(check_spec.clone(), ps.Script {
+        let e5: ps.Outcome = ps.run(check_spec, ps.Script {
             name: "brk.js",
             code: "function f() { break }",
         })
@@ -1576,7 +1576,7 @@ test "thermite PR386: all 7 early compile SyntaxErrors, sloppy let = 3, and Rust
             }
             _ => assert false,
         }
-        let e5c: ps.Outcome = ps.run(check_spec.clone(), ps.Script {
+        let e5c: ps.Outcome = ps.run(check_spec, ps.Script {
             name: "cnt.js",
             code: "function f() { continue }",
         })
@@ -1589,7 +1589,7 @@ test "thermite PR386: all 7 early compile SyntaxErrors, sloppy let = 3, and Rust
         }
 
         // 6. Duplicate lexical let/const in same scope fails at compile time
-        let e6: ps.Outcome = ps.run(base_spec.clone(), ps.Script {
+        let e6: ps.Outcome = ps.run(base_spec, ps.Script {
             name: "duplet.js",
             code: "let a = 1\nlet a = 2",
         })
@@ -1603,7 +1603,7 @@ test "thermite PR386: all 7 early compile SyntaxErrors, sloppy let = 3, and Rust
         }
 
         // 7. Legacy octal literal in strict mode fails at compile time with exact Rust 0.8.0 "Invalid number"
-        let e7: ps.Outcome = ps.run(check_spec.clone(), ps.Script {
+        let e7: ps.Outcome = ps.run(check_spec, ps.Script {
             name: "oct.js",
             code: "function f() { \"use strict\"; return 017 }",
         })
@@ -1614,7 +1614,7 @@ test "thermite PR386: all 7 early compile SyntaxErrors, sloppy let = 3, and Rust
             }
             _ => assert false,
         }
-        let sloppy_oct: ps.Outcome = ps.run(base_spec.clone(), ps.Script {
+        let sloppy_oct: ps.Outcome = ps.run(base_spec, ps.Script {
             name: "<program>",
             code: "return 017",
         })
@@ -1624,7 +1624,7 @@ test "thermite PR386: all 7 early compile SyntaxErrors, sloppy let = 3, and Rust
         }
 
         // Sloppy `let = 3` compiles & runs cleanly; strict `let = 3` fails at compile time
-        let sloppy_let: ps.Outcome = ps.run(base_spec.clone(), ps.Script {
+        let sloppy_let: ps.Outcome = ps.run(base_spec, ps.Script {
             name: "<program>",
             code: "var let = 0; function f() { let = 3; return let; } return f()",
         })
@@ -1632,7 +1632,7 @@ test "thermite PR386: all 7 early compile SyntaxErrors, sloppy let = 3, and Rust
             ps.RunResult.Done { value: ps.Value.Number { value: n } } => assert n == 3.0f64,
             _ => assert false,
         }
-        let sloppy_let_only: ps.Outcome = ps.run(base_spec.clone(), ps.Script {
+        let sloppy_let_only: ps.Outcome = ps.run(base_spec, ps.Script {
             name: "<program>",
             code: "function f() { let = 3 } return 1",
         })
@@ -1663,7 +1663,7 @@ test "thermite PR386: Object.fromEntries label preservation + Key decision, and 
 
         // 1. Object.fromEntries with labeled value: keeps label "p" on .host, ZERO Builtin decisions!
         TthMockCtrl.reset()
-        let fe_val: ps.Outcome = ps.run(lbl_spec.clone(), ps.Script {
+        let fe_val: ps.Outcome = ps.run(lbl_spec, ps.Script {
             name: "<program>",
             code: "const x = __ps_label(\"blue\", \"p\")\nconst obj = Object.fromEntries([[\"host\", x]])\nreturn __h_inspect_labeled(obj.host)",
         })
@@ -1676,7 +1676,7 @@ test "thermite PR386: Object.fromEntries label preservation + Key decision, and 
 
         // 2. Object.fromEntries with labeled key: asks Key decision (NOT Builtin)!
         TthMockCtrl.reset()
-        let fe_key: ps.Outcome = ps.run(lbl_spec.clone(), ps.Script {
+        let fe_key: ps.Outcome = ps.run(lbl_spec, ps.Script {
             name: "<program>",
             code: "const x = __ps_label(\"blue\", \"p\")\nreturn Object.fromEntries([[x, 1]])",
         })
@@ -2018,7 +2018,7 @@ test "thermite PR386: StdSysOs fs.write honors explicit mode atomically and fs.s
         let dir: str = "/tmp/ps-mode-test-${pid}"
         let spec: ps.RunSpec = ps.run_spec_default()
         spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
-        spec.bindings = [ps.Global.Value { name: "__dir", value: ps.str(dir.clone()) }]
+        spec.bindings = [ps.Global.Value { name: "__dir", value: ps.str(dir) }]
 
         let out: ps.Outcome = ps.run(spec, ps.Script {
             name: "fs_mode.js",
@@ -2114,9 +2114,9 @@ test "thermite PR386: process.exec OS-pipe stdin (no /tmp, no /bin/sh, >256KiB, 
         let tok: str = ps.Secrets.seal(std.bytes.of_str("pipe_secret_val_987"))
         let spec: ps.RunSpec = ps.run_spec_default()
         spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
-        spec.bindings = [ps.Global.Value { name: "__tok", value: ps.str(tok.clone()) }]
+        spec.bindings = [ps.Global.Value { name: "__tok", value: ps.str(tok) }]
 
-        let out: ps.Outcome = ps.run_direct(spec.clone(), ps.Script {
+        let out: ps.Outcome = ps.run_direct(spec, ps.Script {
             name: "proc_pipe.js",
             code: """
 // 1. Secret piped over OS pipe: reaches child (exact 19 bytes via wc -c), redacted in stdout, 0 /tmp/ps-stdin-* files
@@ -2225,7 +2225,7 @@ test "thermite PR386: FormData, Blob, File globals and fetch multipart body with
         let sec: str = ps.Secrets.seal(std.bytes.of_str("cf_secret\"token\\42"))
         let spec: ps.RunSpec = ps.run_spec_default()
         spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
-        spec.bindings = [ps.Global.Value { name: "__sec", value: ps.str(sec.clone()) }]
+        spec.bindings = [ps.Global.Value { name: "__sec", value: ps.str(sec) }]
 
         let out: ps.Outcome = ps.run(spec, ps.Script {
             name: "formdata_upload.js",
@@ -2318,7 +2318,7 @@ test "thermite PR386: fs.read multiline regex seal on CRLF INI file strips CR id
         let dir: str = "/tmp/ps-crlf-seal-${pid}"
         let spec: ps.RunSpec = ps.run_spec_default()
         spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
-        spec.bindings = [ps.Global.Value { name: "__dir", value: ps.str(dir.clone()) }]
+        spec.bindings = [ps.Global.Value { name: "__dir", value: ps.str(dir) }]
 
         let out: ps.Outcome = ps.run(spec, ps.Script {
             name: "crlf_seal.js",
@@ -2392,7 +2392,7 @@ test "thermite PR386: deterministic zip.create and zip.read verified with Python
         let zip_path: str = "/tmp/ps-zip-verify-${pid}.zip"
         let spec: ps.RunSpec = ps.run_spec_default()
         spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
-        spec.bindings = [ps.Global.Value { name: "__zipPath", value: ps.str(zip_path.clone()) }]
+        spec.bindings = [ps.Global.Value { name: "__zipPath", value: ps.str(zip_path) }]
 
         let out: ps.Outcome = ps.run(spec, ps.Script {
             name: "zip_test.js",

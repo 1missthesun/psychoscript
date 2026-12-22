@@ -1261,6 +1261,7 @@ priv fn big_mod_pow2(a: BigIntVal, bits: u64) -> BigIntVal {
         out.push(a.limbs[i])
         i = i + 1u64
     }
+    out.reserve(if need > out.len() { need - out.len() } else { 0u64 })
     while out.len() < need { out.push(0u32) }
     let rem: u32 = (bits % 32u64).to_u32()
     if rem != 0u32 {

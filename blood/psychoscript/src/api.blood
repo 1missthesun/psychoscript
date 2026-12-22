@@ -782,7 +782,7 @@ priv fn api_value_to_slot_rec(mut vm: Vm, v: ps.Value, origin_label: str, depth:
             let oid: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.object_proto.to_i32(), 0u32)
             let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
             for i in 0..n {
-                let k: u32 = match vm_intern_key(mut vm, keys[i]) { .Some(v) => v, .None => return SLOT_UNDEF }
+                let k: u32 = match vm_intern_key(mut vm, keys[i]) { .Some(kid) => kid, .None => return SLOT_UNDEF }
                 let vv: Slot = api_value_to_slot_rec(mut vm, values[i].clone(), origin_label, depth + 1u32)
                 if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
                 obj_define_prop(mut vm.heap, oid, k, false, vv, PROP_DEFAULT)
@@ -818,7 +818,7 @@ priv fn api_value_to_slot_rec(mut vm: Vm, v: ps.Value, origin_label: str, depth:
                 vm_throw_type(mut vm, "${origin_label} produced a labeled value, which a runtime without labels cannot hold.")
                 return SLOT_UNDEF
             }
-            let inner: Slot = api_value_to_slot_rec(mut vm, value.clone(), origin_label, depth + 1u32)
+            let inner: Slot = api_value_to_slot_rec(mut vm, value, origin_label, depth + 1u32)
             if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
             let ls: Vec<str> = []
             for i in 0..labels.items.len() { ls.push(labels.items[i].clone()) }
@@ -1182,7 +1182,7 @@ priv fn api_run_inner(spec: ps.RunSpec, script: ps.Script, precompiled: Option<p
                     .None => {
                         match compiled_build(script_name, script.code, false, vm.labels.cfg.enabled, lim.max_source_bytes) {
                             .Ok(built) => {
-                                ps.CodeStore.put(built.clone())
+                                ps.CodeStore.put(built)
                                 compiled_load_script_into_vm(mut vm, move built)
                             }
                             .Err(err_d) => {

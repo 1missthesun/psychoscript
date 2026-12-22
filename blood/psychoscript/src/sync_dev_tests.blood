@@ -238,25 +238,25 @@ priv fn tsd_run_labeled(cfg: LabelConfig, code: str) -> (OutcomeData, Vec<Decisi
 
     let comp: CompileResult = comp_compile_with(code, "<lbl409>", lim.max_source_bytes, true, mut vm.strs)
     if !comp.ok {
-        return (diag_outcome_err(comp.error.clone(), [], [], false, ""), [], [])
+        return (diag_outcome_err(comp.error, [], [], false, ""), [], [])
     }
     vm_load_program(mut vm, move comp.program)
     vm_run_program(mut vm)
     let logs: Vec<str> = vm.logs.clone()
     let decs: Vec<DecisionRecord> = vm.labels.decisions.clone()
     if vm.has_fatal {
-        return (diag_outcome_err(vm.fatal.clone(), logs.clone(), [], false, ""), decs, logs)
+        return (diag_outcome_err(vm.fatal, logs, [], false, ""), decs, logs)
     }
     if vm.has_exception || vm.program_rejected {
         let thrown: Slot = if vm.has_exception { vm.exception } else { vm.program_result }
         let emsg: str = rt_show_err_msg(vm, thrown)
-        return (diag_outcome_err(diag_new(DIAG_EXECUTION_FAILURE, emsg), logs.clone(), [], false, ""), decs, logs)
+        return (diag_outcome_err(diag_new(DIAG_EXECUTION_FAILURE, emsg), logs, [], false, ""), decs, logs)
     }
     let res: Slot = lbl_strip_and_collect(mut vm, vm.program_result, 0u32)
     let j: Result<str, Diagnostic> = ops_value_to_json(mut vm, res, lim.max_value_depth)
     let od: OutcomeData = match j {
-        .Ok(s) => diag_outcome_ok(s, logs.clone(), [], false, ""),
-        .Err(e) => diag_outcome_err(e, logs.clone(), [], false, ""),
+        .Ok(s) => diag_outcome_ok(s, logs, [], false, ""),
+        .Err(e) => diag_outcome_err(e, logs, [], false, ""),
     }
     (od, decs, logs)
 }

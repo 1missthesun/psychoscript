@@ -100,7 +100,7 @@ priv fn cli_bench_label_plan_one(sc: ps.Script) -> f64 needs { ps.Host, ps.Secre
     spec.labels = true
     spec.derive_prefixes = ["pending:"]
     spec.globals = [ps.Global.HostFn { name: "__pending" }]
-    let _ = ps.run_pure_cached(spec.clone(), sc)
+    let _ = ps.run_pure_cached(spec, sc)
     let best: f64 = 1e9f64
     for _r in 0..5u64 {
         let t0: u64 = std.sys.Clock.now()
@@ -295,7 +295,7 @@ return planBucket(__prev, __next);
         let dt_cached: f64 = (std.sys.Clock.now() - t1).to_f64() / 1_000_000.0f64
 
         // 3. Pre-compiled script + cached modules (ps.run_pure_compiled_cached)
-        let compiled_h: ps.Compiled = match ps.compile_script(harness.clone(), false, .None) {
+        let compiled_h: ps.Compiled = match ps.compile_script(harness, false, .None) {
             .Ok(c) => c,
             .Err(_) => return cli_fail("compile_script failed"),
         }
@@ -350,7 +350,7 @@ return r;
         }
         let dt_big_cached: f64 = (std.sys.Clock.now() - tb1).to_f64() / 1_000_000.0f64
 
-        let big_comp: ps.Compiled = match ps.compile_script(big_script.clone(), false, .None) {
+        let big_comp: ps.Compiled = match ps.compile_script(big_script, false, .None) {
             .Ok(c) => c,
             .Err(_) => return cli_fail("compile_script big failed"),
         }
@@ -413,7 +413,7 @@ priv fn ps_fuzz_gen_hostile_js(seed: u64) -> str {
 
 /// Runs `count` randomized/mutated hostile JS programs in-process via `ps.run` to verify 0 traps.
 @overflow(wrap)
-priv fn cli_fuzz(count: u64, seed0: u64) -> u8 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock, std.sys.Stdio } {
+priv fn cli_fuzz(count: u64, seed0: u64) -> u8 needs { ps.Host, ps.Secrets, std.sys.Clock, std.sys.Stdio } {
     let ok_done: u64 = 0u64
     let ok_fail: u64 = 0u64
     let i: u64 = 0u64

@@ -218,7 +218,6 @@ priv fn sc_salsa_rounds(mut x: Vec<u32>) {
     }
 }
 
-@overflow(wrap)
 priv fn sc_hsalsa20(key: [u8], inp: [u8]) -> Vec<u8> {
     let x: Vec<u32> = Vec.filled(16u64, 0u32)
     x[0u64] = 0x61707865u32

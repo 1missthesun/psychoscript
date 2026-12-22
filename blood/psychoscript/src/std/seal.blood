@@ -415,10 +415,9 @@ priv fn std_find_subslice(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
     let i: u64 = from
     while i <= lim {
         if hay[i] == first {
-            let ok: bool = true
-            for j in 1u64..needle.len {
-                if hay[i + j] != needle[j] { ok = false; break }
-            }
+            let ok: bool = for j in 1u64..needle.len {
+                if hay[i + j] != needle[j] { break false }
+            } else { true }
             if ok { return .Some(i) }
         }
         i += 1u64
@@ -430,10 +429,9 @@ priv fn std_find_last_subslice(hay: [u8], needle: [u8]) -> Option<u64> {
     if needle.len == 0u64 || needle.len > hay.len { return .None }
     let i: u64 = hay.len - needle.len
     loop {
-        let ok: bool = true
-        for j in 0..needle.len {
-            if hay[i + j] != needle[j] { ok = false; break }
-        }
+        let ok: bool = for j in 0..needle.len {
+            if hay[i + j] != needle[j] { break false }
+        } else { true }
         if ok { return .Some(i) }
         if i == 0u64 { break }
         i -= 1u64
@@ -931,6 +929,7 @@ priv struct SJsonDoc {
     root: u32
 }
 
+@derive(Copy)
 priv struct SJsonParser {
     bs: [u8]
     pos: u64

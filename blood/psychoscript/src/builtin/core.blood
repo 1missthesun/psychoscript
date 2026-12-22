@@ -694,7 +694,7 @@ priv fn bi_core_ps_module(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, 
     let mod_name: str = name.clone()
     let mod_code: str = ""
     if vm.use_blood_host {
-        match ps.Host.module(name.clone()) {
+        match ps.Host.module(name) {
             ps.ModuleSource.Code { name: resolved_name, code } => {
                 mod_name = if resolved_name.len > 0u64 { resolved_name } else { name.clone() }
                 mod_code = code
@@ -762,7 +762,7 @@ priv fn bi_core_ps_module(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, 
             .None => {
                 match compiled_build(mod_name, mod_code, true, vm.labels.cfg.enabled, vm.limits.max_source_bytes) {
                     .Ok(built) => {
-                        ps.CodeStore.put(built.clone())
+                        ps.CodeStore.put(built)
                         entry_proto = compiled_merge_module_into_vm(mut vm, built, mod_name, mod_code)
                     }
                     .Err(err_d) => {
@@ -1057,7 +1057,7 @@ priv fn bi_core_proto_slot(vm: Vm, oid: u32) -> Slot {
 }
 
 /// The own keys of a value, `None` when a nullish value was passed.
-priv fn bi_core_own_keys_vec(mut vm: Vm, s: Slot, include_non_enum: bool, include_syms: bool) -> Option<Vec<PropKey>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn bi_core_own_keys_vec(mut vm: Vm, s: Slot, include_non_enum: bool, include_syms: bool) -> Option<Vec<PropKey>> needs { ps.OsAbi, std.sys.Clock } {
     let out: Vec<PropKey> = Vec.new<PropKey>();
     if val_is_nullish(s) {
         vm_throw_type(mut vm, "Cannot convert undefined or null to object.");
@@ -2405,7 +2405,7 @@ priv fn bi_core_own_desc(mut vm: Vm, value: Slot, key: u32, is_sym: bool) -> Opt
 }
 
 /// `Object.getOwnPropertyDescriptors`.
-priv fn bi_core_get_descriptors(mut vm: Vm, value: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn bi_core_get_descriptors(mut vm: Vm, value: Slot) -> Slot needs { ps.OsAbi, std.sys.Clock } {
     let list: Option<Vec<PropKey>> = bi_core_own_keys_vec(mut vm, value, true, true);
     if list is .None { return SLOT_UNDEF }
     let keys: Vec<PropKey> = if list is .Some(k) { k } else { Vec.new<PropKey>() };
@@ -3299,7 +3299,6 @@ priv struct BiXsum {
     has_pos: bool,
 }
 
-@overflow(wrap)
 priv fn bi_xsum_add_inf_nan(mut s: BiXsum, ivalue: i64) {
     let mantissa: i64 = ivalue & XSUM_M_MASK
     if mantissa == 0i64 {
@@ -4500,7 +4499,7 @@ priv fn bi_core_table_col_name(vm: Vm, s: Slot) -> str {
 }
 
 /// Own enumerable cells of one table row item, or [("Value", item)] for primitives/arrays.
-priv fn bi_core_table_row(mut vm: Vm, item: Slot, has_cols: bool, cols: Vec<str>) -> Vec<(str, Slot)> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+priv fn bi_core_table_row(mut vm: Vm, item: Slot, has_cols: bool, cols: Vec<str>) -> Vec<(str, Slot)> {
     let cells: Vec<(str, Slot)> = []
     if val_is_obj(item) && ops_obj_kind(vm, val_as_id(item)) != KIND_ARRAY {
         let oid: u32 = val_as_id(item)

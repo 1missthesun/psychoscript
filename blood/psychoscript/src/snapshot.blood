@@ -2360,7 +2360,7 @@ priv fn snap_restore_strs(mut vm: Vm, mut r: SnapReader) {
                 return
             }
             units = snap_r_u16s(mut r)
-            text = str_utf16_to_utf8_lossy(units.clone())
+            text = str_utf16_to_utf8_lossy(units)
         }
         if !snap_r_obj_close(mut r) {
             return
@@ -2512,6 +2512,7 @@ priv fn snap_restore_one_obj(mut vm: Vm, mut r: SnapReader, cap: u64, mut seen: 
         r.ok = false
         return
     }
+    seen.reserve(if id >= seen.len() { id + 1u64 - seen.len() } else { 0u64 })
     while seen.len() <= id {
         seen.push(false)
     }
@@ -3581,6 +3582,7 @@ priv fn snap_bad_slot() -> str {
 /// `undefined`, `null` and tokens name nothing, so they always pass.
 priv fn snap_place_labeled(mut heap: Heap, at: u64, cap: u64, move lv: LabeledVal) -> bool {
     if at >= cap || at >= SNAP_MAX_ARENA_IDX { return false }
+    heap.labeled.reserve(if at >= heap.labeled.len() { at + 1u64 - heap.labeled.len() } else { 0u64 })
     while heap.labeled.len() <= at {
         heap.labeled.push(LabeledVal {
             kind: LBL_KIND_PLAIN
@@ -4376,6 +4378,7 @@ priv fn snap_place_native(mut heap: Heap, idx: u64, cap: u64, move n: NativeObj)
     if idx > cap {
         return false
     }
+    heap.natives.reserve(if idx > heap.natives.len() { idx - heap.natives.len() } else { 0u64 })
     while heap.natives.len() < idx {
         heap.natives.push(NativeObj {
             native_id: 0u32
@@ -4418,6 +4421,7 @@ priv fn snap_place_accessor(mut heap: Heap, idx: u64, cap: u64, move a: Accessor
     if idx > cap {
         return false
     }
+    heap.accessors.reserve(if idx > heap.accessors.len() { idx - heap.accessors.len() } else { 0u64 })
     while heap.accessors.len() < idx {
         heap.accessors.push(AccessorObj {
             get: SLOT_UNDEF
@@ -4533,6 +4537,7 @@ priv fn snap_place_typed_view(mut heap: Heap, idx: u64, cap: u64, move v: TypedV
     if idx > cap {
         return false
     }
+    heap.typed_views.reserve(if idx > heap.typed_views.len() { idx - heap.typed_views.len() } else { 0u64 })
     while heap.typed_views.len() < idx {
         heap.typed_views.push(TypedViewObj {
             store_id: 0u32
@@ -4570,6 +4575,7 @@ priv fn snap_place_regexp(mut heap: Heap, idx: u64, cap: u64, move x: RegExpObj)
     if idx > cap {
         return false
     }
+    heap.regexps.reserve(if idx > heap.regexps.len() { idx - heap.regexps.len() } else { 0u64 })
     while heap.regexps.len() < idx {
         heap.regexps.push(RegExpObj {
             pattern: ATOM_EMPTY
@@ -4589,6 +4595,7 @@ priv fn snap_place_date(mut heap: Heap, idx: u64, cap: u64, t: f64) -> bool {
     if idx > cap {
         return false
     }
+    heap.dates.reserve(if idx > heap.dates.len() { idx - heap.dates.len() } else { 0u64 })
     while heap.dates.len() < idx {
         heap.dates.push(0.0f64)
     }
@@ -4604,6 +4611,7 @@ priv fn snap_place_error(mut heap: Heap, idx: u64, cap: u64, move e: ErrorObj) -
     if idx > cap {
         return false
     }
+    heap.errors.reserve(if idx > heap.errors.len() { idx - heap.errors.len() } else { 0u64 })
     while heap.errors.len() < idx {
         heap.errors.push(ErrorObj {
             kind_name: ATOM_EMPTY
@@ -4653,6 +4661,7 @@ priv fn snap_place_url(mut heap: Heap, idx: u64, cap: u64, move u: UrlObj) -> bo
     if idx > cap {
         return false
     }
+    heap.urls.reserve(if idx > heap.urls.len() { idx - heap.urls.len() } else { 0u64 })
     while heap.urls.len() < idx {
         heap.urls.push(UrlObj {
             href: ""
@@ -4753,6 +4762,7 @@ priv fn snap_place_boxed(mut heap: Heap, idx: u64, cap: u64, v: Slot) -> bool {
     if idx > cap {
         return false
     }
+    heap.boxed_prims.reserve(if idx > heap.boxed_prims.len() { idx - heap.boxed_prims.len() } else { 0u64 })
     while heap.boxed_prims.len() < idx {
         heap.boxed_prims.push(SLOT_UNDEF)
     }

@@ -174,7 +174,7 @@ priv fn rt_compile(mut rt: PsRuntime, source: str) -> Result<u32, Diagnostic> {
     let strs: StrTable = str_table_new()
     let comp: CompileResult = comp_compile_opts(source, "<program>", rt.limits.max_source_bytes, rt.label_cfg.enabled, false, rt.typescript, mut strs)
     if !comp.ok {
-        let err: Diagnostic = diag_format_parse_error(comp.error.clone(), source, "<program>")
+        let err: Diagnostic = diag_format_parse_error(comp.error, source, "<program>")
         let kept: Diagnostic = err.clone()
         rt_finish_error(mut rt, err)
         return .Err(kept)
@@ -193,7 +193,7 @@ priv fn rt_eval(mut rt: PsRuntime, source: str) -> OutcomeData needs { ps.Host, 
     }
     let comp: CompileResult = rt_compile_vm(mut vm, source, "<program>", rt.limits.max_source_bytes, false, rt.typescript)
     if !comp.ok {
-        return rt_finish_error(mut rt, comp.error.clone())
+        return rt_finish_error(mut rt, comp.error)
     }
     vm_load_program(mut vm, move comp.program)
     vm_run_program(mut vm)
@@ -219,7 +219,7 @@ priv fn rt_eval_compiled(mut rt: PsRuntime, prog_id: u32) -> OutcomeData needs {
     }
     let comp: CompileResult = rt_compile_vm(mut vm, source, module, rt.limits.max_source_bytes, false, rt.typescript)
     if !comp.ok {
-        return rt_finish_error(mut rt, comp.error.clone())
+        return rt_finish_error(mut rt, comp.error)
     }
     vm_load_program(mut vm, move comp.program)
     vm_run_program(mut vm)
@@ -247,7 +247,7 @@ priv fn rt_eval_resumable_mode(mut rt: PsRuntime, source: str, batch_calls: bool
     }
     let comp: CompileResult = rt_compile_vm(mut vm, source, "<program>", rt.limits.max_source_bytes, false, rt.typescript)
     if !comp.ok {
-        return rt_finish_error(mut rt, comp.error.clone())
+        return rt_finish_error(mut rt, comp.error)
     }
     vm_load_program(mut vm, move comp.program)
     vm.resumable = true
@@ -368,7 +368,7 @@ priv fn rt_session_start(mut rt: PsRuntime, source: str) -> OutcomeData needs { 
     }
     let comp: CompileResult = rt_compile_vm(mut vm, source, "<program>", rt.limits.max_source_bytes, false, rt.typescript)
     if !comp.ok {
-        return rt_finish_error(mut rt, comp.error.clone())
+        return rt_finish_error(mut rt, comp.error)
     }
     vm_load_program(mut vm, move comp.program)
     vm_run_program(mut vm)
@@ -468,7 +468,7 @@ priv fn rt_session_eval_module(mut rt: PsRuntime, name: str, source: str) -> Out
     rt_reset_call_budget(mut rt.active_vm)
     let comp: CompileResult = rt_compile_vm(mut rt.active_vm, source, name, rt.limits.max_source_bytes, true, rt.typescript)
     if !comp.ok {
-        return rt_finish_error(mut rt, comp.error.clone())
+        return rt_finish_error(mut rt, comp.error)
     }
     let kept_program: ProgramData = rt.active_vm.program.clone()
     let kept_jobs: u64 = rt.active_vm.jobs.len()
@@ -511,7 +511,7 @@ priv fn rt_outcome_envelope(rt: PsRuntime) -> str {
     if rt.last_outcome_json.len > 0u64 {
         return rt.last_outcome_json.clone()
     }
-    diag_outcome_to_json(rt.last_outcome.clone())
+    diag_outcome_to_json(rt.last_outcome)
 }
 
 // ---------------------------------------------------------------------------
@@ -547,7 +547,7 @@ priv fn rt_boot_vm(mut rt: PsRuntime) -> Vm needs { ps.Host, ps.Secrets, ps.OsAb
     let installed: Option<str> = host_install_all(mut vm, rt.host_fns.clone(), rt.host_nss.clone(), rt.bindings_json)
     if installed is .Some(msg) {
         vm.has_fatal = true
-        vm.fatal = diag_new(DIAG_EXECUTION_FAILURE, msg.clone())
+        vm.fatal = diag_new(DIAG_EXECUTION_FAILURE, msg)
     }
     vm
 }
@@ -802,11 +802,11 @@ priv fn rt_gc_vm(mut vm: Vm) -> u64 {
 priv fn rt_outcome_for(mut vm: Vm, lim: VmLimits) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if vm.labels.has_aborted {
         let ab: Diagnostic = vm.labels.aborted.clone()
-        return diag_outcome_err(ab, vm.logs.clone(), [], false, vm.metadata_json)
+        return diag_outcome_err(ab, vm.logs, [], false, vm.metadata_json)
     }
     if vm.has_fatal {
         let fatal: Diagnostic = vm.fatal.clone()
-        return diag_outcome_err(fatal, vm.logs.clone(), vm.warnings.clone(), false, vm.metadata_json)
+        return diag_outcome_err(fatal, vm.logs, vm.warnings, false, vm.metadata_json)
     }
     if vm.program_rejected || vm.has_exception {
         let thrown: Slot = rt_outcome_thrown(mut vm)
@@ -815,12 +815,12 @@ priv fn rt_outcome_for(mut vm: Vm, lim: VmLimits) -> OutcomeData needs { ps.Host
             let clean_thrown: Slot = lbl_strip_and_collect(mut vm, thrown, 0u32)
             if !lbl_result_crossing(mut vm, "uncaught") {
                 if vm.labels.has_aborted {
-                    return diag_outcome_err(vm.labels.aborted.clone(), vm.logs.clone(), [], false, vm.metadata_json)
+                    return diag_outcome_err(vm.labels.aborted, vm.logs, [], false, vm.metadata_json)
                 }
                 let ex_slot: Slot = vm.exception
                 let ref_err: Diagnostic = rt_thrown_diag(mut vm, ex_slot)
                 vm.has_exception = false
-                return diag_outcome_err(ref_err, vm.logs.clone(), vm.warnings.clone(), false, vm.metadata_json)
+                return diag_outcome_err(ref_err, vm.logs, vm.warnings, false, vm.metadata_json)
             }
             thrown = clean_thrown
         }
@@ -829,12 +829,12 @@ priv fn rt_outcome_for(mut vm: Vm, lim: VmLimits) -> OutcomeData needs { ps.Host
         } else {
             rt_thrown_diag(mut vm, thrown)
         }
-        return diag_outcome_err(err, vm.logs.clone(), vm.warnings.clone(), false, vm.metadata_json)
+        return diag_outcome_err(err, vm.logs, vm.warnings, false, vm.metadata_json)
     }
     if !vm.program_done {
         let msg: str = if rt_has_pending(vm) { "The program did not finish; a host call is still pending." } else { "The program stopped with an unresolved promise and no pending host call." }
         let err: Diagnostic = diag_new(DIAG_EXECUTION_FAILURE, msg)
-        return diag_outcome_err(err, vm.logs.clone(), vm.warnings.clone(), false, vm.metadata_json)
+        return diag_outcome_err(err, vm.logs, vm.warnings, false, vm.metadata_json)
     }
     let value: Slot = vm.program_result
     if vm.labels.live {
@@ -842,12 +842,12 @@ priv fn rt_outcome_for(mut vm: Vm, lim: VmLimits) -> OutcomeData needs { ps.Host
         value = lbl_strip_and_collect(mut vm, value, 0u32)
         if !lbl_result_crossing(mut vm, "") {
             if vm.labels.has_aborted {
-                return diag_outcome_err(vm.labels.aborted.clone(), vm.logs.clone(), [], false, vm.metadata_json)
+                return diag_outcome_err(vm.labels.aborted, vm.logs, [], false, vm.metadata_json)
             }
             let ex_slot: Slot = vm.exception
             let ref_err: Diagnostic = rt_thrown_diag(mut vm, ex_slot)
             vm.has_exception = false
-            return diag_outcome_err(ref_err, vm.logs.clone(), vm.warnings.clone(), false, vm.metadata_json)
+            return diag_outcome_err(ref_err, vm.logs, vm.warnings, false, vm.metadata_json)
         }
     }
     let conv: Result<str, Diagnostic> = ops_value_to_json(mut vm, value, lim.max_value_depth)
@@ -855,19 +855,19 @@ priv fn rt_outcome_for(mut vm: Vm, lim: VmLimits) -> OutcomeData needs { ps.Host
         .Ok(s) => s,
         .Err(e) => {
             vm.labels.crossed = 0u32
-            return diag_outcome_err(e, vm.logs.clone(), vm.warnings.clone(), false, vm.metadata_json)
+            return diag_outcome_err(e, vm.logs, vm.warnings, false, vm.metadata_json)
         },
     }
     if lim.has_max_result_bytes && text.len > lim.max_result_bytes {
         let setting: str = diag_limit_name_or(lim.names.max_result_bytes, "Limits::max_result_bytes")
         let msg: str = "The result is ${text.len} bytes of JSON, over its limit of ${lim.max_result_bytes} bytes; raise ${setting}."
-        let fail_out: OutcomeData = diag_outcome_err(diag_new(DIAG_RESULT_LIMIT_EXCEEDED, msg), vm.logs.clone(), [], false, vm.metadata_json)
+        let fail_out: OutcomeData = diag_outcome_err(diag_new(DIAG_RESULT_LIMIT_EXCEEDED, msg), vm.logs, [], false, vm.metadata_json)
         if lim.has_max_output_bytes {
             diag_bound_output(mut fail_out, lim.max_output_bytes, true, vm.dropped_logs)
         }
         return fail_out
     }
-    let out: OutcomeData = diag_outcome_ok(text, vm.logs.clone(), vm.warnings.clone(), false, vm.metadata_json)
+    let out: OutcomeData = diag_outcome_ok(text, vm.logs, vm.warnings, false, vm.metadata_json)
     if lim.has_max_output_bytes {
         diag_bound_output(mut out, lim.max_output_bytes, lim.has_max_result_bytes, vm.dropped_logs)
     }
@@ -980,7 +980,7 @@ priv fn rt_finish_error(mut rt: PsRuntime, err: Diagnostic) -> OutcomeData {
 /// The "no such export" failure, naming the function.
 priv fn rt_fail_missing(mut rt: PsRuntime, name: str) -> OutcomeData {
     let msg: str = "The session does not export '"
-    msg.push(name.clone())
+    msg.push(name)
     msg.push("'.")
     rt_fail(mut rt, msg)
 }
@@ -988,7 +988,7 @@ priv fn rt_fail_missing(mut rt: PsRuntime, name: str) -> OutcomeData {
 /// The "export is not callable" failure, naming the function.
 priv fn rt_fail_not_callable(mut rt: PsRuntime, name: str) -> OutcomeData {
     let msg: str = "The session export '"
-    msg.push(name.clone())
+    msg.push(name)
     msg.push("' is not callable.")
     rt_fail(mut rt, msg)
 }
@@ -1067,7 +1067,7 @@ priv fn rt_finish_session_null(mut rt: PsRuntime) -> OutcomeData needs { ps.Host
     if rt.active_vm.has_fatal || rt.active_vm.has_exception || rt.active_vm.program_rejected {
         return rt_session_killed(mut rt)
     }
-    let out: OutcomeData = diag_outcome_ok("null", rt.active_vm.logs.clone(), rt.active_vm.warnings.clone(), false, rt.active_vm.metadata_json)
+    let out: OutcomeData = diag_outcome_ok("null", rt.active_vm.logs, rt.active_vm.warnings, false, rt.active_vm.metadata_json)
     if rt.limits.has_max_output_bytes {
         diag_bound_output(mut out, rt.limits.max_output_bytes, rt.limits.has_max_result_bytes, rt.active_vm.dropped_logs)
     }
@@ -1079,7 +1079,7 @@ priv fn rt_finish_session_null(mut rt: PsRuntime) -> OutcomeData needs { ps.Host
 /// A session error outcome built from a thrown value, keeping the session alive.
 priv fn rt_finish_session_thrown(mut rt: PsRuntime, thrown: Slot) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let err: Diagnostic = rt_thrown_diag(mut rt.active_vm, thrown)
-    let out: OutcomeData = diag_outcome_err(err, rt.active_vm.logs.clone(), rt.active_vm.warnings.clone(), false, rt.active_vm.metadata_json)
+    let out: OutcomeData = diag_outcome_err(err, rt.active_vm.logs, rt.active_vm.warnings, false, rt.active_vm.metadata_json)
     let measured: u64 = rt_measure(mut rt.active_vm)
     rt.last_heap_bytes = measured
     rt_store(mut rt, out)
@@ -1094,7 +1094,7 @@ priv fn rt_suspend(mut rt: PsRuntime) -> OutcomeData needs { std.sys.Clock } {
     let measured: u64 = rt_measure(mut rt.active_vm)
     rt.last_heap_bytes = measured
     rt.last_outcome_json = rt_suspended_json(rt.active_vm)
-    let out: OutcomeData = diag_outcome_ok("null", rt.active_vm.logs.clone(), rt.active_vm.warnings.clone(), false, "")
+    let out: OutcomeData = diag_outcome_ok("null", rt.active_vm.logs, rt.active_vm.warnings, false, "")
     rt.last_outcome = out.clone()
     out
 }
