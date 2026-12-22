@@ -1,5 +1,5 @@
 # Rust `psychoscript` vs Blood `psychoscript` (`--cdylib`) Benchmark Comparison
-Measured on `m5.lan (Darwin arm64)`.
+Measured on `Darwin arm64`.
 - **Methodology**: 1 untimed warmup checking result value + **11 timed iterations median** (matching `rust/bench/compare.sh`); cold start = **20 runs median** after 1 warmup (`return 1`); Peak RSS via `/usr/bin/time -l` on 1 warmup run (`--iterations 0`).
 - **Three columns**:
   1. **Rust `psychoscript`** (`rust/target/release/psychoscript-bench`)

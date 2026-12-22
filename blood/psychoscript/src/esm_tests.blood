@@ -1,0 +1,436 @@
+/// ESM lowering and TypeScript stripping edge cases for PsychoScript.
+namespace ps
+
+priv const TESM_MAX_SOURCE: u64 = 4096u64
+
+priv fn tesm_lower_ok(src: str, ts: bool) -> EsmLowered {
+    let r: EsmLowered = ps_lower_esm_to_cjs(src, ts, TESM_MAX_SOURCE)
+    if !r.ok {
+        assert "lower failed: ${r.error}" == ""
+    }
+    r
+}
+
+priv fn tesm_lower_err(src: str, ts: bool) {
+    let r: EsmLowered = ps_lower_esm_to_cjs(src, ts, TESM_MAX_SOURCE)
+    if r.ok {
+        assert "expected failure for: ${src}" == ""
+    }
+}
+
+priv fn tesm_parse_ok(code: str, max_bytes: u64) {
+    let p: ParseResult = ps_parse_program(code, max_bytes)
+    if !p.ok {
+        assert "reparse failed: ${p.error.message}" == ""
+    }
+}
+
+test "esm: comments, member require, spread, regex, and trailing comma" {
+    let r1 = tesm_lower_ok("// Entry point.\nexport default plugin;", false)
+    assert r1.is_esm
+    assert r1.code.contains("exports.default")
+    assert r1.deps.len() == 0u64
+
+    let r2 = tesm_lower_ok("obj. // note\nrequire('./x')", false)
+    assert !r2.is_esm
+    assert r2.deps.len() == 0u64
+
+    let r3 = tesm_lower_ok("const merged = {...require('./base')};", false)
+    assert r3.deps.len() == 1u64
+    assert r3.deps[0u64].specifier == "./base"
+    assert r3.deps[0u64].is_require
+
+    let r4 = tesm_lower_ok("export default /require(\"ghost\")/", false)
+    assert r4.deps.len() == 0u64
+
+    let r5 = tesm_lower_ok("require('./base',)", false)
+    assert r5.deps.len() == 1u64
+    assert r5.deps[0u64].specifier == "./base"
+    assert r5.deps[0u64].is_require
+}
+
+test "esm: TS generics, angle ambiguity, generic arrows, and destructuring defaults" {
+    let r1 = tesm_lower_ok("export const opts: Record<string, number> = {};", true)
+    assert r1.is_esm
+    assert r1.code.contains("opts")
+    assert !r1.code.contains("exports[\"number\"]")
+    assert !r1.code.contains("Record")
+
+    let r2 = tesm_lower_ok("export const cache = new Map<string, number>();", true)
+    assert r2.code.contains("cache")
+    assert !r2.code.contains("exports[\"string\"]")
+
+    let r3 = tesm_lower_ok("export const a = 1<2, b = 3;", true)
+    assert r3.code.contains("a")
+    assert r3.code.contains("b")
+
+    let r4 = tesm_lower_ok("export const f = <T, U>(x: T, y: U): [T, U] => [x, y];", true)
+    assert r4.code.contains("f")
+    assert !r4.code.contains("exports[\"U\"]")
+
+    let r5 = tesm_lower_ok("export const { x = make2<K, V>(), y: z } = opts;", true)
+    assert r5.code.contains("x")
+    assert r5.code.contains("z")
+}
+
+test "esm: default anonymous decls, forward exports, and type re-exports" {
+    let r1 = tesm_lower_ok("export default class extends Error {}\n(() => {})();", true)
+    assert r1.is_esm
+    assert r1.code.contains("exports.default")
+    assert r1.code.contains("(() => {})()")
+    assert !r1.code.contains("const __ps_def_")
+    let p1 = ps_parse_program(r1.code, TESM_MAX_SOURCE)
+    assert p1.ok
+    assert p1.body_len == 4u32
+    assert p1.arena.stmts[p1.arena.id_pool[p1.body_start + 1u32]].kind == STMT_CLASS
+
+    let r1b = tesm_lower_ok("export default class{}", false)
+    assert r1b.code.contains("class __ps_def_0 {}")
+    let p1b = ps_parse_program(r1b.code, TESM_MAX_SOURCE)
+    assert p1b.ok
+    assert p1b.arena.stmts[p1b.arena.id_pool[p1b.body_start + 1u32]].kind == STMT_CLASS
+
+    let r2 = tesm_lower_ok("export default function() {}\n(() => {})();", true)
+    assert r2.is_esm
+    assert r2.code.contains("exports.default")
+    let p2 = ps_parse_program(r2.code, TESM_MAX_SOURCE)
+    assert p2.ok
+
+    let r3 = tesm_lower_ok("export { plugin as default };\nconst plugin = 42;", true)
+    assert r3.is_esm
+    assert r3.code.contains("exports[\"default\"]") || r3.code.contains("exports.default")
+    let p3 = ps_parse_program(r3.code, TESM_MAX_SOURCE)
+    assert p3.ok
+
+    let r4 = tesm_lower_ok("export type { T }\nfrom './types';\nexport const ok = 1;", true)
+    assert r4.is_esm
+    assert !r4.code.contains("./types")
+    assert r4.deps.len() == 0u64
+    let p4 = ps_parse_program(r4.code, TESM_MAX_SOURCE)
+    assert p4.ok
+
+    let r5 = tesm_lower_ok("export type OnlyType = string;", true)
+    assert !r5.is_esm
+    assert r5.deps.len() == 0u64
+}
+
+test "esm: import attributes, template literals, and import.meta.url" {
+    let data_import: str = "import data from './skills-source.json' with { type: 'json' };"
+    let pm = ps_parse_module(data_import, TESM_MAX_SOURCE)
+    assert pm.ok
+    let r1 = tesm_lower_ok(data_import, true)
+    assert r1.is_esm
+    assert r1.deps.len() == 1u64
+    assert r1.deps[0u64].specifier == "./skills-source.json"
+    assert r1.deps[0u64].is_json
+    assert !r1.deps[0u64].is_require
+
+    let r2 = tesm_lower_ok("const s = `$${require('./h')}`;", true)
+    assert r2.deps.len() == 1u64
+    assert r2.deps[0u64].specifier == "./h"
+    assert r2.deps[0u64].is_require
+
+    let r3 = tesm_lower_ok("const u = new URL('./skills/', import.meta.url);", true)
+    assert r3.code.contains("__import_meta.url")
+    assert !r3.code.contains("import.meta")
+    let p3 = ps_parse_program(r3.code, TESM_MAX_SOURCE)
+    assert p3.ok
+}
+
+test "esm: export star, empty re-export, string export names, and empty specifier" {
+    let r1 = tesm_lower_ok("export * from './a';", false)
+    assert r1.is_esm
+    assert r1.deps.len() == 1u64
+    assert r1.deps[0u64].specifier == "./a"
+    assert r1.code.contains("Object.keys(__ps_m1)")
+    assert !r1.code.contains("} }); }")
+    tesm_parse_ok(r1.code, TESM_MAX_SOURCE)
+
+    let r2 = tesm_lower_ok("export {} from './a';", false)
+    assert r2.is_esm
+    assert r2.deps.len() == 1u64
+    assert r2.deps[0u64].specifier == "./a"
+    assert !r2.code.contains("Object.keys")
+    tesm_parse_ok(r2.code, TESM_MAX_SOURCE)
+
+    let r3 = tesm_lower_ok("export {};", false)
+    assert r3.is_esm
+    assert r3.deps.len() == 0u64
+    tesm_parse_ok(r3.code, TESM_MAX_SOURCE)
+
+    let r4 = tesm_lower_ok("export { \"*\" as star, b } from './a';", false)
+    assert r4.code.contains("exports[\"star\"] = __ps_m1[\"*\"];")
+    assert r4.code.contains("exports[\"b\"] = __ps_m1[\"b\"];")
+    assert !r4.code.contains("exports[\"star\"] = __ps_m1;")
+    tesm_parse_ok(r4.code, TESM_MAX_SOURCE)
+
+    let r5 = tesm_lower_ok("export * as ns from './a';", false)
+    assert r5.code.contains("exports[\"ns\"] = __ps_m1;")
+    tesm_parse_ok(r5.code, TESM_MAX_SOURCE)
+
+    let r6 = tesm_lower_ok("export { a } from \"\";", false)
+    assert r6.deps.len() == 1u64
+    assert r6.deps[0u64].specifier == ""
+    assert r6.code.contains("exports[\"a\"] = __ps_m1[\"a\"];")
+    tesm_parse_ok(r6.code, TESM_MAX_SOURCE)
+
+    let r7 = tesm_lower_ok("export * from \"\";", false)
+    assert r7.deps.len() == 1u64
+    assert r7.deps[0u64].specifier == ""
+    assert r7.code.contains("Object.keys(__ps_m1)")
+    tesm_parse_ok(r7.code, TESM_MAX_SOURCE)
+}
+
+test "esm: import.meta preserves trailing trivia and works inside functions" {
+    let r1 = tesm_lower_ok("const meta = import.meta\nconsole.log(meta.url)", false)
+    assert r1.code == "const meta = __import_meta\nconsole.log(meta.url)"
+    tesm_parse_ok(r1.code, TESM_MAX_SOURCE)
+
+    let r2 = tesm_lower_ok("import.meta\nexport const x = 1", false)
+    assert r2.code.contains("__import_meta\nconst x = 1")
+    tesm_parse_ok(r2.code, TESM_MAX_SOURCE)
+
+    let r3 = tesm_lower_ok("import.meta instanceof Object", false)
+    assert r3.code == "__import_meta instanceof Object"
+    tesm_parse_ok(r3.code, TESM_MAX_SOURCE)
+
+    let r4 = tesm_lower_ok("function f() { return import.meta.url; }", false)
+    assert r4.code == "function f() { return __import_meta.url; }"
+    tesm_parse_ok(r4.code, TESM_MAX_SOURCE)
+}
+
+test "esm: default expression arena safety and parenthesized expressions" {
+    let r1 = tesm_lower_ok("export default () => { function f() {} };", false)
+    assert r1.code.contains("const __ps_def_0 = () => { function f() {} };")
+    assert r1.code.contains("exports.default = __ps_def_0;")
+    tesm_parse_ok(r1.code, TESM_MAX_SOURCE)
+
+    let r2 = tesm_lower_ok("export default () => { class C {} };", false)
+    assert r2.code.contains("const __ps_def_0 = () => { class C {} };")
+    tesm_parse_ok(r2.code, TESM_MAX_SOURCE)
+
+    let r3 = tesm_lower_ok("export default (1 + 2);", false)
+    assert r3.code.contains("const __ps_def_0 = (1 + 2);")
+    tesm_parse_ok(r3.code, TESM_MAX_SOURCE)
+
+    let r4 = tesm_lower_ok("export default ({ a: 1 });", false)
+    assert r4.code.contains("const __ps_def_0 = ({ a: 1 });")
+    tesm_parse_ok(r4.code, TESM_MAX_SOURCE)
+
+    let r5 = tesm_lower_ok("export default (a + b) * c;", false)
+    assert r5.code.contains("const __ps_def_0 = (a + b) * c;")
+    tesm_parse_ok(r5.code, TESM_MAX_SOURCE)
+
+    let r6 = tesm_lower_ok("export default (function() {});", false)
+    assert r6.code.contains("const __ps_def_0 = (function() {});")
+    tesm_parse_ok(r6.code, TESM_MAX_SOURCE)
+
+    let r7 = tesm_lower_ok("export default (x => x);", false)
+    assert r7.code.contains("const __ps_def_0 = (x => x);")
+    tesm_parse_ok(r7.code, TESM_MAX_SOURCE)
+}
+
+test "esm: rejects invalid local bindings, nested esm decls, and unstripped type-only forms" {
+    tesm_lower_err("export { \"1; require('secret');//\" as x };", false)
+    tesm_lower_err("import { \"x = require('secret'); const y\" } from './a';", false)
+    tesm_lower_err("export { default };", false)
+    tesm_lower_err("export { if };", false)
+    tesm_lower_err("import { if } from './a';", false)
+    tesm_lower_err("import { default } from './a';", false)
+
+    let ok_re = tesm_lower_ok("export { \"1; require('secret');//\" as x } from './a';", false)
+    tesm_parse_ok(ok_re.code, TESM_MAX_SOURCE)
+    let ok_im = tesm_lower_ok("import { \"a-b\" as x, default as d } from './a';", false)
+    tesm_parse_ok(ok_im.code, TESM_MAX_SOURCE)
+
+    tesm_lower_err("function f() { export const x = 1; }", false)
+    tesm_lower_err("function f() { import x from './secret'; }", false)
+    tesm_lower_err("{ export const x = 1; }", false)
+    tesm_lower_err("{ import x from './secret'; }", false)
+    tesm_lower_err("if (true) import x from './secret';", false)
+    tesm_lower_err("lbl: export const x = 1;", false)
+
+    tesm_lower_err("import type { T } from './t';", false)
+    tesm_lower_err("import type * as T from './t';", false)
+    tesm_lower_err("import { type T } from './t';", false)
+    tesm_lower_err("export type { T };", false)
+    tesm_lower_err("export type { T } from './t';", false)
+    tesm_lower_err("export type * from './t';", false)
+    tesm_lower_err("export { type T };", false)
+    tesm_lower_err("import \\u0074ype { T } from './t';", true)
+    tesm_lower_err("export \\u0074ype { T };", true)
+
+    let ts_it = tesm_lower_ok("import type { T } from './t';", true)
+    assert !ts_it.is_esm
+    assert ts_it.deps.len() == 0u64
+    let js_tv = tesm_lower_ok("import type from './t';", false)
+    assert js_tv.is_esm
+    assert js_tv.deps.len() == 1u64
+}
+
+test "esm: re-export json attrs, semicolon-less decls, line-sep quoting, and interleaved edits" {
+    let r1 = tesm_lower_ok("export { default } from './a.json' with { type: 'json' };", false)
+    assert r1.deps.len() == 1u64
+    assert r1.deps[0u64].is_json
+
+    let r2 = tesm_lower_ok("export * from './b.json' assert { type: 'json' };", false)
+    assert r2.deps.len() == 1u64
+    assert r2.deps[0u64].is_json
+    tesm_parse_ok(r2.code, TESM_MAX_SOURCE)
+
+    let r3 = tesm_lower_ok("export * as ns from './c.json' with { type: 'json' };", false)
+    assert r3.deps.len() == 1u64
+    assert r3.deps[0u64].is_json
+
+    let s1 = tesm_lower_ok("export function a(){}export function b(){}", false)
+    tesm_parse_ok(s1.code, TESM_MAX_SOURCE)
+    let s2 = tesm_lower_ok("export class A{}const x=1;", false)
+    tesm_parse_ok(s2.code, TESM_MAX_SOURCE)
+    let s3 = tesm_lower_ok("export default function(){}const x=1;", false)
+    tesm_parse_ok(s3.code, TESM_MAX_SOURCE)
+    let s4 = tesm_lower_ok("export default class{}const x=1;", false)
+    tesm_parse_ok(s4.code, TESM_MAX_SOURCE)
+    tesm_lower_err("export default 1 const x = 2;", false)
+
+    let u1 = tesm_lower_ok("import x from './a\\u2028b';", false)
+    assert u1.code.contains("\\u2028")
+    tesm_parse_ok(u1.code, TESM_MAX_SOURCE)
+
+    let u2 = tesm_lower_ok("export { x as 'a\\u2029b' };", false)
+    assert u2.code.contains("\\u2029")
+    tesm_parse_ok(u2.code, TESM_MAX_SOURCE)
+
+    let big: str = std.text.with_capacity(8192u64)
+    let i: u64 = 0u64
+    while i < 200u64 {
+        big.push("import './a';\nimport.meta;\n")
+        i = i + 1u64
+    }
+    let rb = ps_lower_esm_to_cjs(big, false, 65536u64)
+    assert rb.ok
+    assert rb.deps.len() == 200u64
+    assert !rb.code.contains("import.meta")
+    assert rb.code.contains("__import_meta;")
+    tesm_parse_ok(rb.code, 65536u64)
+}
+
+test "esm: ps_parse_program still rejects export declarations" {
+    let r: ParseResult = ps_parse_program("export const x = 1;", 4096u64)
+    assert !r.ok
+    assert r.error.message == "Exports aren't available. Return the result instead."
+}
+
+test "esm: rejects escaped-ident and non-ident shorthand destructuring injection" {
+    // Escaped identifier injection payloads (JS and TS modes).
+    tesm_lower_err("var z; export { z\\u003b\\u0020require\\u0028\\u0022s\\u0022\\u0029\\u002f\\u002f as y };", false)
+    tesm_lower_err("var z; export { z\\u003b\\u0020require\\u0028\\u0022s\\u0022\\u0029\\u002f\\u002f as y };", true)
+    tesm_lower_err("import { a as x\\u003drequire\\u0028\\u0027secret\\u0027\\u0029\\u003bconst\\u0020y } from './a';", false)
+    tesm_lower_err("import { a as x\\u003drequire\\u0028\\u0027secret\\u0027\\u0029\\u003bconst\\u0020y } from './a';", true)
+    tesm_lower_err("import { type T, x\\u003b } from './a';", true)
+    tesm_lower_err("import x\\u003bfoo from './a';", false)
+    tesm_lower_err("import * as x\\u003bfoo from './a';", false)
+    tesm_lower_err("import { x\\u003bfoo } from './a';", false)
+    tesm_lower_err("export { \\u0031\\u003brequire\\u0028\\u0027secret\\u0027\\u0029\\u002f\\u002f as x };", false)
+    tesm_lower_err("export const a\\u003bb = 1;", false)
+    tesm_lower_err("export function a\\u003bb() {}", false)
+    tesm_lower_err("export class a\\u003bb {}", false)
+    tesm_lower_err("export default function a\\u003bb() {}", false)
+    tesm_lower_err("export default class a\\u003bb {}", false)
+
+    // Invalid escaped and raw identifier code points (start digit, controls, whitespace, surrogates, symbols).
+    tesm_lower_err("export const \\u0031a = 1;", false)
+    tesm_lower_err("export const a\\u0000b = 1;", false)
+    tesm_lower_err("export const a\\u005cb = 1;", false)
+    tesm_lower_err("export const a\\u00a0b = 1;", false)
+    tesm_lower_err("export const a\\u2028b = 1;", false)
+    tesm_lower_err("export const a\\ufeffb = 1;", false)
+    tesm_lower_err("export const a\\ud800b = 1;", false)
+    tesm_lower_err("export const a\\u{d800}b = 1;", false)
+    tesm_lower_err("export const a\\u0085b = 1;", false)
+    tesm_lower_err("export const a\\u00d7b = 1;", false)
+    tesm_lower_err("export const a\\u{1f600}b = 1;", false)
+    tesm_lower_err("export const \\u200ca = 1;", false)
+    tesm_lower_err("export const a\u{00d7}b = 1;", false)
+
+    // Escaped and strict-mode reserved words in binding positions.
+    tesm_lower_err("import { \\u0069f } from './a';", false)
+    tesm_lower_err("import { a as \\u0069f } from './a';", false)
+    tesm_lower_err("import \\u0069f from './a';", false)
+    tesm_lower_err("import * as \\u0069f from './a';", false)
+    tesm_lower_err("export { \\u0064efault };", false)
+    tesm_lower_err("export { \\u0069f as x };", false)
+    tesm_lower_err("export const \\u0069f = 1;", false)
+    tesm_lower_err("export function \\u0069f() {}", false)
+    tesm_lower_err("export class \\u0069f {}", false)
+    tesm_lower_err("export default function \\u0069f() {}", false)
+    tesm_lower_err("export default class \\u0069f {}", false)
+    tesm_lower_err("export const eval = 1;", false)
+    tesm_lower_err("export const arguments = 1;", false)
+    tesm_lower_err("export const await = 1;", false)
+    tesm_lower_err("export const yield = 1;", false)
+    tesm_lower_err("export const let = 1;", false)
+    tesm_lower_err("export const public = 1;", false)
+    tesm_lower_err("export const enum = 1;", false)
+    tesm_lower_err("export const \\u0065val = 1;", false)
+    tesm_lower_err("export const \\u0061wait = 1;", false)
+
+    // Non-identifier shorthand object destructuring keys and nested invalid bindings.
+    tesm_lower_err("export const { \"1; require('secret');//\" } = {};", false)
+    tesm_lower_err("export const { \"1; require('secret');//\" } = {};", true)
+    tesm_lower_err("export const { 123 } = {};", false)
+    tesm_lower_err("export const { 123n } = {};", false)
+    tesm_lower_err("export const { if } = {};", false)
+    tesm_lower_err("export const { [k] } = {};", false)
+    tesm_lower_err("export const { \\u0069f } = {};", false)
+    tesm_lower_err("export const { eval } = {};", false)
+    tesm_lower_err("export const { await } = {};", false)
+    tesm_lower_err("export const { a: { \"1; require('s');//\" } } = {};", false)
+    tesm_lower_err("export const [{ \"1; require('s');//\" }] = [];", false)
+    tesm_lower_err("export const { ...\\u0069f } = {};", false)
+    tesm_lower_err("export const [\\u0069f] = [];", false)
+    let bad_prog: ParseResult = ps_parse_program("const { \"a\" } = {};", TESM_MAX_SOURCE)
+    assert !bad_prog.ok
+
+    // Valid non-ASCII, escaped, keyword-alias, contextual, and renamed destructuring forms.
+    let ok_u = tesm_lower_ok("export const caf\u{00e9} = 1;", false)
+    assert ok_u.code.contains("exports[\"caf\u{00e9}\"] = caf\u{00e9};")
+    tesm_parse_ok(ok_u.code, TESM_MAX_SOURCE)
+
+    let ok_esc = tesm_lower_ok("import { a as \\u0062 } from './a';", false)
+    assert ok_esc.code.contains("const b = __ps_m1[\"a\"];")
+    tesm_parse_ok(ok_esc.code, TESM_MAX_SOURCE)
+
+    let ok_part = tesm_lower_ok("export const a\\u0031 = 1; export const a\\u200cb = 2; export const \\u0024 = 3;", false)
+    assert ok_part.code.contains("exports[\"a1\"] = a1;")
+    assert ok_part.code.contains("exports[\"a\u{200c}b\"] = a\u{200c}b;")
+    assert ok_part.code.contains("exports[\"$$\"] = $$;")
+    tesm_parse_ok(ok_part.code, TESM_MAX_SOURCE)
+
+    let ok_str_exp = tesm_lower_ok("export { x as \"a-b\" };", false)
+    assert ok_str_exp.code.contains("exports[\"a-b\"] = x;")
+    tesm_parse_ok(ok_str_exp.code, TESM_MAX_SOURCE)
+
+    let ok_destr = tesm_lower_ok("export const { \"a-b\": ab } = obj;", false)
+    assert ok_destr.code.contains("exports[\"ab\"] = ab;")
+    tesm_parse_ok(ok_destr.code, TESM_MAX_SOURCE)
+
+    let ok_kw_alias = tesm_lower_ok("import { \\u0069f as ok } from './a'; export { ok as \\u0069f }; export { \\u0069f } from './b';", false)
+    assert ok_kw_alias.code.contains("const ok = __ps_m1[\"if\"];")
+    assert ok_kw_alias.code.contains("exports[\"if\"] = ok;")
+    tesm_parse_ok(ok_kw_alias.code, TESM_MAX_SOURCE)
+
+    let ok_ctx = tesm_lower_ok("export const from = 1, as = 2, of = 3, async = 4;", false)
+    assert ok_ctx.code.contains("exports[\"async\"] = async;")
+    tesm_parse_ok(ok_ctx.code, TESM_MAX_SOURCE)
+
+    // Specifiers with backslash, quote, CR/LF, NUL, and U+2028/U+2029 remain safely escaped.
+    let ok_spec = tesm_lower_ok("import x from './a\\\\b\"c\\nd\\re\\u0000f\\u2028g\\u2029h';", false)
+    assert ok_spec.code.contains("\\\\")
+    assert ok_spec.code.contains("\\\"")
+    assert ok_spec.code.contains("\\n")
+    assert ok_spec.code.contains("\\r")
+    assert ok_spec.code.contains("\\u0000")
+    assert ok_spec.code.contains("\\u2028")
+    assert ok_spec.code.contains("\\u2029")
+    tesm_parse_ok(ok_spec.code, TESM_MAX_SOURCE)
+}

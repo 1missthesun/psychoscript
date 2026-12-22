@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Blood 0.0.2 resolves Git dependencies at the repository root, not a subpackage.
+# Stages pkg/regex into the workspace until anomalyco/blood publishes a public release tag for `Dep { name: "regex", source: .Blood }`.
 # Run from the workspace containing psychoscript/; pkg/regex is generated.
 set -euo pipefail
 pin=fa3b06aaa70883de78210261f31c79247f118a2d

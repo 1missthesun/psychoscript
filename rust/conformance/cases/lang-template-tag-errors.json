@@ -1,0 +1,108 @@
+{
+  "bindings": {},
+  "ok": true,
+  "value": {
+    "doubled": {
+      "ok": false,
+      "isTypeError": true,
+      "name": "TypeError",
+      "message": "A template literal is not a function (an unescaped backtick closed the template; write \\` for a literal backtick).",
+      "stack": "TypeError: A template literal is not a function (an unescaped backtick closed the template; write \\` for a literal backtick).\n    at <anonymous> (<program>:30:30)\n    at attempt (<program>:5:31)\n    at <program>:30:12"
+    },
+    "adjacent": {
+      "ok": false,
+      "isTypeError": true,
+      "name": "TypeError",
+      "message": "A template literal is not a function (an unescaped backtick closed the template; write \\` for a literal backtick).",
+      "stack": "TypeError: A template literal is not a function (an unescaped backtick closed the template; write \\` for a literal backtick).\n    at <anonymous> (<program>:31:30)\n    at attempt (<program>:5:31)\n    at <program>:31:13"
+    },
+    "nested": {
+      "ok": false,
+      "isTypeError": true,
+      "name": "TypeError",
+      "message": "A template literal is not a function (an unescaped backtick closed the template; write \\` for a literal backtick).",
+      "stack": "TypeError: A template literal is not a function (an unescaped backtick closed the template; write \\` for a literal backtick).\n    at <anonymous> (<program>:32:28)\n    at attempt (<program>:5:31)\n    at <program>:32:11"
+    },
+    "parenthesized": {
+      "ok": false,
+      "isTypeError": true,
+      "name": "TypeError",
+      "message": "A template literal is not a function (an unescaped backtick closed the template; write \\` for a literal backtick).",
+      "stack": "TypeError: A template literal is not a function (an unescaped backtick closed the template; write \\` for a literal backtick).\n    at <anonymous> (<program>:33:37)\n    at attempt (<program>:5:31)\n    at <program>:33:18"
+    },
+    "multiline": {
+      "ok": false,
+      "isTypeError": true,
+      "name": "TypeError",
+      "message": "A template literal is not a function (an unescaped backtick closed the template; write \\` for a literal backtick).",
+      "stack": "TypeError: A template literal is not a function (an unescaped backtick closed the template; write \\` for a literal backtick).\n    at multiline (<program>:21:9)\n    at attempt (<program>:5:31)\n    at <program>:34:14"
+    },
+    "fenced": {
+      "ok": false,
+      "isTypeError": true,
+      "name": "TypeError",
+      "message": "A template literal is not a function (an unescaped backtick closed the template; write \\` for a literal backtick).",
+      "stack": "TypeError: A template literal is not a function (an unescaped backtick closed the template; write \\` for a literal backtick).\n    at fenced (<program>:24:2)\n    at attempt (<program>:5:31)\n    at <program>:35:11"
+    },
+    "rawChained": {
+      "ok": false,
+      "isTypeError": true,
+      "name": "TypeError",
+      "message": "The result of a tagged template is not a function (an unescaped backtick may have closed the template; write \\` for a literal backtick).",
+      "stack": "TypeError: The result of a tagged template is not a function (an unescaped backtick may have closed the template; write \\` for a literal backtick).\n    at <anonymous> (<program>:36:43)\n    at attempt (<program>:5:31)\n    at <program>:36:15"
+    },
+    "curried": "hello world",
+    "dead": 42,
+    "stringTag": {
+      "ok": false,
+      "isTypeError": true,
+      "name": "TypeError",
+      "message": "The called value is not a function.",
+      "stack": "TypeError: The called value is not a function.\n    at <anonymous> (<program>:39:28)\n    at attempt (<program>:5:31)\n    at <program>:39:14"
+    },
+    "exprTag": {
+      "ok": false,
+      "isTypeError": true,
+      "name": "TypeError",
+      "message": "The called value is not a function.",
+      "stack": "TypeError: The called value is not a function.\n    at <anonymous> (<program>:40:26)\n    at attempt (<program>:5:31)\n    at <program>:40:12"
+    },
+    "identTag": {
+      "ok": false,
+      "isTypeError": true,
+      "name": "TypeError",
+      "message": "The called value is not a function.",
+      "stack": "TypeError: The called value is not a function.\n    at <anonymous> (<program>:41:27)\n    at attempt (<program>:5:31)\n    at <program>:41:13"
+    },
+    "memberTag": {
+      "ok": false,
+      "isTypeError": true,
+      "name": "TypeError",
+      "message": "The called value is not a function.",
+      "stack": "TypeError: The called value is not a function.\n    at <anonymous> (<program>:42:28)\n    at attempt (<program>:5:31)\n    at <program>:42:14"
+    },
+    "callTag": {
+      "ok": false,
+      "isTypeError": true,
+      "name": "TypeError",
+      "message": "The called value is not a function.",
+      "stack": "TypeError: The called value is not a function.\n    at <anonymous> (<program>:43:26)\n    at attempt (<program>:5:31)\n    at <program>:43:12"
+    },
+    "callTemplate": {
+      "ok": false,
+      "isTypeError": true,
+      "name": "TypeError",
+      "message": "The called value is not a function.",
+      "stack": "TypeError: The called value is not a function.\n    at <anonymous> (<program>:44:32)\n    at attempt (<program>:5:31)\n    at <program>:44:17"
+    },
+    "newTemplate": {
+      "ok": false,
+      "isTypeError": true,
+      "name": "TypeError",
+      "message": "The called value is not a constructor.",
+      "stack": "TypeError: The called value is not a constructor.\n    at <anonymous> (<program>:45:30)\n    at attempt (<program>:5:31)\n    at <program>:45:16"
+    }
+  },
+  "logs": [],
+  "metadata": null
+}

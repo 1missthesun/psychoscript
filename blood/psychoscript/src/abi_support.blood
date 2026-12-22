@@ -1,0 +1,561 @@
+/// PsychoScript C11 ABI: the 22 `ps_*` entry points a C host links against.
+///
+/// A handle is a `std.hot` shared box around one `Runtime`, so any thread may claim the runtime
+/// exclusively for the duration of one call. Every function here is a service root: it validates
+/// its handle, its UTF-8 text slices and its scalar arguments before touching the runtime, answers
+/// a `PS_ERR_*` code instead of trapping, and provides the clock services the runtime needs.
+namespace ps
+
+pub const PS_ABI_VERSION: u32 = 1u32
+pub const PS_ERR_HANDLE: i64 = -1i64
+pub const PS_ERR_BUSY: i64 = -2i64
+pub const PS_ERR_ARG: i64 = -3i64
+pub const PS_ERR_STATE: i64 = -4i64
+pub const PS_ERR_OVERFLOW: i64 = -5i64
+pub const PS_ERR_TRAP: i64 = -6i64
+
+pub const ABI_LIMIT_MAX_STEPS: u32 = 1u32
+pub const ABI_LIMIT_TIMEOUT_MS: u32 = 2u32
+pub const ABI_LIMIT_MAX_HEAP_BYTES: u32 = 4u32
+pub const ABI_LIMIT_MAX_VALUE_DEPTH: u32 = 8u32
+pub const ABI_LIMIT_MAX_OUTPUT_BYTES: u32 = 16u32
+pub const ABI_LIMIT_MAX_SOURCE_BYTES: u32 = 32u32
+pub const ABI_LIMIT_SLICE_MS: u32 = 64u32
+priv const ABI_LIMIT_KNOWN: u32 = 127u32
+
+priv const ABI_EXT_LIMIT_MAX_OBJECTS: u32 = 1u32
+priv const ABI_EXT_LIMIT_MAX_STRINGS: u32 = 2u32
+priv const ABI_EXT_LIMIT_MAX_RESULT_BYTES: u32 = 4u32
+priv const ABI_EXT_LIMIT_MAX_ARRAY_LENGTH: u32 = 8u32
+priv const ABI_EXT_LIMIT_KNOWN: u32 = 15u32
+
+priv const ABI_DEFAULT_MAX_VALUE_DEPTH: u32 = 256u32
+priv const ABI_DEFAULT_MAX_SOURCE_BYTES: u64 = 262_144u64
+
+/// Copies `min(src.len, out.len)` bytes of `src` into `out` and answers the whole length of `src`,
+/// so a caller passes a zero-length buffer first to learn the size it must supply.
+priv fn abi_write_out(src: [u8], mut out: [u8]) -> i64 {
+    let need: u64 = src.len()
+    if need > std.i64.MAX.to_u64() { return PS_ERR_OVERFLOW }
+    let count: u64 = if need < out.len() { need } else { out.len() }
+    abi_copy_bytes(mut out, src, count)
+    need.to_i64()
+}
+
+/// Copies `src[0..count]` over `dst[0..count]` a word at a time: whole `u64` moves in the body and a
+/// single overlapping word for a tail under eight bytes, so a 1 MiB envelope costs ~131k moves
+/// instead of a million byte stores. Both slices hold at least `count` bytes, so no move crosses
+/// either end, and every move is a safe `std.bytes` intrinsic.
+@inline
+@overflow(wrap)
+priv fn abi_copy_bytes(mut dst: [u8], src: [u8], count: u64) {
+    if count >= 8u64 {
+        let tail: u64 = count - 8u64
+        let i: u64 = 0u64
+        while i <= tail {
+            std.bytes.store_u64_le_slice(mut dst, i, std.bytes.load_u64_le(src, i))
+            i += 8u64
+        }
+        std.bytes.store_u64_le_slice(mut dst, tail, std.bytes.load_u64_le(src, tail))
+    } else {
+        let i: u64 = 0u64
+        while i < count {
+            dst[i] = src[i]
+            i += 1u64
+        }
+    }
+}
+
+/// The owned UTF-8 text of `src`, or `.None` when the bytes are not valid UTF-8.
+///
+/// `to_str_view` validates and copies in one pass, so the check and the conversion share a single
+/// scan of the bytes; an `is_valid_utf8` guard first would walk every byte twice for one answer.
+pub fn abi_text(src: [u8]) -> Option<str> {
+    let s: str = try {
+        std.bytes.to_str(src)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(s)
+}
+
+/// Puts the runtime back on `handle`; `false` means the handle was closed while it was taken.
+pub fn abi_store(handle: u64, move held: Runtime) -> bool {
+    match std.hot.try_box_put<Runtime>(handle, move held) {
+        .None => true,
+        .Some(lost) => {
+            lost.closed = true
+            let _ = lost
+            false
+        }
+    }
+}
+
+pub fn abi_finish_i64(handle: u64, move held: Runtime, code: i64) -> i64 {
+    if abi_store(handle, move held) { code } else { PS_ERR_HANDLE }
+}
+
+pub fn abi_finish_i32(handle: u64, move held: Runtime, code: i32) -> i32 {
+    if abi_store(handle, move held) { code } else { PS_ERR_HANDLE.to_i32() }
+}
+
+pub fn abi_finish_u64(handle: u64, move held: Runtime, code: u64) -> u64 {
+    if abi_store(handle, move held) { code } else { 0u64 }
+}
+
+/// The limits a `ps_runtime_set_limits` bitmask describes, with the documented defaults where a
+/// bit is clear.
+priv fn abi_make_limits(flags: u32, max_steps: u64, timeout_ms: u64, max_heap_bytes: u64, max_value_depth: u32, max_output_bytes: u64, max_source_bytes: u64, slice_ms: u64) -> VmLimits {
+    let has_steps: bool = (flags & ABI_LIMIT_MAX_STEPS) != 0u32
+    let has_timeout: bool = (flags & ABI_LIMIT_TIMEOUT_MS) != 0u32
+    let has_heap: bool = (flags & ABI_LIMIT_MAX_HEAP_BYTES) != 0u32
+    let has_depth: bool = (flags & ABI_LIMIT_MAX_VALUE_DEPTH) != 0u32
+    let has_output: bool = (flags & ABI_LIMIT_MAX_OUTPUT_BYTES) != 0u32
+    let has_source: bool = (flags & ABI_LIMIT_MAX_SOURCE_BYTES) != 0u32
+    let has_slice: bool = (flags & ABI_LIMIT_SLICE_MS) != 0u32
+    VmLimits {
+        has_max_steps: has_steps,
+        max_steps: max_steps,
+        has_timeout_ms: has_timeout,
+        timeout_ms: timeout_ms,
+        has_max_heap_bytes: has_heap,
+        max_heap_bytes: max_heap_bytes,
+        max_value_depth: if has_depth { max_value_depth } else { ABI_DEFAULT_MAX_VALUE_DEPTH },
+        max_source_bytes: if has_source { max_source_bytes } else { ABI_DEFAULT_MAX_SOURCE_BYTES },
+        has_max_output_bytes: has_output,
+        max_output_bytes: max_output_bytes,
+        has_max_result_bytes: false,
+        max_result_bytes: 0u64,
+        has_max_objects: false,
+        max_objects: 0u64,
+        has_max_strings: false,
+        max_strings: 0u64,
+        has_slice_ms: has_slice,
+        slice_ms: slice_ms,
+        max_array_length: DIAG_DEFAULT_MAX_ARRAY_LENGTH,
+        names: ps.limit_names_default(),
+    }
+}
+
+pub fn abi_apply_limits(mut held: Runtime, flags: u32, max_steps: u64, timeout_ms: u64, max_heap_bytes: u64, max_value_depth: u32, max_output_bytes: u64, max_source_bytes: u64, slice_ms: u64) -> i32 {
+    if (flags & ABI_LIMIT_KNOWN) != flags { return PS_ERR_ARG.to_i32() }
+    let lim: VmLimits = abi_make_limits(flags, max_steps, timeout_ms, max_heap_bytes, max_value_depth, max_output_bytes, max_source_bytes, slice_ms)
+    match rt_set_limits(mut held, lim) {
+        .None => 0i32,
+        .Some(_) => PS_ERR_ARG.to_i32(),
+    }
+}
+
+pub fn abi_apply_limits_ext(mut held: Runtime, ext_flags: u32, max_objects: u64, max_strings: u64, max_result_bytes: u64, max_array_length: u64) -> i32 {
+    if (ext_flags & ABI_EXT_LIMIT_KNOWN) != ext_flags { return PS_ERR_ARG.to_i32() }
+    let lim: VmLimits = vm_limits_copy(held.limits)
+    lim.has_max_objects = (ext_flags & ABI_EXT_LIMIT_MAX_OBJECTS) != 0u32
+    lim.max_objects = if lim.has_max_objects { max_objects } else { 0u64 }
+    lim.has_max_strings = (ext_flags & ABI_EXT_LIMIT_MAX_STRINGS) != 0u32
+    lim.max_strings = if lim.has_max_strings { max_strings } else { 0u64 }
+    lim.has_max_result_bytes = (ext_flags & ABI_EXT_LIMIT_MAX_RESULT_BYTES) != 0u32
+    lim.max_result_bytes = if lim.has_max_result_bytes { max_result_bytes } else { 0u64 }
+    if (ext_flags & ABI_EXT_LIMIT_MAX_ARRAY_LENGTH) != 0u32 {
+        lim.max_array_length = max_array_length
+    } else {
+        lim.max_array_length = DIAG_DEFAULT_MAX_ARRAY_LENGTH
+    }
+    match rt_set_limits(mut held, lim) {
+        .None => 0i32,
+        .Some(_) => PS_ERR_ARG.to_i32(),
+    }
+}
+
+priv fn abi_opt_limit_name(src: [u8]) -> Result<Option<str>, i32> {
+    if src.len() == 0u64 { return .Ok(.None) }
+    match abi_text(src) {
+        .Some(s) => .Ok(.Some(s)),
+        .None => .Err(PS_ERR_ARG.to_i32()),
+    }
+}
+
+pub fn abi_apply_limit_names(mut held: Runtime, max_objects: [u8], max_strings: [u8], max_heap_bytes: [u8], max_result_bytes: [u8]) -> i32 {
+    let mo: Option<str> = match abi_opt_limit_name(max_objects) { .Ok(v) => v, .Err(c) => return c }
+    let ms: Option<str> = match abi_opt_limit_name(max_strings) { .Ok(v) => v, .Err(c) => return c }
+    let mh: Option<str> = match abi_opt_limit_name(max_heap_bytes) { .Ok(v) => v, .Err(c) => return c }
+    let mr: Option<str> = match abi_opt_limit_name(max_result_bytes) { .Ok(v) => v, .Err(c) => return c }
+    let lim: VmLimits = vm_limits_copy(held.limits)
+    lim.names = ps.LimitNames {
+        max_objects: mo,
+        max_strings: ms,
+        max_heap_bytes: mh,
+        max_result_bytes: mr,
+    }
+    match rt_set_limits(mut held, lim) {
+        .None => 0i32,
+        .Some(_) => PS_ERR_ARG.to_i32(),
+    }
+}
+
+pub fn abi_apply_translate(mut held: Runtime, functions_mode: u32, promises_mode: u32) -> i32 {
+    if functions_mode > 3u32 { return PS_ERR_ARG.to_i32() }
+    if promises_mode > 1u32 { return PS_ERR_ARG.to_i32() }
+    let cfg: TranslateCfg = TranslateCfg { functions_mode: functions_mode, promises_mode: promises_mode }
+    rt_set_translate(mut held, cfg)
+    0i32
+}
+
+pub fn abi_register_host_fn(mut held: Runtime, name: [u8], arity: u32, flags: u32, cb_fn: u64, user_data: u64) -> i32 {
+    let s: str = match abi_text(name) {
+        .Some(value) => value,
+        .None => return PS_ERR_ARG.to_i32(),
+    }
+    if s.len() == 0u64 { return PS_ERR_ARG.to_i32() }
+    rt_register_host_fn(mut held, s, arity, flags, cb_fn, user_data)
+    0i32
+}
+
+pub fn abi_register_namespace(mut held: Runtime, name: [u8], keys_cb: u64, resolve_cb: u64, call_cb: u64, user_data: u64) -> i32 {
+    let s: str = match abi_text(name) {
+        .Some(value) => value,
+        .None => return PS_ERR_ARG.to_i32(),
+    }
+    if s.len() == 0u64 { return PS_ERR_ARG.to_i32() }
+    rt_register_namespace(mut held, s, keys_cb, resolve_cb, call_cb, user_data)
+    0i32
+}
+
+pub fn abi_set_bindings(mut held: Runtime, json: [u8]) -> i32 {
+    let s: str = match abi_text(json) {
+        .Some(value) => value,
+        .None => return PS_ERR_ARG.to_i32(),
+    }
+    rt_set_bindings_json(mut held, s)
+    0i32
+}
+
+/// Writes the runtime's current outcome envelope into `out_buf` and answers its byte length.
+///
+/// The stored envelope is copied straight from `last_outcome_json` into the caller's buffer:
+/// `rt_outcome_envelope` answers an owned `str`, so routing through it clones the whole envelope
+/// (megabytes for a large result) only for `abi_write_out` to read it once. The blank outcome that
+/// precedes the first run has no JSON text banked yet, and only that path builds it.
+pub fn abi_outcome_out(mut held: Runtime, mut out_buf: [u8]) -> i64 {
+    if held.last_outcome_json.len() == 0u64 {
+        held.last_outcome_json = diag_outcome_to_json(held.last_outcome)
+    }
+    abi_write_out(held.last_outcome_json, mut out_buf)
+}
+
+pub fn abi_eval(mut held: Runtime, source: [u8], mut out_buf: [u8]) -> i64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let s: str = match abi_text(source) {
+        .Some(value) => value,
+        .None => return PS_ERR_ARG,
+    }
+    let ran: OutcomeData = rt_eval(mut held, s)
+    let _ = ran
+    abi_outcome_out(mut held, mut out_buf)
+}
+
+pub fn abi_eval_compiled(mut held: Runtime, prog_id: u32, mut out_buf: [u8]) -> i64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let count: u64 = held.compiled.len()
+    if prog_id.to_u64() >= count { return PS_ERR_ARG }
+    let ran: OutcomeData = rt_eval_compiled(mut held, prog_id)
+    let _ = ran
+    abi_outcome_out(mut held, mut out_buf)
+}
+
+pub fn abi_eval_resumable(mut held: Runtime, source: [u8], mut out_buf: [u8]) -> i64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let s: str = match abi_text(source) {
+        .Some(value) => value,
+        .None => return PS_ERR_ARG,
+    }
+    let ran: OutcomeData = rt_eval_resumable(mut held, s)
+    let _ = ran
+    abi_outcome_out(mut held, mut out_buf)
+}
+
+pub fn abi_compile(mut held: Runtime, source: [u8]) -> i64 {
+    let s: str = match abi_text(source) {
+        .Some(value) => value,
+        .None => return PS_ERR_ARG,
+    }
+    let compiled: Result<u32, Diagnostic> = rt_compile(mut held, s)
+    match compiled {
+        .Ok(prog_id) => prog_id.to_i64(),
+        .Err(_) => PS_ERR_ARG,
+    }
+}
+
+pub fn abi_pending(held: Runtime, mut out_buf: [u8]) -> i64 {
+    let json: str = rt_pending_call_json(held)
+    abi_write_out(json, mut out_buf)
+}
+
+pub fn abi_resume(mut held: Runtime, call_id: u64, is_err: u32, err_kind: [u8], val_json: [u8], mut out_buf: [u8]) -> i64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let kind: str = match abi_text(err_kind) {
+        .Some(value) => value,
+        .None => return PS_ERR_ARG,
+    }
+    let json: str = match abi_text(val_json) {
+        .Some(value) => value,
+        .None => return PS_ERR_ARG,
+    }
+    let ran: OutcomeData = rt_resume_call(mut held, call_id, is_err != 0u32, kind, json)
+    let _ = ran
+    abi_outcome_out(mut held, mut out_buf)
+}
+
+/// Writes the active run's snapshot, after flushing the heap's inline promise reactions back into
+/// `PromiseObj.reactions`: `snapshot.blood` serializes `reactions` and nothing else, so a pending
+/// promise whose one dependent still sits in `Heap.prom_r0` would otherwise lose that dependent,
+/// its handlers and its derived promise across a snapshot. The flush is skipped when there is no
+/// active run, because `rt_snapshot_to_bytes` refuses that runtime before reading the heap.
+pub fn abi_snapshot_out(mut held: Runtime, mut out_buf: [u8]) -> i64 {
+    if held.has_active_vm {
+        heap_flush_prom_r0(mut held.active_vm.heap)
+    }
+    let snap: Result<Vec<u8>, str> = rt_snapshot_to_bytes(held)
+    match snap {
+        .Ok(bytes) => abi_write_out(bytes, mut out_buf),
+        .Err(_) => PS_ERR_STATE,
+    }
+}
+
+pub fn abi_snapshot_in(mut held: Runtime, snap: [u8]) -> i32 needs { std.sys.Clock } {
+    if snap.len() == 0u64 || snap.len() > 67_108_864u64 { return PS_ERR_ARG.to_i32() }
+    match rt_snapshot_from_bytes(mut held, snap) {
+        .None => 0i32,
+        .Some(_) => PS_ERR_ARG.to_i32(),
+    }
+}
+
+pub fn abi_session_start(mut held: Runtime, source: [u8], mut out_buf: [u8]) -> i64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let s: str = match abi_text(source) {
+        .Some(value) => value,
+        .None => return PS_ERR_ARG,
+    }
+    let ran: OutcomeData = rt_session_start(mut held, s)
+    let _ = ran
+    abi_outcome_out(mut held, mut out_buf)
+}
+
+pub fn abi_session_call(mut held: Runtime, name: [u8], args_json: [u8], mut out_buf: [u8]) -> i64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let fn_name: str = match abi_text(name) {
+        .Some(value) => value,
+        .None => return PS_ERR_ARG,
+    }
+    let json: str = match abi_text(args_json) {
+        .Some(value) => value,
+        .None => return PS_ERR_ARG,
+    }
+    let ran: OutcomeData = rt_session_call(mut held, fn_name, json)
+    let _ = ran
+    abi_outcome_out(mut held, mut out_buf)
+}
+
+pub fn abi_session_module(mut held: Runtime, name: [u8], source: [u8], mut out_buf: [u8]) -> i64 needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let module_name: str = match abi_text(name) {
+        .Some(value) => value,
+        .None => return PS_ERR_ARG,
+    }
+    let s: str = match abi_text(source) {
+        .Some(value) => value,
+        .None => return PS_ERR_ARG,
+    }
+    let ran: OutcomeData = rt_session_eval_module(mut held, module_name, s)
+    let _ = ran
+    abi_outcome_out(mut held, mut out_buf)
+}
+
+/// Internal embedding helpers keeping `Runtime`, `LabelConfig`, `VmLimits`, `StdConfig`, and
+/// `SJsonDoc` internals private to `psychoscript`.
+pub fn abi_set_label_hook(mut held: Runtime, enabled: u32, decide_cb: u64, decide_user_data: u64) -> i32 {
+    let cfg: LabelConfig = lbl_config_clone(held.label_cfg)
+    cfg.enabled = enabled != 0u32
+    cfg.decide_cb = decide_cb
+    cfg.decide_user_data = decide_user_data
+    rt_set_label_config(mut held, cfg)
+    0i32
+}
+
+pub fn abi_set_derive_hook(mut held: Runtime, pick_prefixes_json: [u8], derive_cb: u64, derive_user_data: u64) -> i32 {
+    let ptext: str = match abi_text(pick_prefixes_json) {
+        .Some(v) => v,
+        .None => return PS_ERR_ARG.to_i32(),
+    }
+    let prefixes: Vec<str> = []
+    if ptext.len() > 0u64 {
+        let doc_opt: Option<SJsonDoc> = sjson_parse(ptext)
+        match doc_opt {
+            .Some(doc) => {
+                let r: u64 = doc.root.to_u64()
+                if r >= doc.nodes.len() || doc.nodes[r].kind != SJSON_ARR {
+                    return PS_ERR_ARG.to_i32()
+                }
+                for i in 0..doc.nodes[r].arr_items.len() {
+                    let ci: u64 = doc.nodes[r].arr_items[i].to_u64()
+                    if ci >= doc.nodes.len() || doc.nodes[ci].kind != SJSON_STR {
+                        return PS_ERR_ARG.to_i32()
+                    }
+                    prefixes.push(doc.nodes[ci].sval.clone())
+                }
+            }
+            .None => return PS_ERR_ARG.to_i32(),
+        }
+    }
+    let cfg: LabelConfig = lbl_config_clone(held.label_cfg)
+    cfg.enabled = true
+    cfg.pick_prefixes = move prefixes
+    cfg.derive_cb = derive_cb
+    cfg.derive_user_data = derive_user_data
+    rt_set_label_config(mut held, cfg)
+    0i32
+}
+
+pub fn abi_enable_std(mut held: Runtime, config_json: [u8], fetch_cb: u64, fetch_user_data: u64) -> i32 {
+    let ctext: str = match abi_text(config_json) {
+        .Some(v) => v,
+        .None => return PS_ERR_ARG.to_i32(),
+    }
+    let cfg: StdConfig = std_config_default()
+    cfg.enabled = true
+    cfg.fetch_cb = fetch_cb
+    cfg.fetch_user_data = fetch_user_data
+    if ctext.len() > 0u64 {
+        let doc_opt: Option<SJsonDoc> = sjson_parse(ctext)
+        match doc_opt {
+            .None => return PS_ERR_ARG.to_i32(),
+            .Some(doc) => {
+                let r: u64 = doc.root.to_u64()
+                if r >= doc.nodes.len() || doc.nodes[r].kind != SJSON_OBJ {
+                    return PS_ERR_ARG.to_i32()
+                }
+                for i in 0..doc.nodes[r].obj_keys.len() {
+                    let k: str = doc.nodes[r].obj_keys[i].clone()
+                    let vi: u64 = doc.nodes[r].obj_vals[i].to_u64()
+                    if vi >= doc.nodes.len() { continue }
+                    let vk: u8 = doc.nodes[vi].kind
+                    if k == "cwd" && vk == SJSON_STR { cfg.cwd = doc.nodes[vi].sval.clone() }
+                    else if k == "fs_restricted" && vk == SJSON_BOOL { cfg.fs_restricted = doc.nodes[vi].bval }
+                    else if k == "inherit_env" && vk == SJSON_BOOL { cfg.inherit_env = doc.nodes[vi].bval }
+                    else if k == "http_restricted" && vk == SJSON_BOOL { cfg.http_restricted = doc.nodes[vi].bval }
+                    else if k == "http_deny_private_ips" && vk == SJSON_BOOL { cfg.http_deny_private_ips = doc.nodes[vi].bval }
+                    else if k == "user_agent" && vk == SJSON_STR { cfg.user_agent = doc.nodes[vi].sval.clone() }
+                    else if k == "fs_roots" && vk == SJSON_ARR {
+                        for j in 0..doc.nodes[vi].arr_items.len() {
+                            let ci: u64 = doc.nodes[vi].arr_items[j].to_u64()
+                            if ci < doc.nodes.len() && doc.nodes[ci].kind == SJSON_STR {
+                                cfg.fs_roots.push(doc.nodes[ci].sval.clone())
+                            }
+                        }
+                    } else if k == "http_allowed_hosts" && vk == SJSON_ARR {
+                        for j in 0..doc.nodes[vi].arr_items.len() {
+                            let ci: u64 = doc.nodes[vi].arr_items[j].to_u64()
+                            if ci < doc.nodes.len() && doc.nodes[ci].kind == SJSON_STR {
+                                cfg.http_allowed_hosts.push(doc.nodes[ci].sval.clone())
+                            }
+                        }
+                    } else if k == "env" && vk == SJSON_OBJ {
+                        for j in 0..doc.nodes[vi].obj_keys.len() {
+                            let ek: str = doc.nodes[vi].obj_keys[j].clone()
+                            let evi: u64 = doc.nodes[vi].obj_vals[j].to_u64()
+                            if evi < doc.nodes.len() && doc.nodes[evi].kind == SJSON_STR {
+                                cfg.env_vars.insert(move ek, doc.nodes[evi].sval.clone())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    rt_set_std_config(mut held, cfg)
+    0i32
+}
+
+pub fn abi_set_plan_mode(mut held: Runtime, enabled: u32, no_clock: [u8], no_random: [u8]) -> i32 {
+    let nc: str = match abi_text(no_clock) {
+        .Some(v) => v,
+        .None => return PS_ERR_ARG.to_i32(),
+    }
+    let nr: str = match abi_text(no_random) {
+        .Some(v) => v,
+        .None => return PS_ERR_ARG.to_i32(),
+    }
+    rt_set_plan_mode(mut held, enabled != 0u32, nc, nr)
+    0i32
+}
+
+pub fn abi_set_max_array_length(mut held: Runtime, max_len: u64) -> i32 {
+    if max_len < 1u64 || max_len > DIAG_MAX_ALLOWED_ARRAY_LENGTH { return PS_ERR_ARG.to_i32() }
+    held.limits.max_array_length = max_len
+    0i32
+}
+
+pub fn abi_set_module_hook(mut held: Runtime, module_cb: u64, user_data: u64) {
+    rt_set_module_hook(mut held, module_cb, user_data)
+}
+
+pub fn abi_set_typescript(mut held: Runtime, enabled: u32) {
+    rt_set_typescript(mut held, enabled != 0u32)
+}
+
+pub fn abi_heap_bytes(held: Runtime) -> u64 { rt_heap_bytes(held) }
+pub fn abi_gc_collect(mut held: Runtime) -> u64 { rt_gc_collect(mut held) }
+
+priv fn ps_fuzz_rng(mut s: u64) -> u64 {
+    if s == 0u64 { s = 0x9e37_79b9_7f4a_7c15u64 }
+    s ^= s << 13u64
+    s ^= s >> 7u64
+    s ^= s << 17u64
+    s
+}
+
+/// Internal embedding helpers for `psychoscript-cli` (keeps `Vm` and `Runtime` fields private).
+pub fn rt_register_bench_tools(mut rt: Runtime) {
+    rt_register_namespace(mut rt, "tools", 0u64, 0u64, 0u64, HOST_NATIVE_NS_TAG)
+}
+
+pub fn rt_write_outcome_line(rt: Runtime) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if rt.last_outcome_json.len() > 0u64 {
+        std.sys.Stdio.write_out(rt.last_outcome_json)?
+    } else {
+        std.sys.Stdio.write_out(rt_outcome_envelope(rt))?
+    }
+    std.sys.Stdio.write_out("\n")?
+}
+
+pub fn bench_vm_init_once() -> u64 needs { std.sys.Clock } {
+    let lim: VmLimits = diag_limits_default()
+    let vm: Vm = vm_new(lim, diag_translate_default())
+    vm_init_builtins(mut vm)
+    vm.heap.objs.len()
+}
+/// Generates a randomized/mutated hostile JavaScript program from `seed` for fuzzing.
+pub fn ps.fuzz_gen_hostile_js(seed: u64) -> str {
+    let toks: Vec<str> = [
+        "0", "-0", "1", "2147483647", "-2147483648", "9007199254740991", "1e308", "NaN", "Infinity",
+        "null", "undefined", "true", "false", "\"\"", "\"a\\uD800b\"", "\"🔥\"", "0n", "1n", "(1n<<100n)",
+        "[]", "[, ,]", "{}", "({a:1,__proto__:null})", "new Date(NaN)", "new Date(8.64e15)",
+        "new Uint8Array(4)", "new Float64Array(2)", "new Map()", "new Set()", "/a+/g",
+        "+", "-", "*", "/", "%", "**", "<<", ">>", ">>>", "&", "|", "^", "==", "===", "!=", "<", "<=",
+        "&&", "||", "??", "?.", "!", "~", "typeof ", "void ", "delete ",
+        "function f(x){return x}", "(()=>1)", "(async()=>await 1)", "function*g(){yield 1}",
+        "try{", "}catch(e){}", "finally{}", "if(", "){", "}else{", "for(let i=0;i<3;i++){",
+        "JSON.stringify(", "JSON.parse(", "Object.keys(", "Array.from(", "Math.pow(", "Date.parse(",
+        "String.fromCharCode(", "encodeURIComponent(", "decodeURI(", "new RegExp(", "new URL(",
+        "__ps_label(", "__ps_items(Object.prototype, (k)=>k)", "__ps_module(\"x\")",
+        "(", ")", "[", "]", "{", "}", ";", ",", ".", ":", "?", "=", "return ", "throw ", "let x=",
+    ]
+    let st: u64 = seed ^ 0xa5a5_5a5a_1234_5678u64
+    let count: u64 = 1u64 + (ps_fuzz_rng(mut st) % 24u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    for _i in 0..count {
+        let pick: u64 = ps_fuzz_rng(mut st) % toks.len()
+        out.push_str(toks[pick])
+        if (ps_fuzz_rng(mut st) & 3u64) == 0u64 { out.push_byte(32u8) }
+    }
+    if (seed & 7u64) == 0u64 {
+        let nraw: u64 = ps_fuzz_rng(mut st) % 16u64
+        for _j in 0..nraw {
+            let b: u8 = (32u64 + (ps_fuzz_rng(mut st) % 95u64)).to_u8()
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

@@ -1,0 +1,24 @@
+/// Diagnostic line/column indexing tests.
+namespace ps
+
+test "thermite PR386: diag_line_col_indexed matches diag_line_col byte-for-byte on UTF-8, emoji, LF, CRLF, CR" {
+    let sample: str = "abc\n\r\ncafé 日本語 🚀!\rstill-same-line\nlast\n"
+    let starts: Vec<u32> = diag_build_line_starts(sample)
+    assert starts.len() == 5u64
+    let i: u64 = 0u64
+    while i <= sample.len() {
+        let off: u32 = i.to_u32()
+        let a: (u32, u32) = diag_line_col(sample, off)
+        let b: (u32, u32) = diag_line_col_indexed(sample, starts, off)
+        assert a.0 == b.0 && a.1 == b.1
+        i += 1u64
+    }
+    // Also verify empty source & past-end offset
+    let empty_starts: Vec<u32> = diag_build_line_starts("")
+    let ea: (u32, u32) = diag_line_col("", 10u32)
+    let eb: (u32, u32) = diag_line_col_indexed("", empty_starts, 10u32)
+    assert ea.0 == eb.0 && ea.1 == eb.1
+    let oa: (u32, u32) = diag_line_col(sample, 9999u32)
+    let ob: (u32, u32) = diag_line_col_indexed(sample, starts, 9999u32)
+    assert oa.0 == ob.0 && oa.1 == ob.1
+}

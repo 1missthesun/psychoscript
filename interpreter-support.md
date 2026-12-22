@@ -861,6 +861,10 @@ Host functions a host opts in through `Host.fn`, `Host.getter`, `Host.durableFn`
 - [x] Source locations on unsupported-syntax diagnostics. The diagnostic names the rejected node type and attaches a
       short orientation to the supported subset; this matrix is the full reference.
 - [x] Host failure messages and underlying causes reach the diagnostic.
+- [x] A tagged template whose tag is a template literal (for example ``` `a ``b`` c` ```) or another tagged template
+      whose result is not callable (for example ``` String.raw`a ``b`` c` ```) raises the same catchable `TypeError`
+      pointing at the following template's opening backtick, noting that an unescaped backtick closed the template and
+      suggesting `` \` `` for a literal backtick. Dead branches and other non-callable tags are unchanged.
 - [x] Caught errors do not distinguish user throws, interpreter failures, and host failures; a program sees one
       Error-shaped value in `catch`, rejection handlers, and `Promise.allSettled` reasons. It always has `name` and
       `message`, plus `cause` and own data when the failure carried them. This is deliberate: the program should

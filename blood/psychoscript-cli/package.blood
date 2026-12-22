@@ -1,0 +1,11 @@
+/// `psychoscript-cli`: native Blood CLI (`--eval`, `--file`, `--bench`, `--bench-compiled`, zero FFI).
+Package {
+    name: "psychoscript-cli"
+    src: "src"
+    entry: "ps_cli.main"
+    deps: [
+        Dep { name: "psychoscript", caps: [] }
+        Dep { name: "psychoscript.host", caps: [.Fs, .Env, .Random, .Process, .Net] }
+    ]
+    caps: [.Fs, .Env, .Stdio, .Clock, .Random, .Net, .Process]
+}

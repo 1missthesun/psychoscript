@@ -2542,7 +2542,15 @@ export class Vm {
     const callee = regs[sp - 1] as Value
     const thisVal = regs[sp - 2] as Value
     frame.sp = sp - 2
-    return this.invokeCallable(frame, callee, thisVal, [...argsArr.items], callSiteOf(frame, pc), pc)
+    return this.invokeCallable(
+      frame,
+      callee,
+      thisVal,
+      [...argsArr.items],
+      callSiteOf(frame, pc),
+      pc,
+      (frame.code.flags & CodeFlags.INTERNAL) === 0,
+    )
   }
 
   private execNew(frame: Frame, n: number, pc: number, sp: number): number {
@@ -3213,7 +3221,15 @@ export class Vm {
     }
     const args = regs.slice(base, sp) as Array<Value>
     frame.sp = base - 2
-    return this.invokeCallable(frame, callee, thisVal, args, callSiteOf(frame, pc), pc)
+    return this.invokeCallable(
+      frame,
+      callee,
+      thisVal,
+      args,
+      callSiteOf(frame, pc),
+      pc,
+      (frame.code.flags & CodeFlags.INTERNAL) === 0,
+    )
   }
 
   /**
@@ -3227,6 +3243,7 @@ export class Vm {
     args: Array<Value>,
     site: AstNode | undefined,
     pc: number,
+    direct = false,
   ): number {
     while (callee instanceof BoundFn) {
       thisVal = callee.boundThis
@@ -3306,7 +3323,7 @@ export class Vm {
     }
 
     const callNode = site as { readonly callee?: Expression } | undefined
-    throw notAFunction(callNode?.callee, site ?? this.currentSite())
+    throw notAFunction(callNode?.callee, site ?? this.currentSite(), direct)
   }
 
   private execConstruct(
