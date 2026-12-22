@@ -370,7 +370,7 @@ pub fn ps_abi_version() -> u32 { PS_ABI_VERSION }
 /// A fresh runtime in a shared box; `0u64` means the box table could not grow.
 @export("ps_runtime_new")
 pub fn ps_runtime_new() -> u64 {
-    let rt: PsRuntime = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } { rt_new() }
+    let rt: PsRuntime = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } { rt_new() }
     std.hot.box_new_shared<PsRuntime>(move rt)
 }
 
@@ -394,7 +394,7 @@ pub fn ps_runtime_set_limits(rt: u64, flags: u32, max_steps: u64, timeout_ms: u6
         .Some(value) => value,
         .None => return PS_ERR_HANDLE.to_i32(),
     }
-    let code: i32 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } { abi_apply_limits(mut held, flags, max_steps, timeout_ms, max_heap_bytes, max_value_depth, max_output_bytes, max_source_bytes, slice_ms) }
+    let code: i32 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } { abi_apply_limits(mut held, flags, max_steps, timeout_ms, max_heap_bytes, max_value_depth, max_output_bytes, max_source_bytes, slice_ms) }
     abi_finish_i32(rt, move held, code)
 }
 
@@ -407,7 +407,7 @@ pub fn ps_runtime_set_limits_ext(rt: u64, ext_flags: u32, max_objects: u64, max_
         .Some(value) => value,
         .None => return PS_ERR_HANDLE.to_i32(),
     }
-    let code: i32 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } { abi_apply_limits_ext(mut held, ext_flags, max_objects, max_strings, max_result_bytes, max_array_length) }
+    let code: i32 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } { abi_apply_limits_ext(mut held, ext_flags, max_objects, max_strings, max_result_bytes, max_array_length) }
     abi_finish_i32(rt, move held, code)
 }
 
@@ -426,7 +426,7 @@ pub fn ps_runtime_set_limit_names(rt: u64, max_objects: [u8], max_strings: [u8],
         .Some(value) => value,
         .None => return PS_ERR_HANDLE.to_i32(),
     }
-    let code: i32 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } { abi_apply_limit_names(mut held, max_objects, max_strings, max_heap_bytes, max_result_bytes) }
+    let code: i32 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } { abi_apply_limit_names(mut held, max_objects, max_strings, max_heap_bytes, max_result_bytes) }
     abi_finish_i32(rt, move held, code)
 }
 
@@ -438,7 +438,7 @@ pub fn ps_runtime_set_translate(rt: u64, functions_mode: u32, promises_mode: u32
         .Some(value) => value,
         .None => return PS_ERR_HANDLE.to_i32(),
     }
-    let code: i32 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } { abi_apply_translate(mut held, functions_mode, promises_mode) }
+    let code: i32 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } { abi_apply_translate(mut held, functions_mode, promises_mode) }
     abi_finish_i32(rt, move held, code)
 }
 
@@ -450,7 +450,7 @@ pub fn ps_runtime_register_host_fn(rt: u64, name: [u8], arity: u32, flags: u32, 
         .Some(value) => value,
         .None => return PS_ERR_HANDLE.to_i32(),
     }
-    let code: i32 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } { abi_register_host_fn(mut held, name, arity, flags, cb_fn, user_data) }
+    let code: i32 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } { abi_register_host_fn(mut held, name, arity, flags, cb_fn, user_data) }
     abi_finish_i32(rt, move held, code)
 }
 
@@ -462,7 +462,7 @@ pub fn ps_runtime_register_namespace(rt: u64, name: [u8], keys_cb: u64, resolve_
         .Some(value) => value,
         .None => return PS_ERR_HANDLE.to_i32(),
     }
-    let code: i32 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } { abi_register_namespace(mut held, name, keys_cb, resolve_cb, call_cb, user_data) }
+    let code: i32 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } { abi_register_namespace(mut held, name, keys_cb, resolve_cb, call_cb, user_data) }
     abi_finish_i32(rt, move held, code)
 }
 
@@ -474,7 +474,7 @@ pub fn ps_runtime_set_bindings_json(rt: u64, json: [u8]) -> i32 {
         .Some(value) => value,
         .None => return PS_ERR_HANDLE.to_i32(),
     }
-    let code: i32 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } { abi_set_bindings(mut held, json) }
+    let code: i32 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } { abi_set_bindings(mut held, json) }
     abi_finish_i32(rt, move held, code)
 }
 
@@ -493,7 +493,7 @@ priv fn ps__inner_eval(rt: u64, source: [u8], mut out_buf: [u8]) -> i64 {
         .Some(value) => value,
         .None => return PS_ERR_HANDLE,
     }
-    let code: i64 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } { abi_eval(mut held, source, mut out_buf) }
+    let code: i64 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } { abi_eval(mut held, source, mut out_buf) }
     abi_finish_i64(rt, move held, code)
 }
 
@@ -505,7 +505,7 @@ pub fn ps_runtime_last_outcome(rt: u64, mut out_buf: [u8]) -> i64 {
         .Some(value) => value,
         .None => return PS_ERR_HANDLE,
     }
-    let code: i64 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } { abi_outcome_out(mut held, mut out_buf) }
+    let code: i64 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } { abi_outcome_out(mut held, mut out_buf) }
     abi_finish_i64(rt, move held, code)
 }
 
@@ -524,7 +524,7 @@ priv fn ps__inner_compile(rt: u64, source: [u8]) -> i64 {
         .Some(value) => value,
         .None => return PS_ERR_HANDLE,
     }
-    let code: i64 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } { abi_compile(mut held, source) }
+    let code: i64 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } { abi_compile(mut held, source) }
     abi_finish_i64(rt, move held, code)
 }
 
@@ -543,7 +543,7 @@ priv fn ps__inner_eval_compiled(rt: u64, prog_id: u32, mut out_buf: [u8]) -> i64
         .Some(value) => value,
         .None => return PS_ERR_HANDLE,
     }
-    let code: i64 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } { abi_eval_compiled(mut held, prog_id, mut out_buf) }
+    let code: i64 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } { abi_eval_compiled(mut held, prog_id, mut out_buf) }
     abi_finish_i64(rt, move held, code)
 }
 
@@ -562,7 +562,7 @@ priv fn ps__inner_eval_resumable(rt: u64, source: [u8], mut out_buf: [u8]) -> i6
         .Some(value) => value,
         .None => return PS_ERR_HANDLE,
     }
-    let code: i64 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } { abi_eval_resumable(mut held, source, mut out_buf) }
+    let code: i64 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } { abi_eval_resumable(mut held, source, mut out_buf) }
     abi_finish_i64(rt, move held, code)
 }
 
@@ -574,7 +574,7 @@ pub fn ps_runtime_pending_call(rt: u64, mut out_buf: [u8]) -> i64 {
         .Some(value) => value,
         .None => return PS_ERR_HANDLE,
     }
-    let code: i64 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } { abi_pending(held, mut out_buf) }
+    let code: i64 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } { abi_pending(held, mut out_buf) }
     abi_finish_i64(rt, move held, code)
 }
 
@@ -593,7 +593,7 @@ priv fn ps__inner_resume_call(rt: u64, call_id: u64, is_err: u32, err_kind: [u8]
         .Some(value) => value,
         .None => return PS_ERR_HANDLE,
     }
-    let code: i64 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } { abi_resume(mut held, call_id, is_err, err_kind, val_json, mut out_buf) }
+    let code: i64 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } { abi_resume(mut held, call_id, is_err, err_kind, val_json, mut out_buf) }
     abi_finish_i64(rt, move held, code)
 }
 
@@ -612,7 +612,7 @@ priv fn ps__inner_snapshot_to_bytes(rt: u64, mut out_buf: [u8]) -> i64 {
         .Some(value) => value,
         .None => return PS_ERR_HANDLE,
     }
-    let code: i64 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } { abi_snapshot_out(mut held, mut out_buf) }
+    let code: i64 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } { abi_snapshot_out(mut held, mut out_buf) }
     abi_finish_i64(rt, move held, code)
 }
 
@@ -631,7 +631,7 @@ priv fn ps__inner_snapshot_from_bytes(rt: u64, snap: [u8]) -> i32 {
         .Some(value) => value,
         .None => return PS_ERR_HANDLE.to_i32(),
     }
-    let code: i32 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } { abi_snapshot_in(mut held, snap) }
+    let code: i32 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } { abi_snapshot_in(mut held, snap) }
     abi_finish_i32(rt, move held, code)
 }
 
@@ -650,7 +650,7 @@ priv fn ps__inner_session_start(rt: u64, source: [u8], mut out_buf: [u8]) -> i64
         .Some(value) => value,
         .None => return PS_ERR_HANDLE,
     }
-    let code: i64 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } { abi_session_start(mut held, source, mut out_buf) }
+    let code: i64 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } { abi_session_start(mut held, source, mut out_buf) }
     abi_finish_i64(rt, move held, code)
 }
 
@@ -669,7 +669,7 @@ priv fn ps__inner_session_call(rt: u64, name: [u8], args_json: [u8], mut out_buf
         .Some(value) => value,
         .None => return PS_ERR_HANDLE,
     }
-    let code: i64 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } { abi_session_call(mut held, name, args_json, mut out_buf) }
+    let code: i64 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } { abi_session_call(mut held, name, args_json, mut out_buf) }
     abi_finish_i64(rt, move held, code)
 }
 
@@ -688,7 +688,7 @@ priv fn ps__inner_session_eval_module(rt: u64, name: [u8], source: [u8], mut out
         .Some(value) => value,
         .None => return PS_ERR_HANDLE,
     }
-    let code: i64 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } { abi_session_module(mut held, name, source, mut out_buf) }
+    let code: i64 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } { abi_session_module(mut held, name, source, mut out_buf) }
     abi_finish_i64(rt, move held, code)
 }
 
@@ -700,7 +700,7 @@ pub fn ps_runtime_heap_bytes(rt: u64) -> u64 {
         .Some(value) => value,
         .None => return 0u64,
     }
-    let bytes: u64 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } { rt_heap_bytes(held) }
+    let bytes: u64 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } { rt_heap_bytes(held) }
     abi_finish_u64(rt, move held, bytes)
 }
 
@@ -712,7 +712,7 @@ pub fn ps_runtime_gc_collect(rt: u64) -> u64 {
         .Some(value) => value,
         .None => return 0u64,
     }
-    let freed: u64 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } { rt_gc_collect(mut held) }
+    let freed: u64 = provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } { rt_gc_collect(mut held) }
     abi_finish_u64(rt, move held, freed)
 }
 

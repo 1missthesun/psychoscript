@@ -70,27 +70,6 @@ pub shareable extern service PsHostAbi {
     fn write_reply(src: [u8]) -> i64 = "ps_c_write_reply";
     fn reply_len() -> i64 = "ps_c_reply_len";
     fn take_reply(mut out_buf: [u8]) -> i64 = "ps_c_take_reply";
-    fn sys_random(mut out_buf: [u8]) -> i64 = "ps_sys_random";
-    fn sys_env_get(name: [u8], mut out_buf: [u8]) -> i64 = "ps_sys_env_get";
-    fn sys_fs_read_bounded(path: [u8], max_bytes: u64, mut out_buf: [u8]) -> i64 = "ps_sys_fs_read_bounded";
-    fn sys_fs_write_atomic(path: [u8], data: [u8], mode: i32) -> i64 = "ps_sys_fs_write_atomic";
-    fn sys_fs_stat(path: [u8], mut out_buf: [u8]) -> i64 = "ps_sys_fs_stat";
-    fn sys_fs_list(path: [u8], mut out_buf: [u8]) -> i64 = "ps_sys_fs_list";
-    fn sys_fs_remove(path: [u8], recursive: i32) -> i64 = "ps_sys_fs_remove";
-    fn sys_proc_exec(
-        argv_buf: [u8], argv_count: u32,
-        env_buf: [u8], env_count: u32,
-        cwd: [u8],
-        stdin_buf: [u8], has_stdin: i32,
-        timeout_ms: u64, cap_bytes: u64, lookahead_bytes: u64,
-        mut out_buf: [u8],
-    ) -> i64 = "ps_sys_proc_exec";
-    fn sys_dns_resolve(host: [u8], mut out_buf: [u8]) -> i64 = "ps_sys_dns_resolve";
-    fn sys_http_exchange(
-        ip: [u8], port: u32, is_ipv6: i32,
-        req: [u8], timeout_ms: u32, max_resp: u64,
-        mut out_buf: [u8],
-    ) -> i64 = "ps_sys_http_exchange";
     fn read_last_trap(mut out_buf: [u8]) -> i64 = "ps_c_read_last_trap";
     fn guard_eval(rt: u64, src: [u8], mut out_buf: [u8]) -> i64 = "ps_c_guard_eval";
     fn guard_compile(rt: u64, src: [u8]) -> i64 = "ps_c_guard_compile";

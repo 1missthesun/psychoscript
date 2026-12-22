@@ -1,11 +1,11 @@
-/// `ps.os_abi`: Internal Blood service decoupling the VM and `psychoscript-std` from the C-ABI
+/// `ps.os_abi`: internal Blood service decoupling the VM and `psychoscript-std` from the C-ABI
 /// `extern service PsHostAbi`.
 ///
-/// - `ps.run` wires `ps.StdSysOs` (pure Blood over `std.sys.{Fs, Env, Random, Process, Net, Dns}`)
-///   so native Blood hosts like Thermite NEVER have to name `PsHostAbi` in their `needs` rows.
-/// - `ps.run_pure` wires `ps.NoOs` (zero OS `needs` beyond `Clock`/`Time`) for pure plan-mode runs.
-/// - `rt_eval`, `abi.blood`, and `main.blood` wire `ps.CAbiOs` over `PsHostAbi`, keeping 100% of
-///   existing C-ABI callbacks, Rust FFI, and benchmark speed untouched.
+/// - `ps.StdSysOs`: pure Blood over `std.sys.{Fs, Env, Random, Process, Net, Dns}` (used by `ps.run*`).
+/// - `ps.NoOs`: zero OS capabilities beyond `Clock` (used by `ps.run_pure*`).
+/// - `ps.CAbiOs`: forwards C-ABI host callbacks and `>64 KiB` replies through `PsHostAbi` while
+///   sharing the exact same pure-Blood `std.sys.*` OS leaves as `ps.StdSysOs` (used by `abi.blood`
+///   and `main.blood`).
 namespace ps;
 
 /// Unified internal bridge for C-ABI host callbacks and OS leaves.
@@ -51,10 +51,10 @@ pub service ps.OsAbi {
 }
 
 // ---------------------------------------------------------------------------
-// 1. CAbiOs: 1:1 pass-through to `extern service PsHostAbi` (C-ABI / CLI / rt_*)
+// 1. CAbiOs: C-ABI host callbacks via `PsHostAbi` + OS leaves via `std.sys.*`
 // ---------------------------------------------------------------------------
 
-pub layer ps.CAbiOs: ps.OsAbi needs { PsHostAbi } {
+pub layer ps.CAbiOs: ps.OsAbi needs { PsHostAbi, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns } {
     fn invoke(fp: u64, user_data: u64, call_id: u64, path: [u8], args_json: [u8], lent_bytes: [u8], lent_elem_kind: u32, mut out_buf: [u8]) -> i64 {
         PsHostAbi.invoke(fp, user_data, call_id, path, args_json, lent_bytes, lent_elem_kind, mut out_buf)
     }
@@ -75,17 +75,13 @@ pub layer ps.CAbiOs: ps.OsAbi needs { PsHostAbi } {
     }
     fn reply_len() -> i64 { PsHostAbi.reply_len() }
     fn take_reply(mut out_buf: [u8]) -> i64 { PsHostAbi.take_reply(mut out_buf) }
-    fn sys_random(mut out_buf: [u8]) -> i64 { PsHostAbi.sys_random(mut out_buf) }
-    fn sys_env_get(name: [u8], mut out_buf: [u8]) -> i64 { PsHostAbi.sys_env_get(name, mut out_buf) }
-    fn sys_fs_read_bounded(path: [u8], max_bytes: u64, mut out_buf: [u8]) -> i64 {
-        PsHostAbi.sys_fs_read_bounded(path, max_bytes, mut out_buf)
-    }
-    fn sys_fs_write_atomic(path: [u8], data: [u8], mode: i32) -> i64 {
-        PsHostAbi.sys_fs_write_atomic(path, data, mode)
-    }
-    fn sys_fs_stat(path: [u8], mut out_buf: [u8]) -> i64 { PsHostAbi.sys_fs_stat(path, mut out_buf) }
-    fn sys_fs_list(path: [u8], mut out_buf: [u8]) -> i64 { PsHostAbi.sys_fs_list(path, mut out_buf) }
-    fn sys_fs_remove(path: [u8], recursive: i32) -> i64 { PsHostAbi.sys_fs_remove(path, recursive) }
+    fn sys_random(mut out_buf: [u8]) -> i64 { os_sys_random_impl(mut out_buf) }
+    fn sys_env_get(name: [u8], mut out_buf: [u8]) -> i64 { os_sys_env_get_impl(name, mut out_buf) }
+    fn sys_fs_read_bounded(path: [u8], max_bytes: u64, mut out_buf: [u8]) -> i64 { os_sys_fs_read_impl(path, max_bytes, mut out_buf) }
+    fn sys_fs_write_atomic(path: [u8], data: [u8], mode: i32) -> i64 { os_write_atomic_mode(std.text.from_utf8_lossy(path), data, mode) }
+    fn sys_fs_stat(path: [u8], mut out_buf: [u8]) -> i64 { os_sys_fs_stat_impl(path, mut out_buf) }
+    fn sys_fs_list(path: [u8], mut out_buf: [u8]) -> i64 { os_sys_fs_list_impl(path, mut out_buf) }
+    fn sys_fs_remove(path: [u8], recursive: i32) -> i64 { os_sys_fs_remove_impl(path, recursive) }
     fn sys_proc_exec(
         argv_buf: [u8], argv_count: u32,
         env_buf: [u8], env_count: u32,
@@ -94,16 +90,16 @@ pub layer ps.CAbiOs: ps.OsAbi needs { PsHostAbi } {
         timeout_ms: u64, cap_bytes: u64, lookahead_bytes: u64,
         mut out_buf: [u8],
     ) -> i64 {
-        PsHostAbi.sys_proc_exec(argv_buf, argv_count, env_buf, env_count, cwd, stdin_buf, has_stdin, timeout_ms, cap_bytes, lookahead_bytes, mut out_buf)
+        os_exec_std_impl(argv_buf, argv_count, env_buf, env_count, cwd, stdin_buf, has_stdin, timeout_ms, cap_bytes, lookahead_bytes, mut out_buf)
     }
-    fn sys_dns_resolve(host: [u8], mut out_buf: [u8]) -> i64 { PsHostAbi.sys_dns_resolve(host, mut out_buf) }
+    fn sys_dns_resolve(host: [u8], mut out_buf: [u8]) -> i64 { os_sys_dns_resolve_impl(host, mut out_buf) }
     fn sys_http_exchange(ip: [u8], port: u32, is_ipv6: i32, req: [u8], timeout_ms: u32, max_resp: u64, mut out_buf: [u8]) -> i64 {
-        PsHostAbi.sys_http_exchange(ip, port, is_ipv6, req, timeout_ms, max_resp, mut out_buf)
+        os_sys_http_exchange_impl(ip, port, is_ipv6, req, timeout_ms, max_resp, mut out_buf)
     }
 }
 
 // ---------------------------------------------------------------------------
-// 2. NoOs: zero OS needs (used by `ps.run_pure` for Plan / Program / Fake / Check)
+// 2. NoOs: zero OS needs (used by `ps.run_pure*`)
 // ---------------------------------------------------------------------------
 
 pub layer ps.NoOs: ps.OsAbi {
@@ -128,9 +124,8 @@ pub layer ps.NoOs: ps.OsAbi {
 }
 
 // ---------------------------------------------------------------------------
-// 3. StdSysOs: pure Blood OS leaves over `std.sys.*` (ZERO PsHostAbi!)
+// 3. Shared pure-Blood OS leaves over `std.sys.*` (zero `PsHostAbi`, zero `Libc`)
 // ---------------------------------------------------------------------------
-
 priv fn os_io_errno(e: std.sys.IoError) -> i64 {
     match e.kind {
         std.sys.IoKind.NotFound => 2i64,
@@ -289,552 +284,6 @@ priv fn os_rm_recursive(path: str) -> i64 needs { std.sys.Fs } {
     1i64
 }
 
-/// Opens a close-on-exec POSIX pipe (`pipe2(O_CLOEXEC)` on Linux, `pipe` + `fcntl(FD_CLOEXEC)` on macOS).
-priv fn os_open_cloexec_pipe() -> Result<std.sys.PipePair, i32> needs { std.os.Libc, std.sys.ProcSys } {
-    let pair: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
-    if std.os.linux() {
-        let rc: Result<i32, i32> = try {
-            .Ok(std.sys.ProcSys.pipe2(mut pair, std.os.O_CLOEXEC)?)
-        } catch {
-            std.os.Errno { code } => .Err(code),
-        }
-        match rc {
-            .Ok(_) => .Ok(pair),
-            .Err(c) => .Err(c),
-        }
-    } else {
-        let rc: Result<i32, i32> = try {
-            .Ok(std.sys.ProcSys.pipe(mut pair)?)
-        } catch {
-            std.os.Errno { code } => .Err(code),
-        }
-        match rc {
-            .Err(c) => .Err(c),
-            .Ok(_) => {
-                let coe: Result<(), i32> = try {
-                    std.sys.close_on_exec(pair.read)?
-                    std.sys.close_on_exec(pair.write)?
-                    .Ok(())
-                } catch {
-                    std.os.Errno { code } => .Err(code),
-                }
-                match coe {
-                    .Ok(_) => .Ok(pair),
-                    .Err(c) => {
-                        std.sys.close_raw(pair.read)
-                        std.sys.close_raw(pair.write)
-                        .Err(c)
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Non-blocking drain of all currently available bytes on `fd`, keeping at most `store_cap` bytes in
-/// `dst` while tracking exact `total` bytes seen. Returns `true` on EOF or fatal read error.
-priv fn os_pipe_drain_nb(
-    fd: i32,
-    mut scratch: [u8],
-    mut dst: std.bytes.Bytes,
-    store_cap: u64,
-    mut total: u64,
-) -> bool needs { std.os.Libc } {
-    loop {
-        let step: Result<i64, i32> = try {
-            .Ok(std.os.Libc.read(fd, mut scratch)?)
-        } catch {
-            std.os.Errno { code } => .Err(code),
-        }
-        match step {
-            .Ok(n) => {
-                if n <= 0i64 { return true }
-                let nu: u64 = n.to_u64()
-                total += nu
-                if dst.len() < store_cap {
-                    let room: u64 = store_cap - dst.len()
-                    let take: u64 = if nu < room { nu } else { room }
-                    for k in 0..take { dst.push_byte(scratch[k]) }
-                }
-            }
-            .Err(code) => {
-                if code == std.os.EINTR { continue }
-                if code == std.os.EAGAIN { return false }
-                return true
-            }
-        }
-    }
-}
-
-/// Reaps `pid` with blocking `waitpid`, retrying `EINTR`.
-priv fn os_wait_reap_blocking(pid: i32, mut st: std.sys.SpawnStatus) needs { std.sys.ProcSys } {
-    loop {
-        let step: Result<i32, i32> = try {
-            .Ok(std.sys.ProcSys.wait(pid, mut st, 0i32)?)
-        } catch {
-            std.os.Errno { code } => .Err(code),
-        }
-        match step {
-            .Ok(_) => break,
-            .Err(code) => if code != std.os.EINTR { break },
-        }
-    }
-}
-
-/// Non-blocking `waitpid(WNOHANG)` probe, returning `true` when `pid` has exited and been reaped.
-priv fn os_wait_try_reap(pid: i32, mut st: std.sys.SpawnStatus) -> bool needs { std.sys.ProcSys } {
-    loop {
-        let step: Result<i32, i32> = try {
-            .Ok(std.sys.ProcSys.wait(pid, mut st, std.sys.WNOHANG)?)
-        } catch {
-            std.os.Errno { code } => .Err(code),
-        }
-        match step {
-            .Ok(got) => return got == pid,
-            .Err(code) => if code != std.os.EINTR { return false },
-        }
-    }
-}
-
-priv fn os_str_has_nul(s: str) -> bool {
-    std.text.find_byte_in(s, 0u64, s.len, 0u8) < s.len
-}
-
-/// Direct, 100% worker-shareable POSIX OS-pipe process executor built strictly on shareable
-/// `06e35d0ed7`-compatible services (`std.sys.ProcSys`, `std.os.Libc`, `std.sys.SystemPoll`,
-/// `std.sys.inherited_env`). Never touches `WinEnvRawSys`, `std.sys.Process`, `/tmp`, or `/bin/sh`:
-/// - Handles BOTH commands with stdin (`has_stdin != 0`) and commands without stdin (`has_stdin == 0`,
-///   binding fd `0` to `/dev/null`).
-/// - Runs children in their own process group (`POSIX_SPAWN_SETPGROUP`), kills `-pid` + `pid` and
-///   reaps cleanly on timeout, ignores `SIGPIPE` lock-free via `ProcSys.signal(13, 1)`, treats
-///   `EPIPE`/`ECONNRESET` on stdin write as normal EOF, bounds stdout/stderr RAM to `cap + lookahead + 1`,
-///   and guarantees zero leaked FDs or zombies on every path.
-priv fn os_exec_posix_pipe(
-    argv_buf: [u8], argv_count: u32,
-    env_buf: [u8], env_count: u32,
-    cwd: [u8],
-    stdin_buf: [u8], has_stdin: i32,
-    timeout_ms: u64, cap_bytes: u64, lookahead_bytes: u64,
-    mut out_buf: [u8],
-) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.ProcSys } {
-    if out_buf.len < 24u64 || argv_count == 0u32 { return -1i64 }
-    for i in 0..24u64 { out_buf[i] = 0u8 }
-    if std.os.target_os() == 2u8 || std.os.target_os() == 3u8 {
-        out_buf[0u64] = 2u8
-        os_store_u32_le(mut out_buf, 12u64, std.os.ENOSYS.to_u32())
-        return 24i64
-    }
-    let argv: Vec<str> = os_split_nul(argv_buf, argv_count)
-    if argv.len() == 0u64 { return -1i64 }
-    if argv[0u64].len == 0u64 {
-        out_buf[0u64] = 2u8
-        os_store_u32_le(mut out_buf, 12u64, 2u32)
-        return 24i64
-    }
-    for i in 0..argv.len() {
-        if os_str_has_nul(argv[i]) {
-            out_buf[0u64] = 2u8
-            os_store_u32_le(mut out_buf, 12u64, 22u32)
-            return 24i64
-        }
-    }
-    let cwd_s: str = std.text.from_utf8_lossy(cwd)
-    if os_str_has_nul(cwd_s) {
-        out_buf[0u64] = 2u8
-        os_store_u32_le(mut out_buf, 12u64, 22u32)
-        return 24i64
-    }
-    if cwd_s.len > 0u64 {
-        let target_cwd: str = try { std.sys.Fs.resolve(cwd_s)? } catch { e => {
-            out_buf[0u64] = 2u8
-            os_store_u32_le(mut out_buf, 12u64, os_io_errno(e).to_u32())
-            return 24i64
-        } }
-        let st_res: Result<std.sys.Stat, std.sys.IoError> = try { .Ok(std.sys.Fs.stat(target_cwd)?) } catch { e => .Err(e) }
-        match st_res {
-            .Err(e) => {
-                out_buf[0u64] = 2u8
-                os_store_u32_le(mut out_buf, 12u64, os_io_errno(e).to_u32())
-                return 24i64
-            }
-            .Ok(st) => {
-                if !(st.kind is std.sys.FileKind.Dir) {
-                    out_buf[0u64] = 2u8
-                    os_store_u32_le(mut out_buf, 12u64, 20u32)
-                    return 24i64
-                }
-            }
-        }
-    }
-    let envp: Vec<str> = if env_count > 0u32 {
-        let el: Vec<str> = os_split_nul(env_buf, env_count)
-        for i in 0..el.len() {
-            if os_str_has_nul(el[i]) {
-                out_buf[0u64] = 2u8
-                os_store_u32_le(mut out_buf, 12u64, 22u32)
-                return 24i64
-            }
-        }
-        el
-    } else {
-        std.sys.inherited_env()
-    }
-    let timeout_ns: u64 = if timeout_ms > 0u64 && timeout_ms <= 10_000_000_000u64 {
-        timeout_ms * 1_000_000u64
-    } else {
-        0u64
-    }
-    let use_stdin_pipe: bool = has_stdin != 0i32
-    let _ = std.sys.ProcSys.signal(13i32, 1u64)
-
-    provide { std.os.Libc } {
-        let out_pipe: std.sys.PipePair = match os_open_cloexec_pipe() {
-            .Ok(p) => p,
-            .Err(c) => {
-                out_buf[0u64] = 2u8
-                os_store_u32_le(mut out_buf, 12u64, c.to_u32())
-                return 24i64
-            }
-        }
-        let err_pipe: std.sys.PipePair = match os_open_cloexec_pipe() {
-            .Ok(p) => p,
-            .Err(c) => {
-                std.sys.close_raw(out_pipe.read)
-                std.sys.close_raw(out_pipe.write)
-                out_buf[0u64] = 2u8
-                os_store_u32_le(mut out_buf, 12u64, c.to_u32())
-                return 24i64
-            }
-        }
-        let in_pipe: std.sys.PipePair = std.sys.PipePair { read: -1i32, write: -1i32 }
-        if use_stdin_pipe {
-            match os_open_cloexec_pipe() {
-                .Ok(p) => { in_pipe = p }
-                .Err(c) => {
-                    std.sys.close_raw(out_pipe.read)
-                    std.sys.close_raw(out_pipe.write)
-                    std.sys.close_raw(err_pipe.read)
-                    std.sys.close_raw(err_pipe.write)
-                    out_buf[0u64] = 2u8
-                    os_store_u32_le(mut out_buf, 12u64, c.to_u32())
-                    return 24i64
-                }
-            }
-        }
-
-        let actions: std.sys.SpawnActions = std.sys.SpawnActions { words: [0u64; 12] }
-        let attrs: std.sys.SpawnAttrs = std.sys.SpawnAttrs { words: [0u64; 48] }
-        let pid: std.sys.SpawnPid = std.sys.SpawnPid { value: 0i32 }
-        let acts_live: bool = false
-        let attrs_live: bool = false
-        let spawn_rc: i32 = std.sys.ProcSys.actions_init(mut actions)
-        if spawn_rc == 0i32 { acts_live = true }
-        if spawn_rc == 0i32 {
-            spawn_rc = if use_stdin_pipe {
-                std.sys.ProcSys.actions_dup(mut actions, in_pipe.read, 0i32)
-            } else {
-                std.sys.ProcSys.actions_open(mut actions, 0i32, "/dev/null", std.os.O_RDONLY, 0u16)
-            }
-        }
-        if spawn_rc == 0i32 { spawn_rc = std.sys.ProcSys.actions_dup(mut actions, out_pipe.write, 1i32) }
-        if spawn_rc == 0i32 { spawn_rc = std.sys.ProcSys.actions_dup(mut actions, err_pipe.write, 2i32) }
-        if spawn_rc == 0i32 && cwd_s.len > 0u64 {
-            spawn_rc = try { std.sys.ProcSys.actions_dir(mut actions, cwd_s)? } catch { std.os.Errno { code } => code }
-        }
-        if spawn_rc == 0i32 {
-            spawn_rc = std.sys.ProcSys.attrs_init(mut attrs)
-            if spawn_rc == 0i32 { attrs_live = true }
-        }
-        if spawn_rc == 0i32 { spawn_rc = std.sys.ProcSys.attrs_flags(mut attrs, 2i16) }
-        if spawn_rc == 0i32 { spawn_rc = std.sys.ProcSys.attrs_pgroup(mut attrs, 0i32) }
-        if spawn_rc == 0i32 {
-            let acts_copy: std.sys.SpawnActions = actions
-            let attrs_copy: std.sys.SpawnAttrs = attrs
-            let prog: str = argv[0u64].clone()
-            spawn_rc = try {
-                std.sys.ProcSys.spawn_attrs(mut pid, prog, std.Option.Some { value: acts_copy }, std.Option.Some { value: attrs_copy }, argv, envp)?
-            } catch {
-                std.os.Errno { code } => code,
-            }
-        }
-        if attrs_live { let _ = std.sys.ProcSys.attrs_destroy(mut attrs) }
-        if acts_live { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
-        std.sys.close_raw(in_pipe.read)
-        std.sys.close_raw(out_pipe.write)
-        std.sys.close_raw(err_pipe.write)
-
-        if spawn_rc != 0i32 {
-            std.sys.close_raw(in_pipe.write)
-            std.sys.close_raw(out_pipe.read)
-            std.sys.close_raw(err_pipe.read)
-            out_buf[0u64] = 2u8
-            os_store_u32_le(mut out_buf, 12u64, spawn_rc.to_u32())
-            return 24i64
-        }
-
-        let in_w: i32 = in_pipe.write
-        let out_r: i32 = out_pipe.read
-        let err_r: i32 = err_pipe.read
-        if in_w >= 0i32 && stdin_buf.len == 0u64 {
-            std.sys.close_raw(in_w)
-            in_w = -1i32
-        }
-        let nb_err: i32 = try {
-            if in_w >= 0i32 { std.os.fcntl_nonblocking(in_w, true)? }
-            std.os.fcntl_nonblocking(out_r, true)?
-            std.os.fcntl_nonblocking(err_r, true)?
-            0i32
-        } catch {
-            std.os.Errno { code } => code,
-        }
-        if nb_err != 0i32 {
-            std.sys.close_raw(in_w)
-            std.sys.close_raw(out_r)
-            std.sys.close_raw(err_r)
-            let _ = std.sys.ProcSys.kill(0i32 - pid.value, 9i32)
-            let _ = std.sys.ProcSys.kill(pid.value, 9i32)
-            let st_ab: std.sys.SpawnStatus = std.sys.SpawnStatus { value: 0i32 }
-            os_wait_reap_blocking(pid.value, mut st_ab)
-            out_buf[0u64] = 2u8
-            os_store_u32_le(mut out_buf, 12u64, nb_err.to_u32())
-            return 24i64
-        }
-
-        let keep_limit: u64 = cap_bytes + lookahead_bytes
-        let store_cap: u64 = keep_limit + 1u64
-        let out_b: std.bytes.Bytes = std.bytes.Bytes.new()
-        let err_b: std.bytes.Bytes = std.bytes.Bytes.new()
-        let out_total: u64 = 0u64
-        let err_total: u64 = 0u64
-        let in_off: u64 = 0u64
-        let started_ns: u64 = std.sys.Clock.now()
-        let timed_out: bool = false
-        let reaped: bool = false
-        let st: std.sys.SpawnStatus = std.sys.SpawnStatus { value: 0i32 }
-        let scratch_b: std.bytes.Bytes = std.bytes.Bytes.zeroed(8192u64)
-        let scratch: [u8] = scratch_b.slice_mut(0u64, 8192u64)
-
-        provide { std.sys.Poll.Live } {
-            let poller_res: Result<std.sys.Poller, std.sys.IoError> = try { .Ok(std.sys.Poll.open()?) } catch { e => .Err(e) }
-            let poller: std.sys.Poller = match poller_res {
-                .Ok(p) => p,
-                .Err(e) => {
-                    std.sys.close_raw(in_w)
-                    std.sys.close_raw(out_r)
-                    std.sys.close_raw(err_r)
-                    let _ = std.sys.ProcSys.kill(0i32 - pid.value, 9i32)
-                    let _ = std.sys.ProcSys.kill(pid.value, 9i32)
-                    os_wait_reap_blocking(pid.value, mut st)
-                    out_buf[0u64] = 2u8
-                    os_store_u32_le(mut out_buf, 12u64, os_io_errno(e).to_u32())
-                    return 24i64
-                }
-            }
-            let reg_ok: bool = try {
-                if in_w >= 0i32 {
-                    std.sys.Poll.register(mut poller, in_w, std.sys.Token { raw: 0u64 }, std.sys.Interest.of(.Writable))?
-                }
-                std.sys.Poll.register(mut poller, out_r, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
-                std.sys.Poll.register(mut poller, err_r, std.sys.Token { raw: 2u64 }, std.sys.Interest.of(.Readable))?
-                true
-            } catch {
-                std.sys.IoError { .. } => false,
-            }
-            if !reg_ok {
-                let _ = try std.sys.Poll.close(mut poller)
-                std.sys.close_raw(in_w)
-                std.sys.close_raw(out_r)
-                std.sys.close_raw(err_r)
-                let _ = std.sys.ProcSys.kill(0i32 - pid.value, 9i32)
-                let _ = std.sys.ProcSys.kill(pid.value, 9i32)
-                os_wait_reap_blocking(pid.value, mut st)
-                out_buf[0u64] = 2u8
-                os_store_u32_le(mut out_buf, 12u64, 5u32)
-                return 24i64
-            }
-
-            let zero_ev: std.sys.PollEvent = std.sys.PollEvent {
-                token: std.sys.Token { raw: 0u64 },
-                readable: false,
-                writable: false,
-                hangup: false,
-                error: false,
-            }
-            let events: Vec<std.sys.PollEvent> = Vec.filled<std.sys.PollEvent>(8u64, zero_ev)
-            events.clear()
-
-            while in_w >= 0i32 || out_r >= 0i32 || err_r >= 0i32 {
-                let now_ns: u64 = std.sys.Clock.now()
-                let wait_ns: u64 = 10_000_000u64
-                if timeout_ns > 0u64 {
-                    let spent: u64 = if now_ns > started_ns { now_ns - started_ns } else { 0u64 }
-                    if spent >= timeout_ns {
-                        timed_out = true
-                        break
-                    }
-                    let left: u64 = timeout_ns - spent
-                    if left < wait_ns { wait_ns = left }
-                }
-                if in_w < 0i32 && !reaped && os_wait_try_reap(pid.value, mut st) {
-                    reaped = true
-                    if out_r >= 0i32 {
-                        let _ = os_pipe_drain_nb(out_r, mut scratch, mut out_b, store_cap, mut out_total)
-                        let _ = try std.sys.Poll.deregister(mut poller, out_r)
-                        std.sys.close_raw(out_r)
-                        out_r = -1i32
-                    }
-                    if err_r >= 0i32 {
-                        let _ = os_pipe_drain_nb(err_r, mut scratch, mut err_b, store_cap, mut err_total)
-                        let _ = try std.sys.Poll.deregister(mut poller, err_r)
-                        std.sys.close_raw(err_r)
-                        err_r = -1i32
-                    }
-                    break
-                }
-
-                let ready_res: Result<u64, std.sys.IoError> = try {
-                    .Ok(std.sys.Poll.wait(mut poller, mut events, std.Option.Some { value: wait_ns })?)
-                } catch {
-                    e => .Err(e),
-                }
-                let ready: u64 = match ready_res {
-                    .Ok(n) => n,
-                    .Err(std.sys.IoError { .. }) => 0u64,
-                }
-                for k in 0..ready {
-                    let ev: std.sys.PollEvent = events[k]
-                    if ev.token.raw == 0u64 && in_w >= 0i32 {
-                        let close_in: bool = false
-                        while in_off < stdin_buf.len {
-                            let end_w: u64 = if in_off + 16384u64 < stdin_buf.len { in_off + 16384u64 } else { stdin_buf.len }
-                            let wres: Result<i64, i32> = try {
-                                .Ok(std.os.Libc.write(in_w, stdin_buf[in_off..end_w])?)
-                            } catch {
-                                std.os.Errno { code } => .Err(code),
-                            }
-                            match wres {
-                                .Ok(wrote) => {
-                                    if wrote <= 0i64 {
-                                        close_in = true
-                                        break
-                                    }
-                                    in_off += wrote.to_u64()
-                                }
-                                .Err(code) => {
-                                    if code == std.os.EINTR { continue }
-                                    if code == std.os.EAGAIN { break }
-                                    close_in = true
-                                    break
-                                }
-                            }
-                        }
-                        if close_in || in_off >= stdin_buf.len {
-                            let _ = try std.sys.Poll.deregister(mut poller, in_w)
-                            std.sys.close_raw(in_w)
-                            in_w = -1i32
-                        }
-                    } else if ev.token.raw == 1u64 && out_r >= 0i32 {
-                        if os_pipe_drain_nb(out_r, mut scratch, mut out_b, store_cap, mut out_total) {
-                            let _ = try std.sys.Poll.deregister(mut poller, out_r)
-                            std.sys.close_raw(out_r)
-                            out_r = -1i32
-                        }
-                    } else if ev.token.raw == 2u64 && err_r >= 0i32 {
-                        if os_pipe_drain_nb(err_r, mut scratch, mut err_b, store_cap, mut err_total) {
-                            let _ = try std.sys.Poll.deregister(mut poller, err_r)
-                            std.sys.close_raw(err_r)
-                            err_r = -1i32
-                        }
-                    }
-                }
-            }
-            let _ = try std.sys.Poll.close(mut poller)
-        }
-
-        std.sys.close_raw(in_w)
-        std.sys.close_raw(out_r)
-        std.sys.close_raw(err_r)
-
-        if timed_out {
-            let _ = std.sys.ProcSys.kill(0i32 - pid.value, 9i32)
-            let _ = std.sys.ProcSys.kill(pid.value, 9i32)
-            if !reaped { os_wait_reap_blocking(pid.value, mut st) }
-            out_buf[0u64] = 1u8
-            return 24i64
-        }
-        if !reaped {
-            if timeout_ns > 0u64 {
-                provide { std.sys.Poll.Live } {
-                    let wp_res: Result<std.sys.Poller, std.sys.IoError> = try { .Ok(std.sys.Poll.open()?) } catch { e => .Err(e) }
-                    match wp_res {
-                        .Err(std.sys.IoError { .. }) => {
-                            while !reaped {
-                                if os_wait_try_reap(pid.value, mut st) { reaped = true; break }
-                                let now_ns: u64 = std.sys.Clock.now()
-                                let spent: u64 = if now_ns > started_ns { now_ns - started_ns } else { 0u64 }
-                                if spent >= timeout_ns { timed_out = true; break }
-                            }
-                        }
-                        .Ok(wp_in) => {
-                            let wp: std.sys.Poller = move wp_in
-                            let wevs: Vec<std.sys.PollEvent> = []
-                            while !reaped {
-                                if os_wait_try_reap(pid.value, mut st) { reaped = true; break }
-                                let now_ns: u64 = std.sys.Clock.now()
-                                let spent: u64 = if now_ns > started_ns { now_ns - started_ns } else { 0u64 }
-                                if spent >= timeout_ns { timed_out = true; break }
-                                let left: u64 = timeout_ns - spent
-                                let sl: u64 = if left < 5_000_000u64 { left } else { 5_000_000u64 }
-                                let _ = try std.sys.Poll.wait(mut wp, mut wevs, std.Option.Some { value: sl })
-                            }
-                            let _ = try std.sys.Poll.close(mut wp)
-                        }
-                    }
-                }
-                if timed_out {
-                    let _ = std.sys.ProcSys.kill(0i32 - pid.value, 9i32)
-                    let _ = std.sys.ProcSys.kill(pid.value, 9i32)
-                    os_wait_reap_blocking(pid.value, mut st)
-                    out_buf[0u64] = 1u8
-                    return 24i64
-                }
-            } else {
-                os_wait_reap_blocking(pid.value, mut st)
-            }
-        }
-
-        let so: [u8] = out_b.view_of()
-        let se: [u8] = err_b.view_of()
-        out_buf[0u64] = 0u8
-        out_buf[1u64] = if out_total <= cap_bytes { 0u8 } else if out_total <= keep_limit { 1u8 } else { 2u8 }
-        out_buf[2u64] = if err_total <= cap_bytes { 0u8 } else if err_total <= keep_limit { 1u8 } else { 2u8 }
-        let exit_st: std.sys.Exit = std.sys.wait_exit(st.value)
-        match exit_st {
-            std.sys.Exit.Code { code } => {
-                out_buf[3u64] = 1u8
-                os_store_u32_le(mut out_buf, 4u64, code.to_u32())
-            }
-            std.sys.Exit.Signal { number } => {
-                out_buf[3u64] = 2u8
-                os_store_u32_le(mut out_buf, 8u64, number.to_u32())
-            }
-            std.sys.Exit.Unknown => {
-                out_buf[3u64] = 0u8
-            }
-        }
-        let max_payload: u64 = out_buf.len - 24u64
-        let so_take: u64 = if so.len < keep_limit { so.len } else { keep_limit }
-        if so_take > max_payload { so_take = max_payload }
-        let se_take: u64 = if se.len < keep_limit { se.len } else { keep_limit }
-        if so_take + se_take > max_payload { se_take = max_payload - so_take }
-        os_store_u32_le(mut out_buf, 16u64, so_take.to_u32())
-        os_store_u32_le(mut out_buf, 20u64, se_take.to_u32())
-        for i in 0..so_take { out_buf[24u64 + i] = so[i] }
-        for i in 0..se_take { out_buf[24u64 + so_take + i] = se[i] }
-        (24u64 + so_take + se_take).to_i64()
-    }
-}
-
 priv fn os_sys_random_impl(mut out_buf: [u8]) -> i64 needs { std.sys.Random } {
     let want: u64 = out_buf.len
     if want == 0u64 { return 0i64 }
@@ -965,21 +414,48 @@ priv fn os_sys_dns_resolve_impl(host: [u8], mut out_buf: [u8]) -> i64 needs { st
     }
 }
 
+priv fn os_split_nul(buf: [u8], count: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    let pos: u64 = 0u64
+    let i: u32 = 0u32
+    while i < count && pos <= buf.len {
+        let end: u64 = pos
+        while end < buf.len && buf[end] != 0u8 { end += 1u64 }
+        out.push(std.text.from_utf8_lossy(buf[pos..end]))
+        pos = end + 1u64
+        i += 1u32
+    }
+    out
+}
+
 priv fn os_sys_http_exchange_impl(
     ip: [u8], port: u32, is_ipv6: i32,
     req: [u8], timeout_ms: u32, max_resp: u64,
     mut out_buf: [u8],
 ) -> i64 needs { std.sys.Net } {
-    if is_ipv6 != 0i32 || port == 0u32 || port > 65535u32 { return -1i64 }
+    if port == 0u32 || port > 65535u32 { return -1i64 }
     let ip_s: str = std.text.from_utf8_lossy(ip)
-    let octs: [u8; 4] = match std_parse_ipv4(ip_s) {
-        .Some(v) => v,
-        .None => return -1i64,
+    let sock_addr: std.sys.SocketAddr = if is_ipv6 != 0i32 {
+        let v6_res: Result<std.sys.Ipv6Addr, std.Malformed> = try {
+            .Ok(std.sys.Ipv6Addr.parse(ip_s)?)
+        } catch {
+            e => .Err(e),
+        }
+        match v6_res {
+            .Ok(v6) => std.sys.SocketAddr.v6(v6, port.to_u16()),
+            .Err(_) => return -1i64,
+        }
+    } else {
+        let octs: [u8; 4] = match std_parse_ipv4(ip_s) {
+            .Some(v) => v,
+            .None => return -1i64,
+        }
+        let addr: u32 = (octs[0u64].to_u32() << 24u32)
+            | (octs[1u64].to_u32() << 16u32)
+            | (octs[2u64].to_u32() << 8u32)
+            | octs[3u64].to_u32()
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(addr), port.to_u16())
     }
-    let addr: u32 = (octs[0u64].to_u32() << 24u32)
-        | (octs[1u64].to_u32() << 16u32)
-        | (octs[2u64].to_u32() << 8u32)
-        | octs[3u64].to_u32()
     let to_opt: Option<std.os.Timespec> = if timeout_ms > 0u32 {
         .Some(std.os.Timespec {
             sec: (timeout_ms / 1000u32).to_i64(),
@@ -989,7 +465,7 @@ priv fn os_sys_http_exchange_impl(
         .None
     }
     let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
-        .Ok(std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(addr), port.to_u16()), to_opt)?)
+        .Ok(std.sys.Net.connect(sock_addr, to_opt)?)
     } catch {
         e => .Err(e),
     }
@@ -1031,18 +507,217 @@ priv fn os_sys_http_exchange_impl(
     rv.len.to_i64()
 }
 
-priv fn os_split_nul(buf: [u8], count: u32) -> Vec<str> {
-    let out: Vec<str> = []
-    let pos: u64 = 0u64
-    let i: u32 = 0u32
-    while i < count && pos <= buf.len {
-        let end: u64 = pos
-        while end < buf.len && buf[end] != 0u8 { end += 1u64 }
-        out.push(std.text.from_utf8_lossy(buf[pos..end]))
-        pos = end + 1u64
-        i += 1u32
+priv fn os_pack_exec_err(e: std.sys.IoError, mut out_buf: [u8]) -> i64 {
+    if e.kind is std.sys.IoKind.TimedOut {
+        out_buf[0u64] = 1u8
+    } else {
+        out_buf[0u64] = 2u8
+        os_store_u32_le(mut out_buf, 12u64, os_io_errno(e).to_u32())
     }
-    out
+    24i64
+}
+
+priv fn os_pack_exec_ok(
+    status: std.sys.Exit,
+    so: [u8], out_total: u64,
+    se: [u8], err_total: u64,
+    cap_bytes: u64, keep_limit: u64,
+    mut out_buf: [u8],
+) -> i64 {
+    out_buf[0u64] = 0u8
+    out_buf[1u64] = if out_total <= cap_bytes { 0u8 } else if out_total <= keep_limit { 1u8 } else { 2u8 }
+    out_buf[2u64] = if err_total <= cap_bytes { 0u8 } else if err_total <= keep_limit { 1u8 } else { 2u8 }
+    match status {
+        std.sys.Exit.Code { code } => {
+            out_buf[3u64] = 1u8
+            os_store_u32_le(mut out_buf, 4u64, code.to_u32())
+        }
+        std.sys.Exit.Signal { number } => {
+            out_buf[3u64] = 2u8
+            os_store_u32_le(mut out_buf, 8u64, number.to_u32())
+        }
+        std.sys.Exit.Unknown => {
+            out_buf[3u64] = 0u8
+        }
+    }
+    let max_payload: u64 = out_buf.len - 24u64
+    let so_take: u64 = if so.len < keep_limit { so.len } else { keep_limit }
+    if so_take > max_payload { so_take = max_payload }
+    let se_take: u64 = if se.len < keep_limit { se.len } else { keep_limit }
+    if so_take + se_take > max_payload { se_take = max_payload - so_take }
+    os_store_u32_le(mut out_buf, 16u64, so_take.to_u32())
+    os_store_u32_le(mut out_buf, 20u64, se_take.to_u32())
+    for i in 0..so_take { out_buf[24u64 + i] = so[i] }
+    for i in 0..se_take { out_buf[24u64 + so_take + i] = se[i] }
+    (24u64 + so_take + se_take).to_i64()
+}
+
+priv fn os_append_bounded(mut dst: std.bytes.Bytes, src: [u8], store_cap: u64) {
+    if dst.len() >= store_cap { return }
+    let room: u64 = store_cap - dst.len()
+    let take: u64 = if src.len < room { src.len } else { room }
+    dst.push_bytes(src[0u64..take])
+}
+
+priv fn os_exec_build_cmd(
+    argv_buf: [u8], argv_count: u32,
+    env_buf: [u8], env_count: u32,
+    cwd: [u8], timeout_ms: u64,
+) -> Option<std.sys.Command> {
+    let argv: Vec<str> = os_split_nul(argv_buf, argv_count)
+    if argv.len() == 0u64 { return .None }
+    let env_opt: Option<Vec<str>> = if env_count > 0u32 { .Some(os_split_nul(env_buf, env_count)) } else { .None }
+    let cwd_s: str = std.text.from_utf8_lossy(cwd)
+    let timeout_ns: u64 = if timeout_ms > 0u64 && timeout_ms <= 10_000_000_000u64 {
+        timeout_ms * 1_000_000u64
+    } else {
+        0u64
+    }
+    let prog: str = argv[0u64].clone()
+    let cmd_args: Vec<str> = []
+    for i in 1u64..argv.len() { cmd_args.push(argv[i].clone()) }
+    .Some(std.sys.Command {
+        program: move prog,
+        args: move cmd_args,
+        cwd: move cwd_s,
+        env: move env_opt,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: timeout_ns,
+    })
+}
+
+/// Runs a child process purely through the `std.sys.Process.run_status` service op (zero `.Ffi`
+/// `host_reach`). Rejects piped stdin with `ENOSYS`; callers needing OS-pipe stdin use
+/// `os_exec_std_impl` via `ps.DirectOs` or `ps.CAbiOs`.
+priv fn os_exec_run_status_impl(
+    argv_buf: [u8], argv_count: u32,
+    env_buf: [u8], env_count: u32,
+    cwd: [u8],
+    has_stdin: i32,
+    timeout_ms: u64, cap_bytes: u64, lookahead_bytes: u64,
+    mut out_buf: [u8],
+) -> i64 needs { std.sys.Process } {
+    if out_buf.len < 24u64 || argv_count == 0u32 { return -1i64 }
+    for i in 0..24u64 { out_buf[i] = 0u8 }
+    if has_stdin != 0i32 {
+        out_buf[0u64] = 2u8
+        os_store_u32_le(mut out_buf, 12u64, std.os.ENOSYS.to_u32())
+        return 24i64
+    }
+    let cmd: std.sys.Command = match os_exec_build_cmd(argv_buf, argv_count, env_buf, env_count, cwd, timeout_ms) {
+        .Some(c) => move c,
+        .None => return -1i64,
+    }
+    let keep_limit: u64 = cap_bytes + lookahead_bytes
+    let ran_res: Result<std.sys.Output, std.sys.IoError> = try { .Ok(std.sys.Process.run_status(cmd)?) } catch { e => .Err(e) }
+    match ran_res {
+        .Err(e) => os_pack_exec_err(e, mut out_buf),
+        .Ok(out) => if out.timed_out {
+            out_buf[0u64] = 1u8
+            24i64
+        } else {
+            let so: [u8] = out.stdout
+            let se: [u8] = out.stderr
+            os_pack_exec_ok(out.status, so, so.len, se, se.len, cap_bytes, keep_limit, mut out_buf)
+        },
+    }
+}
+
+/// Runs a child process via `std.sys.spawn_io` (OS-pipe stdin, deadlock-free interleaved draining,
+/// separate raw-byte stdout/stderr capture, own process group, scoped `SIGPIPE` handling, and
+/// `timeout_ns`), falling back to `os_exec_run_status_impl` when a mock `Process` layer disables
+/// native spawn. Zero `std.os.Libc` or `std.sys.ProcSys` calls.
+priv fn os_exec_std_impl(
+    argv_buf: [u8], argv_count: u32,
+    env_buf: [u8], env_count: u32,
+    cwd: [u8],
+    stdin_buf: [u8], has_stdin: i32,
+    timeout_ms: u64, cap_bytes: u64, lookahead_bytes: u64,
+    mut out_buf: [u8],
+) -> i64 needs { std.sys.Process } {
+    if !std.sys.allows_native_spawn() {
+        return os_exec_run_status_impl(argv_buf, argv_count, env_buf, env_count, cwd, has_stdin, timeout_ms, cap_bytes, lookahead_bytes, mut out_buf)
+    }
+    if out_buf.len < 24u64 || argv_count == 0u32 { return -1i64 }
+    for i in 0..24u64 { out_buf[i] = 0u8 }
+    let cmd: std.sys.Command = match os_exec_build_cmd(argv_buf, argv_count, env_buf, env_count, cwd, timeout_ms) {
+        .Some(c) => move c,
+        .None => return -1i64,
+    }
+    let keep_limit: u64 = cap_bytes + lookahead_bytes
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: if has_stdin != 0i32 { std.sys.StdinMode.Pipe } else { std.sys.StdinMode.Null },
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try { .Ok(std.sys.spawn_io(cmd, opts)?) } catch { e => .Err(e) }
+    let child: std.sys.IoChild = match move spawned {
+        .Err(e) => return os_pack_exec_err(e, mut out_buf),
+        .Ok(c) => move c,
+    }
+    if has_stdin != 0i32 && stdin_buf.len > 0u64 {
+        let wres: Result<bool, std.sys.IoError> = try {
+            child.write_all(stdin_buf)?
+            .Ok(true)
+        } catch {
+            e => .Err(e),
+        }
+        if wres is .Err(e) {
+            if !(e.kind is std.sys.IoKind.BrokenPipe) {
+                std.sys.IoChild.abort(move child)
+                return os_pack_exec_err(e, mut out_buf)
+            }
+        }
+    }
+    if has_stdin != 0i32 { child.close_stdin() }
+
+    let store_cap: u64 = keep_limit + 1u64
+    let out_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let err_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let out_total: u64 = 0u64
+    let err_total: u64 = 0u64
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    loop {
+        scratch.clear()
+        let rres: Result<u64, std.sys.IoError> = try { .Ok(child.read_stdout_some(mut scratch)?) } catch { e => .Err(e) }
+        match rres {
+            .Err(e) => {
+                std.sys.IoChild.abort(move child)
+                return os_pack_exec_err(e, mut out_buf)
+            }
+            .Ok(n) => {
+                if n == 0u64 { break }
+                let sv: [u8] = scratch.view_of()
+                out_total += sv.len
+                os_append_bounded(mut out_b, sv, store_cap)
+            }
+        }
+    }
+    loop {
+        scratch.clear()
+        let rres: Result<u64, std.sys.IoError> = try { .Ok(child.read_stderr_some(mut scratch)?) } catch { e => .Err(e) }
+        match rres {
+            .Err(e) => {
+                std.sys.IoChild.abort(move child)
+                return os_pack_exec_err(e, mut out_buf)
+            }
+            .Ok(n) => {
+                if n == 0u64 { break }
+                let sv: [u8] = scratch.view_of()
+                err_total += sv.len
+                os_append_bounded(mut err_b, sv, store_cap)
+            }
+        }
+    }
+    let exit_res: Result<std.sys.Exit, std.sys.IoError> = try { .Ok(std.sys.IoChild.close_exit(move child)?) } catch { e => .Err(e) }
+    match exit_res {
+        .Err(e) => os_pack_exec_err(e, mut out_buf),
+        .Ok(status) => os_pack_exec_ok(status, out_b.view_of(), out_total, err_b.view_of(), err_total, cap_bytes, keep_limit, mut out_buf),
+    }
 }
 
 pub layer ps.StdSysOs: ps.OsAbi needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns } {
@@ -1054,18 +729,13 @@ pub layer ps.StdSysOs: ps.OsAbi needs { std.sys.Fs, std.sys.Env, std.sys.Random,
     fn module_hook(_fp: u64, _ud: u64, _n: [u8], mut _out: [u8]) -> i64 { -3i64 }
     fn reply_len() -> i64 { 0i64 }
     fn take_reply(mut _out: [u8]) -> i64 { 0i64 }
-
     fn sys_random(mut out_buf: [u8]) -> i64 { os_sys_random_impl(mut out_buf) }
     fn sys_env_get(name: [u8], mut out_buf: [u8]) -> i64 { os_sys_env_get_impl(name, mut out_buf) }
     fn sys_fs_read_bounded(path: [u8], max_bytes: u64, mut out_buf: [u8]) -> i64 { os_sys_fs_read_impl(path, max_bytes, mut out_buf) }
-    fn sys_fs_write_atomic(path: [u8], data: [u8], mode: i32) -> i64 {
-        let p: str = std.text.from_utf8_lossy(path)
-        os_write_atomic_mode(p, data, mode)
-    }
+    fn sys_fs_write_atomic(path: [u8], data: [u8], mode: i32) -> i64 { os_write_atomic_mode(std.text.from_utf8_lossy(path), data, mode) }
     fn sys_fs_stat(path: [u8], mut out_buf: [u8]) -> i64 { os_sys_fs_stat_impl(path, mut out_buf) }
     fn sys_fs_list(path: [u8], mut out_buf: [u8]) -> i64 { os_sys_fs_list_impl(path, mut out_buf) }
     fn sys_fs_remove(path: [u8], recursive: i32) -> i64 { os_sys_fs_remove_impl(path, recursive) }
-
     fn sys_proc_exec(
         argv_buf: [u8], argv_count: u32,
         env_buf: [u8], env_count: u32,
@@ -1074,105 +744,20 @@ pub layer ps.StdSysOs: ps.OsAbi needs { std.sys.Fs, std.sys.Env, std.sys.Random,
         timeout_ms: u64, cap_bytes: u64, lookahead_bytes: u64,
         mut out_buf: [u8],
     ) -> i64 {
-        if out_buf.len < 24u64 || argv_count == 0u32 { return -1i64 }
-        for i in 0..24u64 { out_buf[i] = 0u8 }
-        if has_stdin != 0i32 {
-            // Never write secrets to /tmp or invoke /bin/sh, and never call `std.sys.spawn_stdin`
-            // here (which reaches non-shareable `WinEnvRawSys` on stock Blood 0.0.2 and rejects
-            // `fork` workers). Use `ps.run_direct*` (with `std.sys.ProcSys`) for worker-shareable
-            // OS-pipe `process.exec` on stock Blood 0.0.2.
-            out_buf[0u64] = 2u8
-            os_store_u32_le(mut out_buf, 12u64, std.os.ENOSYS.to_u32())
-            return 24i64
-        }
-        let argv: Vec<str> = os_split_nul(argv_buf, argv_count)
-        if argv.len() == 0u64 { return -1i64 }
-        let env_list: Vec<str> = os_split_nul(env_buf, env_count)
-        let cwd_s: str = std.text.from_utf8_lossy(cwd)
-        let env_opt: Option<Vec<str>> = if env_count > 0u32 { .Some(env_list) } else { .None }
-        let timeout_ns: u64 = if timeout_ms > 0u64 && timeout_ms <= 10_000_000_000u64 {
-            timeout_ms * 1_000_000u64
-        } else {
-            0u64
-        }
-        let prog: str = argv[0u64].clone()
-        let cmd_args: Vec<str> = []
-        for i in 1u64..argv.len() { cmd_args.push(argv[i].clone()) }
-        let cmd: std.sys.Command = std.sys.Command {
-            program: move prog,
-            args: move cmd_args,
-            cwd: move cwd_s,
-            env: move env_opt,
-            stdout: std.sys.Stream.Capture,
-            stderr: std.sys.Stream.Capture,
-            timeout_ns: timeout_ns,
-        }
-        let ran_res: Result<std.sys.Output, std.sys.IoError> = try { .Ok(std.sys.Process.run_status(cmd)?) } catch { e => .Err(e) }
-        match ran_res {
-            .Err(e) => {
-                if e.kind is std.sys.IoKind.TimedOut {
-                    out_buf[0u64] = 1u8
-                    return 24i64
-                }
-                out_buf[0u64] = 2u8
-                os_store_u32_le(mut out_buf, 12u64, os_io_errno(e).to_u32())
-                24i64
-            }
-            .Ok(out) => {
-                if out.timed_out {
-                    out_buf[0u64] = 1u8
-                    return 24i64
-                }
-                let keep_limit: u64 = cap_bytes + lookahead_bytes
-                let so: [u8] = out.stdout
-                let se: [u8] = out.stderr
-                out_buf[0u64] = 0u8
-                out_buf[1u64] = if so.len <= cap_bytes { 0u8 } else if so.len <= keep_limit { 1u8 } else { 2u8 }
-                out_buf[2u64] = if se.len <= cap_bytes { 0u8 } else if se.len <= keep_limit { 1u8 } else { 2u8 }
-                match out.status {
-                    std.sys.Exit.Code { code } => {
-                        out_buf[3u64] = 1u8
-                        os_store_u32_le(mut out_buf, 4u64, code.to_u32())
-                    }
-                    std.sys.Exit.Signal { number } => {
-                        out_buf[3u64] = 2u8
-                        os_store_u32_le(mut out_buf, 8u64, number.to_u32())
-                    }
-                    std.sys.Exit.Unknown => {
-                        out_buf[3u64] = 0u8
-                    }
-                }
-                let max_payload: u64 = out_buf.len - 24u64
-                let so_take: u64 = if so.len < keep_limit { so.len } else { keep_limit }
-                if so_take > max_payload { so_take = max_payload }
-                let se_take: u64 = if se.len < keep_limit { se.len } else { keep_limit }
-                if so_take + se_take > max_payload { se_take = max_payload - so_take }
-                os_store_u32_le(mut out_buf, 16u64, so_take.to_u32())
-                os_store_u32_le(mut out_buf, 20u64, se_take.to_u32())
-                for i in 0..so_take { out_buf[24u64 + i] = so[i] }
-                for i in 0..se_take { out_buf[24u64 + so_take + i] = se[i] }
-                (24u64 + so_take + se_take).to_i64()
-            }
-        }
+        os_exec_run_status_impl(argv_buf, argv_count, env_buf, env_count, cwd, has_stdin, timeout_ms, cap_bytes, lookahead_bytes, mut out_buf)
     }
-
     fn sys_dns_resolve(host: [u8], mut out_buf: [u8]) -> i64 { os_sys_dns_resolve_impl(host, mut out_buf) }
-    fn sys_http_exchange(
-        ip: [u8], port: u32, is_ipv6: i32,
-        req: [u8], timeout_ms: u32, max_resp: u64,
-        mut out_buf: [u8],
-    ) -> i64 {
+    fn sys_http_exchange(ip: [u8], port: u32, is_ipv6: i32, req: [u8], timeout_ms: u32, max_resp: u64, mut out_buf: [u8]) -> i64 {
         os_sys_http_exchange_impl(ip, port, is_ipv6, req, timeout_ms, max_resp, mut out_buf)
     }
 }
 
-// ---------------------------------------------------------------------------
-// 4. DirectOs: 100% worker-shareable OS leaves over `std.sys.*` + `std.sys.ProcSys`
-//    (compiles cleanly inside `fork` workers on stock Blood 0.0.2 with zero `WinEnvRawSys`,
-//    zero `WorkerProcess` coordinator serialization, zero `/tmp`, and zero `/bin/sh`)
-// ---------------------------------------------------------------------------
-
-pub layer ps.DirectOs: ps.OsAbi needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
+/// Like `ps.StdSysOs`, but enables piped `stdin` and raw-byte capture in `process.exec` via
+/// `std.sys.spawn_io` (worker-shareable, zero `std.os.Libc`, zero `std.sys.ProcSys` calls).
+/// Kept separate from `ps.StdSysOs` on Blood 0.0.18 because `std.sys.spawn_io` / `std.sys.IoChild`
+/// are not yet listed in the compiler's `std_cap_host_reach_boundary`, so any downstream layer
+/// wrapping them inherits `.Ffi` in `FactsSig.host_reach`.
+pub layer ps.DirectOs: ps.OsAbi needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns } {
     fn invoke(_fp: u64, _ud: u64, _cid: u64, _p: [u8], _a: [u8], _l: [u8], _lk: u32, mut _out: [u8]) -> i64 { -2i64 }
     fn ns_keys(_fp: u64, _ud: u64, _p: [u8], mut _out: [u8]) -> i64 { -3i64 }
     fn label_decide(_fp: u64, _ud: u64, _j: [u8], mut _out: [u8]) -> i64 { 0i64 }
@@ -1181,14 +766,10 @@ pub layer ps.DirectOs: ps.OsAbi needs { std.sys.Fs, std.sys.Env, std.sys.Random,
     fn module_hook(_fp: u64, _ud: u64, _n: [u8], mut _out: [u8]) -> i64 { -3i64 }
     fn reply_len() -> i64 { 0i64 }
     fn take_reply(mut _out: [u8]) -> i64 { 0i64 }
-
     fn sys_random(mut out_buf: [u8]) -> i64 { os_sys_random_impl(mut out_buf) }
     fn sys_env_get(name: [u8], mut out_buf: [u8]) -> i64 { os_sys_env_get_impl(name, mut out_buf) }
     fn sys_fs_read_bounded(path: [u8], max_bytes: u64, mut out_buf: [u8]) -> i64 { os_sys_fs_read_impl(path, max_bytes, mut out_buf) }
-    fn sys_fs_write_atomic(path: [u8], data: [u8], mode: i32) -> i64 {
-        let p: str = std.text.from_utf8_lossy(path)
-        os_write_atomic_mode(p, data, mode)
-    }
+    fn sys_fs_write_atomic(path: [u8], data: [u8], mode: i32) -> i64 { os_write_atomic_mode(std.text.from_utf8_lossy(path), data, mode) }
     fn sys_fs_stat(path: [u8], mut out_buf: [u8]) -> i64 { os_sys_fs_stat_impl(path, mut out_buf) }
     fn sys_fs_list(path: [u8], mut out_buf: [u8]) -> i64 { os_sys_fs_list_impl(path, mut out_buf) }
     fn sys_fs_remove(path: [u8], recursive: i32) -> i64 { os_sys_fs_remove_impl(path, recursive) }
@@ -1200,14 +781,10 @@ pub layer ps.DirectOs: ps.OsAbi needs { std.sys.Fs, std.sys.Env, std.sys.Random,
         timeout_ms: u64, cap_bytes: u64, lookahead_bytes: u64,
         mut out_buf: [u8],
     ) -> i64 {
-        os_exec_posix_pipe(argv_buf, argv_count, env_buf, env_count, cwd, stdin_buf, has_stdin, timeout_ms, cap_bytes, lookahead_bytes, mut out_buf)
+        os_exec_std_impl(argv_buf, argv_count, env_buf, env_count, cwd, stdin_buf, has_stdin, timeout_ms, cap_bytes, lookahead_bytes, mut out_buf)
     }
     fn sys_dns_resolve(host: [u8], mut out_buf: [u8]) -> i64 { os_sys_dns_resolve_impl(host, mut out_buf) }
-    fn sys_http_exchange(
-        ip: [u8], port: u32, is_ipv6: i32,
-        req: [u8], timeout_ms: u32, max_resp: u64,
-        mut out_buf: [u8],
-    ) -> i64 {
+    fn sys_http_exchange(ip: [u8], port: u32, is_ipv6: i32, req: [u8], timeout_ms: u32, max_resp: u64, mut out_buf: [u8]) -> i64 {
         os_sys_http_exchange_impl(ip, port, is_ipv6, req, timeout_ms, max_resp, mut out_buf)
     }
 }

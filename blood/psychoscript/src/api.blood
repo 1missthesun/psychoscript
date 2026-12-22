@@ -976,31 +976,34 @@ pub fn ps.run_pure_compiled_cached(spec: ps.RunSpec, compiled: ps.Compiled) -> p
     provide { ps.NoOs } { api_run_inner(spec, stub, .Some(compiled.clone()), true) }
 }
 
-/// Runs `script` with 100% worker-shareable OS-pipe `process.exec` (`ps.DirectOs`, using
-/// `std.sys.ProcSys` directly instead of `std.sys.Process`). Compiles cleanly inside `fork` workers
-/// on stock Blood 0.0.2 with zero `WinEnvRawSys`, zero `WorkerProcess` serialization, zero `/tmp`,
-/// and zero `/bin/sh`.
-pub fn ps.run_direct(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
+/// Runs `script` with worker-shareable OS-pipe `process.exec` (`ps.DirectOs`, backed by
+/// `std.sys.spawn_io` with zero `std.os.Libc` or raw `ProcSys` calls, zero `/tmp`, and zero
+/// `/bin/sh`).
+///
+/// `std.sys.ProcSys` remains in the `needs` clause only as the shareable `.Ffi` witness required by
+/// Blood 0.0.18 when a non-entry function provides a layer calling `std.sys.spawn_io` (until Blood
+/// adds `std.sys.spawn_io` / `std.sys.IoChild` to `std_cap_host_reach_boundary`, matching
+/// `std.sys.ReadPipeChild`).
+pub fn ps.run_direct(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
     provide { ps.DirectOs, ps.NoCodeStore } { api_run_inner(spec, script, .None, false) }
 }
 
 /// Like `ps.run_direct`, reusing compiled scripts and `__ps_module` imports through `ps.CodeStore`.
-pub fn ps.run_direct_cached(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
+pub fn ps.run_direct_cached(spec: ps.RunSpec, script: ps.Script) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
     provide { ps.DirectOs } { api_run_inner(spec, script, .None, true) }
 }
 
 /// Like `ps.run_direct`, running a pre-compiled immutable `ps.Compiled` script on a fresh VM.
-pub fn ps.run_direct_compiled(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
+pub fn ps.run_direct_compiled(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
     let stub: ps.Script = ps.Script { name: compiled.program.module_name.clone(), code: "" }
     provide { ps.DirectOs, ps.NoCodeStore } { api_run_inner(spec, stub, .Some(compiled.clone()), false) }
 }
 
 /// Like `ps.run_direct_compiled`, also caching `__ps_module` imports through `ps.CodeStore`.
-pub fn ps.run_direct_compiled_cached(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
+pub fn ps.run_direct_compiled_cached(spec: ps.RunSpec, compiled: ps.Compiled) -> ps.Outcome needs { ps.Host, ps.Secrets, ps.CodeStore, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.ProcSys } {
     let stub: ps.Script = ps.Script { name: compiled.program.module_name.clone(), code: "" }
     provide { ps.DirectOs } { api_run_inner(spec, stub, .Some(compiled.clone()), true) }
 }
-
 priv fn api_source_too_large_outcome(src: str, name: str, max_bytes: u64, logs: Vec<str>) -> ps.Outcome {
     let msg: str = "Program is larger than ${max_bytes} bytes."
     let raw_d: Diagnostic = diag_parse(msg, src, 0u32)

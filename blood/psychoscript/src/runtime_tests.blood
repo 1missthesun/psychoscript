@@ -140,7 +140,7 @@ priv fn trt_abi_text(b: std.bytes.Bytes, n: i64) -> str {
 // ---------------------------------------------------------------------------
 
 test "runtime: rt_new starts idle with default budgets and a blank envelope" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } {
         let rt: PsRuntime = rt_new()
         assert !rt.has_active_vm
         assert !rt.is_session
@@ -162,7 +162,7 @@ test "runtime: rt_new starts idle with default budgets and a blank envelope" {
 }
 
 test "runtime: rt_eval reports values and failures with the run's envelope" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } {
         let rt: PsRuntime = rt_new()
         let six: OutcomeData = rt_eval(mut rt, "return 6 * 7")
         assert six.ok
@@ -192,7 +192,7 @@ test "runtime: rt_eval reports values and failures with the run's envelope" {
 }
 
 test "runtime: rt_compile then rt_eval_compiled runs one image twice identically" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } {
         let rt: PsRuntime = rt_new()
         let compiled: Result<u32, Diagnostic> = rt_compile(mut rt, """
 let total = 0;
@@ -230,7 +230,7 @@ return total
 }
 
 test "runtime: a compile failure is Err and becomes the last outcome" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } {
         let rt: PsRuntime = rt_new()
         let compiled: Result<u32, Diagnostic> = rt_compile(mut rt, "return (")
         match compiled {
@@ -254,7 +254,7 @@ test "runtime: a compile failure is Err and becomes the last outcome" {
 // ---------------------------------------------------------------------------
 
 test "runtime: rt_set_bindings_json installs globals a program can read" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } {
         let rt: PsRuntime = rt_new()
         rt_set_bindings_json(mut rt, "{\"x\": 40, \"y\": 2}")
         let sum: OutcomeData = rt_eval(mut rt, "return x + y")
@@ -277,7 +277,7 @@ test "runtime: rt_set_bindings_json installs globals a program can read" {
 }
 
 test "runtime: unusable bindings JSON refuses the run instead of trapping" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } {
         let rt: PsRuntime = rt_new()
         rt_set_bindings_json(mut rt, "[1, 2]")
         let array_bind: OutcomeData = rt_eval(mut rt, "return 1")
@@ -300,7 +300,7 @@ test "runtime: unusable bindings JSON refuses the run instead of trapping" {
 // ---------------------------------------------------------------------------
 
 test "runtime: rt_set_limits accepts usable budgets and records them" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } {
         let rt: PsRuntime = rt_new()
         assert rt_set_limits(mut rt, diag_limits_default()) is .None
 
@@ -343,7 +343,7 @@ test "runtime: rt_set_limits accepts usable budgets and records them" {
 }
 
 test "runtime: rt_set_limits rejects zero budgets and out-of-range depth" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } {
         let rt: PsRuntime = rt_new()
 
         let no_time: VmLimits = diag_limits_default()
@@ -392,7 +392,7 @@ test "runtime: rt_set_limits rejects zero budgets and out-of-range depth" {
 }
 
 test "runtime: max_steps stops a runaway loop with StepExceeded" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } {
         let rt: PsRuntime = rt_new()
         assert rt_set_limits(mut rt, trt_steps(200000u64)) is .None
         let out: OutcomeData = rt_eval(mut rt, """
@@ -408,7 +408,7 @@ while (true) { }
 }
 
 test "runtime: max_source_bytes refuses oversized source with a parse error" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } {
         let rt: PsRuntime = rt_new()
         assert rt_set_limits(mut rt, trt_source(32u64)) is .None
         let out: OutcomeData = rt_eval(mut rt, "return 1 // padding padding padding")
@@ -422,7 +422,7 @@ test "runtime: max_source_bytes refuses oversized source with a parse error" {
 }
 
 test "runtime: max_output_bytes truncates the value and flags the outcome" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } {
         let rt: PsRuntime = rt_new()
         assert rt_set_limits(mut rt, trt_output(16u64)) is .None
         let big: OutcomeData = rt_eval(mut rt, "return \"0123456789\".repeat(20)")
@@ -437,7 +437,7 @@ test "runtime: max_output_bytes truncates the value and flags the outcome" {
 }
 
 test "runtime: max_heap_bytes stops a growing array with MemoryLimitExceeded" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } {
         let rt: PsRuntime = rt_new()
         assert rt_set_limits(mut rt, trt_heap(1000000u64)) is .None
         let out: OutcomeData = rt_eval(mut rt, """
@@ -456,7 +456,7 @@ a.length
 // ---------------------------------------------------------------------------
 
 test "runtime: a session keeps closure state across calls and survives failures" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } {
         let rt: PsRuntime = trt_session(trt_counter_source())
         assert rt.is_session
         assert rt.has_active_vm
@@ -479,7 +479,7 @@ test "runtime: a session keeps closure state across calls and survives failures"
 }
 
 test "runtime: rt_session_eval_module runs a module inside the live session" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } {
         let rt: PsRuntime = trt_session(trt_counter_source())
         assert trt_result(mut rt, "step", "[]") == "1"
         // A module that does not compile is reported and never touches the live VM.
@@ -509,7 +509,7 @@ test "runtime: rt_session_eval_module runs a module inside the live session" {
 // ---------------------------------------------------------------------------
 
 test "runtime: a session snapshot round-trips into a fresh runtime and continues" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } {
         let rt: PsRuntime = trt_session(trt_counter_source())
         assert trt_result(mut rt, "step", "[]") == "1"
         assert trt_result(mut rt, "step", "[]") == "2"
@@ -532,7 +532,7 @@ test "runtime: a session snapshot round-trips into a fresh runtime and continues
 }
 
 test "runtime: a tampered or truncated snapshot is refused and a clean one restores" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } {
         let rt: PsRuntime = trt_session(trt_counter_source())
         assert trt_result(mut rt, "step", "[]") == "1"
         assert trt_result(mut rt, "step", "[]") == "2"
@@ -561,7 +561,7 @@ test "runtime: a tampered or truncated snapshot is refused and a clean one resto
 }
 
 test "runtime: a resumable run that needs no host call finishes with no pending call" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } {
         let rt: PsRuntime = rt_new()
         let out: OutcomeData = rt_eval_resumable(mut rt, "return 7")
         assert out.ok
@@ -684,7 +684,7 @@ return first.concat(second);
 // ---------------------------------------------------------------------------
 
 test "host: the native bench tools answer echo, status, upload and fail in pure Blood" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } {
         assert trt_bench("return await tools.echo({ id: 7 })") == "7"
         assert trt_bench("return await tools.echo(5)") == "null"
         assert trt_bench("return await tools.git.status()") == "{\"branch\":\"main\",\"dirty\":true}"
@@ -696,7 +696,7 @@ test "host: the native bench tools answer echo, status, upload and fail in pure 
 }
 
 test "host: host_install_native_bench_tools registers four tools and one namespace" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } {
         let vm: Vm = vm_new(diag_limits_default(), diag_translate_default())
         vm_init_builtins(mut vm)
         host_install_native_bench_tools(mut vm)
@@ -723,7 +723,7 @@ test "host: host_install_native_bench_tools registers four tools and one namespa
 // ---------------------------------------------------------------------------
 
 test "abi: ps_abi_version is 1 and a fresh handle evaluates a program" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } {
         assert ps_abi_version() == 1u32
         let h: u64 = ps_runtime_new()
         assert h != 0u64
@@ -740,7 +740,7 @@ test "abi: ps_abi_version is 1 and a fresh handle evaluates a program" {
 }
 
 test "abi: zero, bogus, freed and double-freed handles answer PS_ERR_HANDLE" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } {
         let src: [u8] = "return 1"
         let name: [u8] = "step"
         let args: [u8] = "[]"
@@ -772,7 +772,7 @@ test "abi: zero, bogus, freed and double-freed handles answer PS_ERR_HANDLE" {
 }
 
 test "abi: a short buffer reports the full length and last_outcome retrieves it" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } {
         let h: u64 = ps_runtime_new()
         assert h != 0u64
         let src: [u8] = "return 1 + 1"
@@ -794,7 +794,7 @@ test "abi: a short buffer reports the full length and last_outcome retrieves it"
 }
 
 test "abi: invalid UTF-8 is refused with PS_ERR_ARG and leaves the runtime usable" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } {
         let h: u64 = ps_runtime_new()
         assert h != 0u64
         let bad: std.bytes.Bytes = trt_out(4u64)
@@ -816,7 +816,7 @@ test "abi: invalid UTF-8 is refused with PS_ERR_ARG and leaves the runtime usabl
 }
 
 test "abi: ps_runtime_set_limits and set_translate validate their arguments" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } {
         let h: u64 = ps_runtime_new()
         assert h != 0u64
         assert ps_runtime_set_limits(h, 0u32, 0u64, 0u64, 0u64, 0u32, 0u64, 0u64, 0u64) == 0i32
@@ -842,7 +842,7 @@ test "abi: ps_runtime_set_limits and set_translate validate their arguments" {
 }
 
 test "abi: a session snapshot crosses the C ABI and continues in a fresh runtime" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } {
         let h: u64 = ps_runtime_new()
         assert h != 0u64
         let source_text: str = trt_counter_source()
@@ -886,7 +886,7 @@ test "abi: a session snapshot crosses the C ABI and continues in a fresh runtime
 }
 
 test "abi: compile and eval_compiled share the program table and reject unknown ids" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } {
         let h: u64 = ps_runtime_new()
         assert h != 0u64
         let buf: std.bytes.Bytes = trt_out(256u64)
@@ -912,7 +912,7 @@ test "abi: compile and eval_compiled share the program table and reject unknown 
 }
 
 test "abi: heap_bytes reports the session heap and gc_collect reclaims it" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } {
         let h: u64 = ps_runtime_new()
         assert h != 0u64
         let buf: std.bytes.Bytes = trt_out(256u64)
@@ -941,7 +941,7 @@ for (let i = 0; i < 20000; i++) { hold.push({ i: i }) }
 }
 
 test "runtime: PR #390 named imports without semicolons, ASI, tagged template, unbraced control flow, and this === undefined" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.SystemClock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, PsHostAbi, ps.CAbiOs, std.sys.Host } {
         let vm: Vm = vm_new(diag_limits_default(), diag_translate_default())
         vm_init_builtins(mut vm)
         // Build a module object with JS closures `a`, `b`, `t` and expose it as `./m.js`.
