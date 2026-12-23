@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- TypeScript engine: added `AbortController`, `AbortSignal` (`abort`, `timeout`, `any`, `aborted`, `reason`,
+  `onabort`, `throwIfAborted`, `addEventListener`/`removeEventListener`), and `DOMException`. Program
+  `AbortSignal`s passed to host functions cross as linked host `AbortSignal`s, `DOMException` crosses in both
+  directions (preserving `name`, `message`, and `code`), and snapshots preserve abort controllers, listeners,
+  composite links, timeout deadlines, and linked `AbortSignal`s inside in-flight `HostCall` arguments (bumping the
+  TypeScript snapshot `FORMAT` from 5 to 6).
+
 - Calling a template literal or another tagged template as a template tag (for example ``` `a ``b`` c` ``` or
   ``` String.raw`a ``b`` c` ```, usually caused by an unescaped backtick inside a template literal) now raises the same
   catchable `TypeError` pointing at the second template's opening backtick with a message explaining what happened and

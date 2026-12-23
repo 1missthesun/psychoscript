@@ -54,6 +54,8 @@ export const yieldToHost = (): Promise<void> =>
 
 // How long a run of loads the store answers at once may keep the event loop from running (as `Vm`'s slice).
 const FAULT_SLICE_MS = 1
+// Maximum signed 32-bit delay accepted by `setTimeout` before runtimes overflow it to 1 ms.
+const MAX_TIMER_DELAY = 0x7fff_ffff
 
 // A group that is still unloaded right after loading it: the session's bindings and the closures holding the group
 // disagree, and loading it again would change nothing.
@@ -101,6 +103,8 @@ export class Driver {
   // Calls stopped to suspend or end the run: their outcomes are not reported.
   private readonly detached = new Set<number>()
   private wake: (() => void) | undefined
+  private timer: ReturnType<typeof setTimeout> | undefined
+  private timerAt = Infinity
   private stopping = false
   private stopped: Promise<void> | undefined
   private suspending = false
@@ -127,6 +131,44 @@ export class Driver {
   /** Wakes a parked driver loop (for example when a new concurrent session cell is queued). */
   poke(): void {
     this.wake?.()
+  }
+
+  private armTimer(): void {
+    const next = this.vm.nextTimerDeadline()
+    if (next === undefined) {
+      this.clearTimer()
+      return
+    }
+    if (this.timer !== undefined && this.timerAt === next) return
+    this.clearTimer()
+    if (typeof setTimeout !== "function") return
+    this.timerAt = next
+    const delay = Math.min(Math.max(0, next - Date.now()), MAX_TIMER_DELAY)
+    try {
+      this.timer = setTimeout(() => {
+        this.timer = undefined
+        this.timerAt = Infinity
+        this.poke()
+      }, delay)
+    } catch {
+      this.timerAt = Infinity
+    }
+  }
+
+  private clearTimer(): void {
+    if (this.timer === undefined) return
+    const handle = this.timer
+    this.timer = undefined
+    this.timerAt = Infinity
+    if (typeof clearTimeout === "function") {
+      try {
+        clearTimeout(handle)
+      } catch {}
+    }
+  }
+
+  private fireTimers(): void {
+    if (!this.suspending && !this.cancelled && !this.interrupted) this.vm.fireTimers(Date.now())
   }
 
   /**
@@ -188,6 +230,7 @@ export class Driver {
             if (performance.now() - yielded >= FAULT_SLICE_MS) {
               await yieldToHost()
               yielded = performance.now()
+              this.fireTimers()
             }
             continue
           }
@@ -195,11 +238,14 @@ export class Driver {
             this.checkpoint?.()
             await yieldToHost()
             yielded = performance.now()
+            this.fireTimers()
             continue
           case "host":
             if (stop.calls.length === 0) {
+              this.armTimer()
               parking.onPark?.()
               await this.settled()
+              this.fireTimers()
               continue
             }
             this.checkpoint?.()
@@ -240,6 +286,7 @@ export class Driver {
         }
       }
     } finally {
+      this.clearTimer()
       this.done = true
     }
   }
@@ -268,6 +315,7 @@ export class Driver {
    */
   detach(): void {
     this.suspending = true
+    this.clearTimer()
     for (const id of this.pending.keys()) this.detached.add(id)
     this.wake?.()
   }
@@ -275,6 +323,7 @@ export class Driver {
   /** Stops the run: `run` returns `CANCELLED` at its next step. */
   cancel(): void {
     this.cancelled = true
+    this.clearTimer()
     this.wake?.()
   }
 
@@ -333,6 +382,7 @@ export class Driver {
   /** Starts queued calls (and waits on durable `started` calls), optionally filtered to cell `tag`. */
   resume(tag?: number): void {
     if (this.suspending) return
+    if (tag === undefined) this.fireTimers()
     for (const call of this.vm.calls()) {
       if (tag !== undefined && call.tag !== tag) continue
       if (call.status === "queued") this.launch(call)

@@ -402,7 +402,7 @@ Modern strict-mode JavaScript: `let`/`const`, destructuring, spread, arrow, asyn
 async generators and `for await`), classes (fields, static members, getters and setters, `extends`, `super`), object
 literal getters and setters, labels, `try`/`finally`, top-level `await` and `return`, and `import`/`require` of host
 globals by module name. Built-ins: `Object`, `Array`, `String`, `Number`, `BigInt`, `Math`, `JSON`, `Date`, `RegExp`, `Map`,
-`Set`, `Promise`, `Iterator` helpers, errors, `URL`, `URLSearchParams`, `Headers`, `TextEncoder`/`TextDecoder`,
+`Set`, `Promise`, `Iterator` helpers, errors, `DOMException`, `URL`, `URLSearchParams`, `Headers`, `AbortController`, `AbortSignal`, `TextEncoder`/`TextDecoder`,
 `atob`/`btoa`, `structuredClone`, `crypto.randomUUID`/`getRandomValues`, `ArrayBuffer`, `DataView`, typed arrays, Node's `Buffer`, and
 `console`.
 
@@ -417,9 +417,11 @@ Promise microtask scheduler, there is no built-in runtime environment.
 ### Runtime and execution semantics
 
 - **No timers or persistent event loop.** There is no `setTimeout`, `setInterval`, `setImmediate`, or
-  `queueMicrotask`, and no background event loop that keeps a program alive. A program runs its top-level body to
-  completion and exits; any un-awaited promises or in-flight host calls still pending when it returns are interrupted.
-- **No ambient runtime or I/O APIs.** There is no `fetch`, `fs`, `process`, `AbortController`, `EventTarget`,
+  `queueMicrotask`, and no background event loop that keeps a program alive (in the TypeScript engine,
+  `AbortSignal.timeout(ms)` timers are cancelled when the run ends and stay bounded by `limits.timeoutMs` and
+  `run({ signal })`). A program runs its top-level body to completion and exits; any un-awaited promises or in-flight
+  host calls still pending when it returns are interrupted.
+- **No ambient runtime or I/O APIs.** There is no `fetch`, `fs`, `process`, `EventTarget`,
   `Request`/`Response`/`Blob`, `WebSocket`, `Worker`, `crypto.subtle`, `Intl`, or DOM. Anything outside the program
   must be passed in as a host global.
 - **No module loader or `export`.** `import` and `require` only bind host globals (and configured module aliases) before

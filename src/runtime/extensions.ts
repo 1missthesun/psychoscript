@@ -10,6 +10,7 @@ import {
   type Snapshot,
 } from "./contract.js"
 import type { HostTarget } from "../host.js"
+import { checkSignalExpired, watchSignalTree } from "../stdlib/abort.js"
 import { BufferObj } from "../stdlib/buffer.js"
 import { StreamingResponse } from "../streaming-response.js"
 import { errorMessage, errorType } from "./errors.js"
@@ -20,12 +21,15 @@ import { DEFAULT_VALUE_DEPTH, MAX_ARRAY_LENGTH } from "./limits.js"
 import { AsyncIteratorSymbol, HostFailure, PendingThrow, rangeError, Throw, typeError } from "./model.js"
 import { native } from "./native.js"
 import {
+  AbortSignalObj,
   define,
   defineAccessorHalf,
   get,
   has,
+  hasPrototype,
   hidden,
   keys,
+  reads,
   Arr,
   ArrayBufferObj,
   Bytes,
@@ -110,6 +114,12 @@ const arrayBufferByteLength = Object.getOwnPropertyDescriptor(ArrayBuffer.protot
 const urlHref = Object.getOwnPropertyDescriptor(URL.prototype, "href")!.get!
 const urlSearchParamsEntries = URLSearchParams.prototype.entries
 const headersEntries = Headers.prototype.entries
+const domExceptionName =
+  typeof DOMException !== "undefined" ? Object.getOwnPropertyDescriptor(DOMException.prototype, "name")?.get : undefined
+const domExceptionMessage =
+  typeof DOMException !== "undefined"
+    ? Object.getOwnPropertyDescriptor(DOMException.prototype, "message")?.get
+    : undefined
 const mapEntries = Map.prototype.entries
 const setValues = Set.prototype.values
 const objectToString = Object.prototype.toString
@@ -256,6 +266,50 @@ export const hostGlobals = <R>(
   // so a suspend whose state reaches any of them knows the program still holds the response.
   const heldBy = new WeakMap<Obj, HeldResponse>()
   const responseOf = new WeakMap<Function, HeldResponse>()
+  // Linked host AbortControllers for program AbortSignals that crossed via `toHost` (and the reverse map so snapshots
+  // can save and reconnect host AbortSignals stored inside `HostCall.args`).
+  const signalControllers = new WeakMap<AbortSignalObj, AbortController>()
+  const signalOf = new WeakMap<AbortSignal, AbortSignalObj>()
+
+  const convertAbortReason = (reason: Value): unknown => {
+    if (reason === undefined) return undefined
+    const outerMissing = reads.missing
+    reads.missing = undefined
+    reads.depth++
+    try {
+      const copied = crossing(() => toHost(reason, "AbortSignal.reason", 0, new Set(), undefined, undefined))
+      if (reads.missing !== undefined || copied === left || copied === OMITTED) return undefined
+      return copied
+    } finally {
+      reads.depth--
+      reads.missing = outerMissing
+    }
+  }
+
+  const abortHostSignal = (signal: AbortSignalObj): void => {
+    const controller = signalControllers.get(signal)
+    if (controller === undefined || controller.signal.aborted) return
+    controller.abort(convertAbortReason(signal.reason))
+  }
+
+  const ensureHostSignal = (signal: AbortSignalObj): AbortController => {
+    const existing = signalControllers.get(signal)
+    if (existing !== undefined) return existing
+    const controller = new AbortController()
+    signalControllers.set(signal, controller)
+    signalOf.set(controller.signal, signal)
+    return controller
+  }
+
+  const toHostSignal = (signal: AbortSignalObj): AbortSignal => {
+    const controller = ensureHostSignal(signal)
+    if (checkSignalExpired(ctx, signal)) {
+      if (!controller.signal.aborted) controller.abort(convertAbortReason(signal.reason))
+    } else {
+      watchSignalTree(ctx, signal)
+    }
+    return controller.signal
+  }
 
   // With `waiting`, a promise that hasn't fulfilled goes there instead, and the copy is to be made again once it settles.
   // `back` collects the host functions that cross back; without it they are treated like any function.
@@ -290,6 +344,7 @@ export const hostGlobals = <R>(
       seen.delete(value)
       return copied
     }
+    if (value instanceof AbortSignalObj) return toHostSignal(value)
     if (!(value instanceof Obj) || isOpaque(value)) {
       throw typeError(`${label} contains ${describeValue(value)}, which cannot be passed to the host.`)
     }
@@ -303,10 +358,17 @@ export const hostGlobals = <R>(
       const name = coerceToString(get(value, "name"))
       const message = get(value, "message")
       const text = message === undefined ? "" : coerceToString(message)
+      const isDom = typeof DOMException !== "undefined" && hasPrototype(value, builtins.DOMException)
       const copied =
-        name === "AggregateError" ? new AggregateError([], text) : new (hostErrors.get(name) ?? Error)(text)
+        name === "AggregateError"
+          ? new AggregateError([], text)
+          : isDom
+            ? new DOMException(text, name)
+            : new (hostErrors.get(name) ?? Error)(text)
       for (const key of new Set(["cause", ...keys(value)])) {
-        if (uncrossed.has(key) || !has(value, key) || setterOnly(lookup(value, key)!)) continue
+        if (uncrossed.has(key) || (isDom && key === "name") || !has(value, key) || setterOnly(lookup(value, key)!)) {
+          continue
+        }
         const item = crossing(() => next(get(value, key)))
         if (item === left || item === OMITTED) continue
         Object.defineProperty(copied, key, {
@@ -764,14 +826,17 @@ export const hostGlobals = <R>(
         const byteLength = tryBrand(() => arrayBufferByteLength.call(value))
         if (byteLength !== undefined) return copyArrayBuffer(value as ArrayBuffer)
       }
-      if (isError(value)) {
+      const copyError = (prototype: Obj, message: string, domName?: string): Value => {
         if (seen.has(value)) throw typeError(`${label} produced a circular value.`)
         seen.add(value)
         try {
-          const copied = createErrorValue(builtins[safeErrorType(value)], safeErrorMessage(value))
+          const copied = createErrorValue(prototype, message)
+          if (domName !== undefined) define(copied, "name", domName, hidden)
           const fields = value as unknown as Record<string, unknown>
           for (const key of new Set(["cause", ...hostOwnKeys(value)])) {
-            if (uncrossed.has(key) || !hostHas(value, key)) continue
+            if (uncrossed.has(key) || (domName !== undefined && (key === "name" || key === "code")) || !hostHas(value, key)) {
+              continue
+            }
             const item = crossing(() => {
               // Read once: a getter could pass the check and then hand back a function.
               const field = hostRead(label, () => fields[key])
@@ -785,6 +850,23 @@ export const hostGlobals = <R>(
         } finally {
           seen.delete(value)
         }
+      }
+      if (typeof DOMException !== "undefined" && domExceptionName !== undefined && instanceOf(value, DOMException)) {
+        const name = tryBrand(() => domExceptionName.call(value))
+        const message = tryBrand(() => domExceptionMessage?.call(value))
+        if (typeof name === "string" && typeof message === "string") {
+          return copyError(builtins.DOMException, message, name)
+        }
+      }
+      if (isError(value)) {
+        if (domExceptionName !== undefined) {
+          const name = tryBrand(() => domExceptionName.call(value))
+          const message = tryBrand(() => domExceptionMessage?.call(value))
+          if (typeof name === "string" && typeof message === "string") {
+            return copyError(builtins.DOMException, message, name)
+          }
+        }
+        return copyError(builtins[safeErrorType(value)], safeErrorMessage(value))
       }
       if (instanceOf(value, URL)) {
         const href = tryBrand(() => urlHref.call(value))
@@ -851,6 +933,13 @@ export const hostGlobals = <R>(
       }
       const crossBufferByteLength = tryBrand(() => arrayBufferByteLength.call(value))
       if (crossBufferByteLength !== undefined) return copyArrayBuffer(value as ArrayBuffer)
+      if (domExceptionName !== undefined) {
+        const crossDomName = tryBrand(() => domExceptionName.call(value))
+        if (typeof crossDomName === "string") {
+          const crossDomMessage = tryBrand(() => domExceptionMessage?.call(value))
+          if (typeof crossDomMessage === "string") return copyError(builtins.DOMException, crossDomMessage, crossDomName)
+        }
+      }
       const crossHref = tryBrand(() => urlHref.call(value))
       if (typeof crossHref === "string") return copyURL(crossHref)
       const crossParamsEntries = tryBrand(() => Array.from(urlSearchParamsEntries.call(value)))
@@ -1027,6 +1116,13 @@ export const hostGlobals = <R>(
       const held = heldBy.get(value)
       return held !== undefined && held.live() ? held.label : undefined
     },
+    signalSource: (value) => signalOf.get(value as AbortSignal),
+    signalFor: (signal) => ensureHostSignal(signal).signal,
+    syncSignal: (signal) => {
+      if (signal.aborted) abortHostSignal(signal)
+      else watchSignalTree(ctx, signal)
+    },
+    abortSignal: abortHostSignal,
     encode: (owner, root) => hostStep(owner, "save", () => hooks(owner).encode(root)),
     decode: (owner, data) => {
       const root = hostStep(owner, "restore", () => hooks(owner).decode(data))

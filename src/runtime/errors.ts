@@ -1,12 +1,23 @@
-import { type AstNode, type Diagnostic, HostFailure, PendingThrow, Throw, sourceLocation } from "./model.js"
-import { containsRuntimeReference } from "./references.js"
+import {
+  type AstNode,
+  type Diagnostic,
+  HostFailure,
+  PendingThrow,
+  Throw,
+  ToStringTagSymbol,
+  sourceLocation,
+  typeError,
+} from "./model.js"
+import { containsRuntimeReference, describeValue } from "./references.js"
 import { createErrorValue, type ErrorType, isErrorType } from "./intrinsics.js"
-import { constructor, methods, prototypeFrom, receiver } from "./native.js"
+import { constructor, methods, prototypeFrom, receiver, requiresNew } from "./native.js"
 import {
   type Callable,
   define,
+  defineAccessor,
   get,
   has,
+  hasPrototype,
   hidden,
   type Native,
   Arr,
@@ -15,6 +26,7 @@ import {
   Obj,
   coerceToString,
   peek,
+  readonly,
   StackSlot,
   type Value,
 } from "./objects.js"
@@ -283,6 +295,91 @@ export const errorGlobal = <R>(type: ErrorType, ctx: Interpreter<R>) => {
   }
   // Derived constructors extend Error itself, so its statics are inherited. The globals table creates Error first.
   ctor.proto = get(builtins.Error, "constructor") as Obj
+  return ctor
+}
+
+const domExceptionCodes: Readonly<Record<string, readonly [code: number, constant: string]>> = {
+  IndexSizeError: [1, "INDEX_SIZE_ERR"],
+  DOMStringSizeError: [2, "DOMSTRING_SIZE_ERR"],
+  HierarchyRequestError: [3, "HIERARCHY_REQUEST_ERR"],
+  WrongDocumentError: [4, "WRONG_DOCUMENT_ERR"],
+  InvalidCharacterError: [5, "INVALID_CHARACTER_ERR"],
+  NoDataAllowedError: [6, "NO_DATA_ALLOWED_ERR"],
+  NoModificationAllowedError: [7, "NO_MODIFICATION_ALLOWED_ERR"],
+  NotFoundError: [8, "NOT_FOUND_ERR"],
+  NotSupportedError: [9, "NOT_SUPPORTED_ERR"],
+  InUseAttributeError: [10, "INUSE_ATTRIBUTE_ERR"],
+  InvalidStateError: [11, "INVALID_STATE_ERR"],
+  SyntaxError: [12, "SYNTAX_ERR"],
+  InvalidModificationError: [13, "INVALID_MODIFICATION_ERR"],
+  NamespaceError: [14, "NAMESPACE_ERR"],
+  InvalidAccessError: [15, "INVALID_ACCESS_ERR"],
+  ValidationError: [16, "VALIDATION_ERR"],
+  TypeMismatchError: [17, "TYPE_MISMATCH_ERR"],
+  SecurityError: [18, "SECURITY_ERR"],
+  NetworkError: [19, "NETWORK_ERR"],
+  AbortError: [20, "ABORT_ERR"],
+  URLMismatchError: [21, "URL_MISMATCH_ERR"],
+  QuotaExceededError: [22, "QUOTA_EXCEEDED_ERR"],
+  TimeoutError: [23, "TIMEOUT_ERR"],
+  InvalidNodeTypeError: [24, "INVALID_NODE_TYPE_ERR"],
+  DataCloneError: [25, "DATA_CLONE_ERR"],
+}
+
+/** A `DOMException` error object (`instanceof DOMException` and `instanceof Error`). */
+export const createDomException = <R>(
+  ctx: Interpreter<R>,
+  message: string,
+  name: string,
+  trace = ctx.vm.stackTrace(),
+  proto: Obj = ctx.builtins.DOMException,
+): ErrorObj => {
+  const value = createErrorValue(proto, message, trace)
+  define(value, "name", name, hidden)
+  return value
+}
+
+export const createAbortError = <R>(ctx: Interpreter<R>): ErrorObj =>
+  createDomException(ctx, "The operation was aborted.", "AbortError")
+
+export const createTimeoutError = <R>(ctx: Interpreter<R>): ErrorObj =>
+  createDomException(ctx, "The operation timed out.", "TimeoutError", "")
+
+const constantAttrs = { writable: false, enumerable: true, configurable: false } as const
+
+/** The WebIDL `DOMException(message = "", name = "Error")` constructor; inherits from `Error`. */
+export const domExceptionGlobal = <R>(ctx: Interpreter<R>) => {
+  const builtins = ctx.builtins
+  const prototype = builtins.DOMException
+  const ctor = constructor(builtins, prototype, {
+    name: "DOMException",
+    length: 0,
+    call: requiresNew("DOMException"),
+    construct: (args, newTarget) => {
+      const proto = prototypeFrom(newTarget, prototype)
+      const rawMessage = args[0] === undefined ? "" : args[0]
+      const rawName = args[1] === undefined ? "Error" : args[1]
+      return withPrimitives(
+        ["string", "string"],
+        [rawMessage, rawName],
+        ([message, name]) => createDomException(ctx, coerceToString(message), coerceToString(name), ctx.vm.stackTrace(), proto),
+        true,
+      )
+    },
+  })
+  ctor.proto = get(builtins.Error, "constructor") as Obj
+  defineAccessor(prototype, "code", (thisValue) => {
+    if (!(thisValue instanceof ErrorObj) || !hasPrototype(thisValue, prototype)) {
+      throw typeError(`get DOMException.prototype.code called on incompatible receiver ${describeValue(thisValue)}.`)
+    }
+    const name = peek(thisValue, "name")
+    return typeof name === "string" && Object.hasOwn(domExceptionCodes, name) ? domExceptionCodes[name]![0] : 0
+  })
+  define(prototype, ToStringTagSymbol, "DOMException", readonly)
+  for (const [code, constant] of Object.values(domExceptionCodes)) {
+    define(ctor, constant, code, constantAttrs)
+    define(prototype, constant, code, constantAttrs)
+  }
   return ctor
 }
 
