@@ -53,7 +53,7 @@ describe("fault progress", () => {
       import { UnloadedCell } from ${src("opcodes.ts")}
       // A VM that faults on a new group every time, and a store that answers at once without loading anything.
       let faults = 0
-      const vm = { activeTag: undefined, run: () => ({ kind: "fault", unloaded: new UnloadedCell("k" + faults++, ["x"]) }) }
+      const vm = { activeTag: undefined, fireTimers: () => {}, run: () => ({ kind: "fault", unloaded: new UnloadedCell("k" + faults++, ["x"]) }) }
       const driver = new Driver(vm, undefined, false, () => {})
       setTimeout(() => driver.cancel(), 20)
       console.log(JSON.stringify({ cancelled: (await driver.run()) === CANCELLED, faulted: faults > 1 }))

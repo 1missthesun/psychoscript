@@ -144,7 +144,7 @@ int64_t ps_c_take_reply(uint8_t *out_ptr, size_t out_len) {
 // ---------------------------------------------------------------------------
 // --cdylib Trap Code Translation (over Blood's built-in @export trap firewall)
 // ---------------------------------------------------------------------------
-// In `--cdylib` (`RtMode.Library`), Blood 0.0.18 wraps every `@export` in its own
+// In `--cdylib` (`RtMode.Library`), Blood 0.0.19+ wraps every `@export` in its own
 // `_setjmp` firewall that saves/restores the enclosing jump buffer, unwinds
 // owned state, returns the zero sentinel on trap, and publishes the record via
 // `blood_cdylib_last_trap()` and `blood_last_trap_msg()`. Weak fallbacks keep

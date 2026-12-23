@@ -2,18 +2,18 @@
 /// `ts_strip` + `ps_parse_module`. Zero regexes, zero string scanners.
 namespace ps
 
-priv struct EsmDep {
-    specifier: str
-    is_require: bool
-    is_json: bool
+pub struct EsmDep {
+    pub specifier: str
+    pub is_require: bool
+    pub is_json: bool
 }
 
-priv struct EsmLowered {
-    ok: bool
-    error: str
-    code: str
-    deps: Vec<EsmDep>
-    is_esm: bool
+pub struct EsmLowered {
+    pub ok: bool
+    pub error: str
+    pub code: str
+    pub deps: Vec<EsmDep>
+    pub is_esm: bool
 }
 
 priv struct EsmEdit {
@@ -33,7 +33,7 @@ priv struct EsmState {
 }
 
 /// Lowers one module source to CommonJS and collects its static dependencies.
-priv fn ps_lower_esm_to_cjs(source: str, typescript: bool, max_source_bytes: u64) -> EsmLowered {
+pub fn ps_lower_esm_to_cjs(source: str, typescript: bool, max_source_bytes: u64) -> EsmLowered {
     if max_source_bytes > 0u64 && source.len() > max_source_bytes {
         return EsmLowered {
             ok: false,

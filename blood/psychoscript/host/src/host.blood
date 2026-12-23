@@ -381,7 +381,7 @@ pub fn os_sys_http_exchange_impl(
     rv.len().to_i64()
 }
 
-pub fn os_pack_exec_err(e: std.sys.IoError, mut out_buf: [u8]) -> i64 {
+priv fn os_pack_exec_err(e: std.sys.IoError, mut out_buf: [u8]) -> i64 {
     if e.kind is std.sys.IoKind.TimedOut {
         out_buf[0u64] = 1u8
     } else {
@@ -391,7 +391,7 @@ pub fn os_pack_exec_err(e: std.sys.IoError, mut out_buf: [u8]) -> i64 {
     24i64
 }
 
-pub fn os_pack_exec_ok(
+priv fn os_pack_exec_ok(
     status: std.sys.Exit,
     so: [u8], out_total: u64,
     se: [u8], err_total: u64,
@@ -426,14 +426,14 @@ pub fn os_pack_exec_ok(
     (24u64 + so_take + se_take).to_i64()
 }
 
-pub fn os_append_bounded(mut dst: std.bytes.Bytes, src: [u8], store_cap: u64) {
+priv fn os_append_bounded(mut dst: std.bytes.Bytes, src: [u8], store_cap: u64) {
     if dst.len() >= store_cap { return }
     let room: u64 = store_cap - dst.len()
     let take: u64 = if src.len() < room { src.len() } else { room }
     dst.push_bytes(src[0u64..take])
 }
 
-pub fn os_exec_build_cmd(
+priv fn os_exec_build_cmd(
     argv_buf: [u8], argv_count: u32,
     env_buf: [u8], env_count: u32,
     cwd: [u8], timeout_ms: u64,
@@ -461,10 +461,8 @@ pub fn os_exec_build_cmd(
     })
 }
 
-/// Runs a child process purely through the `std.sys.Process.run_status` service op (zero `.Ffi`
-/// `host_reach`). Rejects piped stdin with `ENOSYS`; callers needing OS-pipe stdin use
-/// `os_exec_std_impl` via `ps.DirectOs` or `ps.CAbiOs`.
-pub fn os_exec_run_status_impl(
+/// Fallback for mock `std.sys.Process` layers that disable native spawn (rejects piped stdin with `ENOSYS`).
+priv fn os_exec_run_status_impl(
     argv_buf: [u8], argv_count: u32,
     env_buf: [u8], env_count: u32,
     cwd: [u8],
@@ -498,6 +496,103 @@ pub fn os_exec_run_status_impl(
     }
 }
 
+/// Runs a child process via `std.sys.spawn_io` (OS-pipe stdin, deadlock-free interleaved draining,
+/// separate raw-byte stdout/stderr capture, own process group, scoped `SIGPIPE` handling, and
+/// `timeout_ns`), falling back to `os_exec_run_status_impl` when a mock `Process` layer disables
+/// native spawn. Zero `std.os.Libc` or `std.sys.ProcSys` calls.
+pub fn os_exec_std_impl(
+    argv_buf: [u8], argv_count: u32,
+    env_buf: [u8], env_count: u32,
+    cwd: [u8],
+    stdin_buf: [u8], has_stdin: i32,
+    timeout_ms: u64, cap_bytes: u64, lookahead_bytes: u64,
+    mut out_buf: [u8],
+) -> i64 needs { std.sys.Process } {
+    if !std.sys.allows_native_spawn() {
+        return os_exec_run_status_impl(argv_buf, argv_count, env_buf, env_count, cwd, has_stdin, timeout_ms, cap_bytes, lookahead_bytes, mut out_buf)
+    }
+    if out_buf.len() < 24u64 || argv_count == 0u32 { return -1i64 }
+    for i in 0..24u64 { out_buf[i] = 0u8 }
+    let cmd: std.sys.Command = match os_exec_build_cmd(argv_buf, argv_count, env_buf, env_count, cwd, timeout_ms) {
+        .Some(c) => move c,
+        .None => return -1i64,
+    }
+    let keep_limit: u64 = cap_bytes + lookahead_bytes
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: if has_stdin != 0i32 { std.sys.StdinMode.Pipe } else { std.sys.StdinMode.Null },
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try { .Ok(std.sys.spawn_io(cmd, opts)?) } catch { e => .Err(e) }
+    let child: std.sys.IoChild = match move spawned {
+        .Err(e) => return os_pack_exec_err(e, mut out_buf),
+        .Ok(c) => move c,
+    }
+    if has_stdin != 0i32 && stdin_buf.len() > 0u64 {
+        let wres: Result<bool, std.sys.IoError> = try {
+            child.write_all(stdin_buf)?
+            .Ok(true)
+        } catch {
+            e => .Err(e),
+        }
+        if wres is .Err(e) {
+            if !(e.kind is std.sys.IoKind.BrokenPipe) {
+                std.sys.IoChild.abort(move child)
+                return os_pack_exec_err(e, mut out_buf)
+            }
+        }
+    }
+    if has_stdin != 0i32 { child.close_stdin() }
+
+    let store_cap: u64 = keep_limit + 1u64
+    let out_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let err_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let out_total: u64 = 0u64
+    let err_total: u64 = 0u64
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    loop {
+        scratch.clear()
+        let rres: Result<u64, std.sys.IoError> = try { .Ok(child.read_stdout_some(mut scratch)?) } catch { e => .Err(e) }
+        match rres {
+            .Err(e) => {
+                std.sys.IoChild.abort(move child)
+                return os_pack_exec_err(e, mut out_buf)
+            }
+            .Ok(n) => {
+                if n == 0u64 { break }
+                let sv: [u8] = scratch.view_of()
+                out_total += sv.len()
+                os_append_bounded(mut out_b, sv, store_cap)
+            }
+        }
+    }
+    loop {
+        scratch.clear()
+        let rres: Result<u64, std.sys.IoError> = try { .Ok(child.read_stderr_some(mut scratch)?) } catch { e => .Err(e) }
+        match rres {
+            .Err(e) => {
+                std.sys.IoChild.abort(move child)
+                return os_pack_exec_err(e, mut out_buf)
+            }
+            .Ok(n) => {
+                if n == 0u64 { break }
+                let sv: [u8] = scratch.view_of()
+                err_total += sv.len()
+                os_append_bounded(mut err_b, sv, store_cap)
+            }
+        }
+    }
+    let exit_res: Result<std.sys.Exit, std.sys.IoError> = try { .Ok(std.sys.IoChild.close_exit(move child)?) } catch { e => .Err(e) }
+    match exit_res {
+        .Err(e) => os_pack_exec_err(e, mut out_buf),
+        .Ok(status) => os_pack_exec_ok(status, out_b.view_of(), out_total, err_b.view_of(), err_total, cap_bytes, keep_limit, mut out_buf),
+    }
+}
+
+
 pub layer ps.StdSysOs: ps.OsAbi needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Dns } {
     fn invoke(_fp: u64, _ud: u64, _cid: u64, _p: [u8], _a: [u8], _l: [u8], _lk: u32, mut _out: [u8]) -> i64 { -2i64 }
     fn ns_keys(_fp: u64, _ud: u64, _p: [u8], mut _out: [u8]) -> i64 { -3i64 }
@@ -518,11 +613,11 @@ pub layer ps.StdSysOs: ps.OsAbi needs { std.sys.Fs, std.sys.Env, std.sys.Random,
         argv_buf: [u8], argv_count: u32,
         env_buf: [u8], env_count: u32,
         cwd: [u8],
-        _stdin_buf: [u8], has_stdin: i32,
+        stdin_buf: [u8], has_stdin: i32,
         timeout_ms: u64, cap_bytes: u64, lookahead_bytes: u64,
         mut out_buf: [u8],
     ) -> i64 {
-        os_exec_run_status_impl(argv_buf, argv_count, env_buf, env_count, cwd, has_stdin, timeout_ms, cap_bytes, lookahead_bytes, mut out_buf)
+        os_exec_std_impl(argv_buf, argv_count, env_buf, env_count, cwd, stdin_buf, has_stdin, timeout_ms, cap_bytes, lookahead_bytes, mut out_buf)
     }
     fn sys_dns_resolve(host: [u8], mut out_buf: [u8]) -> i64 { os_sys_dns_resolve_impl(host, mut out_buf) }
     fn sys_http_exchange(ip: [u8], port: u32, is_ipv6: i32, req: [u8], timeout_ms: u32, max_resp: u64, mut out_buf: [u8]) -> i64 {

@@ -25,12 +25,13 @@ import { objectGlobal } from "../stdlib/object.js"
 import { regexpGlobal } from "../stdlib/regexp.js"
 import { stringGlobal } from "../stdlib/string.js"
 import { uriGlobal, urlGlobal, urlSearchParamsGlobal } from "../stdlib/url.js"
+import { abortControllerGlobal, abortSignalGlobal } from "../stdlib/abort.js"
 import { headersGlobal } from "../stdlib/headers.js"
 import { iteratorGlobals } from "../stdlib/iterator.js"
 import { coercion } from "../stdlib/value.js"
 import { base64Global, cryptoGlobal, structuredCloneGlobal } from "../stdlib/web.js"
 import { arrayBufferGlobal, dataViewGlobal, typedArrayGlobal } from "../stdlib/typed-array.js"
-import { errorGlobal } from "./errors.js"
+import { domExceptionGlobal, errorGlobal } from "./errors.js"
 import { errorTypes } from "./intrinsics.js"
 import { constants, constructor, fn, methods, native, receiver } from "./native.js"
 import { AsyncIteratorSymbol, IteratorSymbol, ToPrimitiveSymbol, ToStringTagSymbol, typeError } from "./model.js"
@@ -180,6 +181,8 @@ const table: Record<string, Factory> = {
   URL: (ctx) => urlGlobal(ctx),
   URLSearchParams: (ctx) => urlSearchParamsGlobal(ctx),
   Headers: (ctx) => headersGlobal(ctx),
+  AbortSignal: (ctx) => abortSignalGlobal(ctx),
+  AbortController: (ctx) => abortControllerGlobal(ctx),
   ArrayBuffer: (ctx) => arrayBufferGlobal(ctx),
   DataView: (ctx) => dataViewGlobal(ctx),
   Uint8Array: (ctx) => uint8ArrayGlobal(ctx),
@@ -201,6 +204,7 @@ const table: Record<string, Factory> = {
   crypto: (ctx) => cryptoGlobal(ctx),
   structuredClone: (ctx) => structuredCloneGlobal(ctx),
   ...Object.fromEntries(errorTypes.map((type) => [type, <R>(ctx: Interpreter<R>) => errorGlobal(type, ctx)])),
+  DOMException: (ctx) => domExceptionGlobal(ctx),
 }
 
 /** Names bound in every program before extensions apply. */

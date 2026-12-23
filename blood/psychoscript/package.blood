@@ -2,7 +2,7 @@
 ///
 /// Zero runtime capabilities and zero FFI. Callers that only run sandboxed scripts (`ps.run_pure*`)
 /// or compile bytecode (`ps.compile_*`) depend on this package alone. Wire `psychoscript.host` for
-/// `std.sys.*` OS-backed `ps.run*`, `psychoscript.ffi` for the C11 shared library and `ps.run_direct*`,
+/// `std.sys.*` OS-backed `ps.run*`, `psychoscript.ffi` for the C11 shared library,
 /// and `psychoscript-cli` for the command-line runner.
 Package {
     name: "psychoscript"

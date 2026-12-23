@@ -1,7 +1,7 @@
 import type { Diagnostic } from "./runtime/model.js"
 import { normalizeError, locate } from "./runtime/errors.js"
 import { MAX_PENDING_PROMISES } from "./runtime/limits.js"
-import { type AstNode, IteratorSymbol, rangeError, typeError } from "./runtime/model.js"
+import { type AstNode, IteratorSymbol, rangeError, Throw, typeError } from "./runtime/model.js"
 import {
   access,
   Arr,
@@ -99,6 +99,8 @@ export class VmScheduler {
   nextID = 0
   readonly unhandled = new Map<PromiseObj, Diagnostic>()
   readonly unhandledTags = new Map<PromiseObj, number>()
+  /** Diagnostics reported by abort event listeners that threw without interrupting dispatch. */
+  readonly reported: Array<{ readonly diagnostic: Diagnostic; readonly tag?: number }> = []
 
   constructor(readonly vm: Vm) {}
 
@@ -227,6 +229,11 @@ export class VmScheduler {
     return false
   }
 
+  report(error: Value): void {
+    const diagnostic = normalizeError(new Throw(error))
+    this.reported.push(this.vm.activeTag === undefined ? { diagnostic } : { diagnostic, tag: this.vm.activeTag })
+  }
+
   diagnosticsFor(tag: number): Array<Diagnostic> {
     const matched: Array<readonly [PromiseObj, Diagnostic]> = []
     for (const [promise, diagnostic] of this.unhandled) {
@@ -237,7 +244,17 @@ export class VmScheduler {
       this.unhandled.delete(promise)
       this.unhandledTags.delete(promise)
     }
-    return matched.sort(([left], [right]) => left.id - right.id).map(([, diagnostic]) => diagnostic)
+    const extra: Array<Diagnostic> = []
+    if (this.reported.length > 0) {
+      const kept = this.reported.filter((entry) => {
+        if (entry.tag !== tag) return true
+        extra.push(entry.diagnostic)
+        return false
+      })
+      this.reported.length = 0
+      for (const entry of kept) this.reported.push(entry)
+    }
+    return [...matched.sort(([left], [right]) => left.id - right.id).map(([, diagnostic]) => diagnostic), ...extra]
   }
 
   cancelTag(tag: number): void {
@@ -262,6 +279,11 @@ export class VmScheduler {
       this.unhandled.delete(promise)
       this.unhandledTags.delete(promise)
     }
+    if (this.reported.length > 0) {
+      const kept = this.reported.filter((entry) => entry.tag !== tag)
+      this.reported.length = 0
+      for (const entry of kept) this.reported.push(entry)
+    }
   }
 
   stuckAwait(): AstNode | undefined {
@@ -274,7 +296,10 @@ export class VmScheduler {
   }
 
   diagnostics(): Array<Diagnostic> {
-    return [...this.unhandled].sort(([left], [right]) => left.id - right.id).map(([, diagnostic]) => diagnostic)
+    return [
+      ...[...this.unhandled].sort(([left], [right]) => left.id - right.id).map(([, diagnostic]) => diagnostic),
+      ...this.reported.map((entry) => entry.diagnostic),
+    ]
   }
 
   beginJob(job: Job): void {
@@ -283,6 +308,20 @@ export class VmScheduler {
     if (job.kind === "cell") {
       vm.depth = 1
       vm.frames.push(job.frame)
+      return
+    }
+    if (job.kind === "abort") {
+      const resolving = this.resolving(this.newPromise())
+      this.enterSettlingCall(
+        undefined,
+        vm.ctx.prelude.fn("dispatchAbort"),
+        undefined,
+        [new Arr(vm.ctx.builtins.Array, [...job.signals])],
+        Mode.SETTLE,
+        resolving,
+        undefined,
+        undefined,
+      )
       return
     }
     if (job.kind === "thenable-get") {

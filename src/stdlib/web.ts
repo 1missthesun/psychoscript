@@ -7,6 +7,7 @@ import {
   get,
   getOwn,
   hasOwn,
+  hasPrototype,
   hidden,
   isRuntimeReference,
   Arr,
@@ -103,12 +104,14 @@ export const structuredCloneGlobal = <R>(ctx: Interpreter<R>) =>
       if (value instanceof ErrorObj) {
         const name = get(value, "name")
         const message = get(value, "message")
+        const isDom = hasPrototype(value, builtins.DOMException)
         const copy = remember(
           createErrorValue(
-            builtins[typeof name === "string" && isErrorType(name) ? name : "Error"],
+            isDom ? builtins.DOMException : builtins[typeof name === "string" && isErrorType(name) ? name : "Error"],
             message === undefined ? undefined : coerceToString(message),
           ),
         )
+        if (isDom) define(copy, "name", name === undefined ? "Error" : coerceToString(name), hidden)
         const stack = getOwn(value, "stack")
         if (typeof stack === "string") define(copy, "stack", stack, hidden)
         if (hasOwn(value, "cause")) define(copy, "cause", clone(getOwn(value, "cause")), hidden)

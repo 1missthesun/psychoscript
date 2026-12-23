@@ -767,6 +767,16 @@ method works on it, and its text conversions default to UTF-8.
 - [x] Headers `append`, `delete`, `get`, `getSetCookie`, `has`, `set`, `forEach`, `keys`, `values`, `entries`, and
       `[Symbol.iterator]`; iteration is live and sorted by name, with `set-cookie` values kept apart.
 - [x] Headers serialize to a `{ name: value }` object in JSON, in results, and in host function arguments.
+- [x] `DOMException(message, name)` (TypeScript engine; inherits from `Error`, with legacy `code` getter and
+      constants; crosses the host boundary in both directions and survives `structuredClone`). `atob`/`btoa` and
+      `structuredClone` continue throwing `TypeError` for parity with existing behavior.
+- [x] `AbortController` and `AbortSignal` (TypeScript engine): `controller.signal`, `controller.abort(reason)`,
+      `signal.aborted`, `signal.reason`, `signal.onabort`, `signal.throwIfAborted()`, `addEventListener` (with
+      `once`, `capture`, `signal`, deduplication, and `{ handleEvent }`), `removeEventListener`,
+      `AbortSignal.abort(reason)`, `AbortSignal.timeout(ms)`, and `AbortSignal.any(signals)`. Program
+      `AbortSignal`s cross to host functions as linked host `AbortSignal`s (including across suspend/resume for
+      queued/idempotent/durable calls); host-owned `AbortSignal` and `AbortController` objects are not exposed into
+      the program.
 - [ ] `Request`, `Response`, and `Blob`.
 - [x] A host-provided streaming fetch response exposes `type`, `bodyUsed`, `clone()`, whole-body readers, a default stream reader (with `closed`) and `for await` iteration. `arrayBuffer()` crosses as a `Uint8Array`. `blob()`, `formData()` and the body's `tee`, `pipeTo` and `pipeThrough` throw a TypeError.
 - [ ] `crypto.subtle` and non-UTF-8 `TextDecoder` encodings.

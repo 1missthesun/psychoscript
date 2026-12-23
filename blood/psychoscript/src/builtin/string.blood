@@ -2106,7 +2106,7 @@ priv fn bi_str_dispatch(mut vm: Vm, native_id: u32, _data: i64, this_val: Slot, 
 }
 
 test "bi_str_push_slice: mid-UTF-8 byte spans decode lossily without trapping" {
-    provide { std.sys.SystemClock } {
+    provide { std.sys.Clock.Live } {
         let vm: Vm = vm_new(diag_limits_default(), diag_translate_default())
         vm_init_builtins(mut vm)
         let arr: u32 = bi_str_new_array(mut vm)

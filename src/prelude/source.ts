@@ -673,6 +673,55 @@ function revive(holder, key, reviver, snapshot) {
   return $Call(reviver, holder, key, value, context)
 }
 
+function abortSignalAny(signals) {
+  if (signals === null || signals === undefined || !$IsIterable(signals)) {
+    $Throw("TypeError", "AbortSignal.any expects an iterable of AbortSignal values.")
+  }
+  const list = []
+  for (const item of signals) $ArraySet(list, list.length, item)
+  return $AbortSignalAny(list)
+}
+
+function dispatchAbort(signals) {
+  let i = 0
+  while (i < signals.length) {
+    const signal = signals[i]
+    const ids = $AbortListeners(signal)
+    if (ids.length > 0) {
+      const event = {
+        type: "abort",
+        target: signal,
+        currentTarget: signal,
+        bubbles: false,
+        cancelable: false,
+        defaultPrevented: false,
+        isTrusted: true,
+      }
+      let j = 0
+      while (j < ids.length) {
+        const listener = $AbortTakeListener(signal, ids[j])
+        if (listener !== undefined) {
+          try {
+            if (typeof listener === "function") {
+              $Call(listener, signal, event)
+            } else {
+              const handle = listener.handleEvent
+              if (typeof handle !== "function") {
+                $Throw("TypeError", "AbortSignal event listener object must have a callable handleEvent method.")
+              }
+              $Call(handle, listener, event)
+            }
+          } catch (error) {
+            $AbortReportError(error)
+          }
+        }
+        j++
+      }
+    }
+    i++
+  }
+}
+
 // String replace with a callback, once the matches are found: each is the text before it and the callback's
 // arguments; the text after the last one follows.
 function replaceWith(matches, rest, callback) {

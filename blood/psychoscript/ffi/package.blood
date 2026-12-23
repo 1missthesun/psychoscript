@@ -1,5 +1,5 @@
 /// `psychoscript.ffi`: C11 shared library (`ps_*`), callback trampolines (`PsHostAbi`),
-/// `ps.CAbiOs`, and `ps.DirectOs` / `ps.run_direct*`.
+/// and `ps.CAbiOs`.
 Package {
     name: "psychoscript.ffi"
     src: "src"

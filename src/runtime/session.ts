@@ -672,6 +672,7 @@ export class CellSession<R = never> {
 
   private ensureDriver(): Driver {
     if (this.driver !== undefined && !this.driver.finished) return this.driver
+    if (this.ctx.vm.frames.length === 0) this.ctx.vm.fireTimers(Date.now())
     const epoch = this.faultEpoch
     const onFault =
       this.store === undefined
