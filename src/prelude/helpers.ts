@@ -3,6 +3,7 @@ import type { Builtins } from "../runtime/intrinsics.js"
 import { SORT_RUN, keyOrder, sortKeys, sorted, type SortInto } from "../stdlib/array.js"
 import { elementsOf, finishElements } from "../stdlib/typed-array.js"
 import { weakKey } from "../stdlib/collections.js"
+import { abortListenerIds, abortSignalAny, takeAbortListener } from "../stdlib/abort.js"
 import { buildPairs } from "../stdlib/url.js"
 import type { Interpreter } from "../runtime/interpreter.js"
 import { checkArrayLength } from "../runtime/limits.js"
@@ -10,6 +11,7 @@ import { AsyncIteratorSymbol, invalidData, IteratorSymbol, PendingThrow } from "
 import { native, receiver } from "../runtime/native.js"
 import { compareText } from "../runtime/operations.js"
 import {
+  AbortSignalObj,
   Arr,
   Bytes,
   coerceToString,
@@ -202,6 +204,16 @@ export const helpers = (ctx: Interpreter<unknown>): Array<readonly [string, Valu
     ],
     /** What the collection built-ins need from a Map, Set, WeakMap, or WeakSet's table; see `table`. */
     $Table: [4, ([op, target, key, value]) => table(builtins, String(op), target, key, value)],
+    $AbortSignalAny: [1, ([items]) => abortSignalAny(ctx, (items as Arr).items)],
+    $AbortListeners: [1, ([signal]) => abortListenerIds(ctx, signal as AbortSignalObj)],
+    $AbortTakeListener: [2, ([signal, id]) => takeAbortListener(ctx, signal as AbortSignalObj, id as number)],
+    $AbortReportError: [
+      1,
+      ([error]) => {
+        ctx.vm.scheduler.report(error)
+        return undefined
+      },
+    ],
   }
   return Object.entries(helpers).map(([name, [length, call]]) => [
     name,

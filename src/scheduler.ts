@@ -4,7 +4,7 @@ import type { HostTarget } from "./host.js"
 import { locate } from "./runtime/errors.js"
 import type { UnloadedCell } from "./opcodes.js"
 import type { AstNode } from "./runtime/model.js"
-import type { Callable, Cursor, GeneratorObj, Obj, PromiseObj, Value } from "./runtime/objects.js"
+import type { AbortSignalObj, Callable, Cursor, GeneratorObj, Obj, PromiseObj, Value } from "./runtime/objects.js"
 import type { Completion } from "./runtime/signals.js"
 import type { Frame } from "./vm.js"
 
@@ -64,11 +64,12 @@ export type Reaction = (
     }
 ) & { tag?: number }
 
-/** One queued job, as data: run a settled promise's reaction, adopt a thenable, or start a session cell. */
+/** One queued job, as data: run a settled promise's reaction, adopt a thenable, dispatch an abort, or start a cell. */
 export type Job = (
   | { readonly kind: "reaction"; readonly reaction: Reaction; readonly settled: Completion }
   | { readonly kind: "thenable"; readonly promise: PromiseObj; readonly thenable: Obj; readonly then: Value }
   | { readonly kind: "thenable-get"; readonly promise: PromiseObj; readonly thenable: Obj }
+  | { readonly kind: "abort"; readonly signals: ReadonlyArray<AbortSignalObj> }
   | { readonly kind: "cell"; readonly frame: Frame; readonly tag: number }
 ) & { tag?: number }
 

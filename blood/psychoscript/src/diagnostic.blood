@@ -124,27 +124,27 @@ priv fn diag_limit_name_or(opt: Option<str>, fallback: str) -> str {
 
 /// The budgets one run may spend. Each `has_*` says whether its limit applies; `max_value_depth`,
 /// `max_source_bytes` and `max_array_length` always do.
-priv struct VmLimits {
-    has_timeout_ms: bool
-    timeout_ms: u64
-    has_max_output_bytes: bool
-    max_output_bytes: u64
-    has_max_result_bytes: bool
-    max_result_bytes: u64
-    has_max_heap_bytes: bool
-    max_heap_bytes: u64
-    has_max_objects: bool
-    max_objects: u64
-    has_max_strings: bool
-    max_strings: u64
-    max_value_depth: u32
-    max_source_bytes: u64
-    has_slice_ms: bool
-    slice_ms: u64
-    has_max_steps: bool
-    max_steps: u64
-    max_array_length: u64
-    names: ps.LimitNames
+pub struct VmLimits {
+    pub has_timeout_ms: bool
+    pub timeout_ms: u64
+    pub has_max_output_bytes: bool
+    pub max_output_bytes: u64
+    pub has_max_result_bytes: bool
+    pub max_result_bytes: u64
+    pub has_max_heap_bytes: bool
+    pub max_heap_bytes: u64
+    pub has_max_objects: bool
+    pub max_objects: u64
+    pub has_max_strings: bool
+    pub max_strings: u64
+    pub max_value_depth: u32
+    pub max_source_bytes: u64
+    pub has_slice_ms: bool
+    pub slice_ms: u64
+    pub has_max_steps: bool
+    pub max_steps: u64
+    pub max_array_length: u64
+    pub names: ps.LimitNames
 }
 
 /// How a host call receives a program function or promise: `functions_mode` is 0 error, 1 drop,
@@ -241,7 +241,7 @@ priv fn diag_kind_name(d: Diagnostic) -> str {
 
 /// No budget: every `has_*` is false, `max_value_depth` is 256, `max_source_bytes` 256 KiB,
 /// and `max_array_length` 10,000,000.
-priv fn diag_limits_default() -> VmLimits {
+pub fn diag_limits_default() -> VmLimits {
     VmLimits {
         has_timeout_ms: false,
         timeout_ms: 0u64,

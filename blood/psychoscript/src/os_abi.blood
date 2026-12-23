@@ -3,7 +3,7 @@
 ///
 /// - `ps.NoOs`: zero OS capabilities (used by `ps.run_pure*`).
 /// - `ps.StdSysOs` (in `psychoscript.host`): pure Blood over `std.sys.*` (zero FFI, used by `ps.run*`).
-/// - `ps.CAbiOs` / `ps.DirectOs` (in `psychoscript.ffi`): C-ABI callback bridge and `std.sys.spawn_io`.
+/// - `ps.CAbiOs` (in `psychoscript.ffi`): C-ABI callback bridge over `psychoscript.host`'s OS leaves.
 namespace ps
 pub service ps.OsAbi {
     fn invoke(

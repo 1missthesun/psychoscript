@@ -1,7 +1,15 @@
 import { type AwaitExpression, type Expression, type MemberExpression, type NewExpression } from "acorn"
 import type { Diagnostic } from "./runtime/model.js"
 import { conversions, isSupportedCallback } from "./runtime/callback.js"
-import { isHostStackOverflow, locate, materialize, stackFrame, traceFailure } from "./runtime/errors.js"
+import {
+  createTimeoutError,
+  isHostStackOverflow,
+  locate,
+  materialize,
+  stackFrame,
+  traceFailure,
+} from "./runtime/errors.js"
+import { abortSignal, hasVmListener } from "./stdlib/abort.js"
 import type { Interpreter } from "./runtime/interpreter.js"
 import { type Builtins, createErrorValue, isErrorType } from "./runtime/intrinsics.js"
 import {
@@ -24,6 +32,7 @@ import {
   typeError,
 } from "./runtime/model.js"
 import {
+  AbortSignalObj,
   Arguments,
   Arr,
   BoundFn,
@@ -309,6 +318,12 @@ export class Vm {
   readonly scheduler: VmScheduler
   /** Host calls: queued, running, completed, and the blocking one the job on the stack waits on. */
   readonly hosts: HostCalls
+  /** Watched `AbortSignal.timeout` signals (those with a VM listener, dependent listener, or crossed host signal). */
+  readonly timers: Array<AbortSignalObj> = []
+  /** Wall-clock ms observed at the latest macrotask boundary (set by the driver). */
+  timerNow = 0
+  /** Macrotask turn counter; `AbortSignal.timeout` may only fire once `turn >= signal.readyTurn`. */
+  turn = 0
 
   depth = 0
   fuel = INITIAL_FUEL
@@ -470,6 +485,15 @@ export class Vm {
     }
     this.scheduler.cancelTag(tag)
     this.cellOutcomes.delete(tag)
+    if (this.timers.length > 0) {
+      const kept: Array<AbortSignalObj> = []
+      for (const signal of this.timers) {
+        if (signal.cellTag === tag) signal.watched = false
+        else kept.push(signal)
+      }
+      this.timers.length = 0
+      for (const signal of kept) this.timers.push(signal)
+    }
   }
 
   /** Unhandled rejections belonging to session cell `tag`, after delivering its completed host calls. */
@@ -502,6 +526,9 @@ export class Vm {
     scheduler.head = 0
     scheduler.unhandled.clear()
     scheduler.unhandledTags.clear()
+    scheduler.reported.length = 0
+    for (const signal of this.timers) signal.watched = false
+    this.timers.length = 0
     hosts.cellRunIds.clear()
     hosts.cellNextIds.clear()
 
@@ -599,7 +626,7 @@ export class Vm {
       }
       if (hosts.deliver()) continue
       this.setActiveTag(undefined)
-      if (hosts.running.size > 0) return { kind: "host", calls: [] }
+      if (hosts.running.size > 0 || this.hasObservableTimer()) return { kind: "host", calls: [] }
       return { kind: "stuck", node: sched.stuckAwait() }
     }
   }
@@ -614,6 +641,76 @@ export class Vm {
       frame.pc++
     } catch (error) {
       this.unwind(error)
+    }
+  }
+
+  /** Registers a non-aborted timeout signal so the driver wakes when its deadline arrives. */
+  watchSignal(signal: AbortSignalObj): void {
+    if (signal.aborted || signal.timeoutAt === undefined || signal.watched) return
+    signal.watched = true
+    this.timers.push(signal)
+  }
+
+  /** Removes a signal from the watched timer list once aborted or cleared. */
+  unwatchSignal(signal: AbortSignalObj): void {
+    const index = this.timers.indexOf(signal)
+    if (index >= 0) this.timers.splice(index, 1)
+  }
+
+  /** Whether any watched timer has an active VM listener that could unblock a parked program. */
+  hasObservableTimer(): boolean {
+    for (const signal of this.timers) {
+      if (!signal.aborted && signal.timeoutAt !== undefined && hasVmListener(this.ctx, signal)) return true
+    }
+    return false
+  }
+
+  /** Earliest deadline (epoch ms) the driver should arm a timer for while parked, or undefined. */
+  nextTimerDeadline(): number | undefined {
+    if (this.timers.length === 0) return undefined
+    const hostActive = this.hosts.running.size > 0
+    let earliest: number | undefined
+    for (const signal of this.timers) {
+      if (signal.aborted || signal.timeoutAt === undefined) continue
+      if (!hostActive && !hasVmListener(this.ctx, signal)) continue
+      if (earliest === undefined || signal.timeoutAt < earliest) earliest = signal.timeoutAt
+    }
+    return earliest
+  }
+
+  /** Advances the macrotask clock and fires any watched `AbortSignal.timeout` whose deadline has passed. */
+  fireTimers(now: number): void {
+    this.turn++
+    this.timerNow = now
+    if (this.timers.length === 0) return
+    const due: Array<AbortSignalObj> = []
+    const kept: Array<AbortSignalObj> = []
+    for (const signal of this.timers) {
+      if (signal.aborted || signal.timeoutAt === undefined) {
+        signal.watched = false
+        continue
+      }
+      if (this.turn >= signal.readyTurn && this.timerNow >= signal.timeoutAt) {
+        signal.watched = false
+        due.push(signal)
+      } else {
+        kept.push(signal)
+      }
+    }
+    this.timers.length = 0
+    for (const signal of kept) this.timers.push(signal)
+    if (due.length === 0) return
+    due.sort((left, right) => (left.timeoutAt ?? 0) - (right.timeoutAt ?? 0))
+    for (const signal of due) {
+      if (signal.aborted) continue
+      const aborted = abortSignal(this.ctx, signal, createTimeoutError(this.ctx))
+      if (aborted.some((item) => item.listeners.length > 0)) {
+        this.scheduler.enqueue(
+          signal.cellTag === undefined
+            ? { kind: "abort", signals: aborted }
+            : { kind: "abort", signals: aborted, tag: signal.cellTag },
+        )
+      }
     }
   }
 
@@ -4159,7 +4256,7 @@ const classParent = (parent: Value, site: AstNode | undefined, builtins: Builtin
 const isErrorConstructor = (value: Value, builtins: Builtins): value is Builtin => {
   if (!(value instanceof Builtin)) return false
   const name = peek(value, "name")
-  return typeof name === "string" && isErrorType(name) && peek(builtins[name], "constructor") === value
+  return typeof name === "string" && (isErrorType(name) || name === "DOMException") && peek(builtins[name], "constructor") === value
 }
 
 // The object `super.x` reads from: the home object's prototype.

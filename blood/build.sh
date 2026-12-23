@@ -54,7 +54,7 @@ LIB_OUT="bin/libpsychoscript_blood.${LIB_EXT}"
 HEADER_OUT="bin/psychoscript_blood.h"
 CLI_OUT="bin/psychoscript-blood"
 
-BLOOD_REPO=${BLOOD_REPO:-../../blood-private} ./psychoscript/deps.sh
+BLOOD_REPO=${BLOOD_REPO:-../../blood} ./psychoscript/deps.sh
 
 echo "==> blood load --stage-only ."
 blood load --stage-only .

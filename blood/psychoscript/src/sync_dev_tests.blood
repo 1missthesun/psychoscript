@@ -18,7 +18,7 @@ priv fn tsd_compile_ts(code: str) -> Result<u32, Diagnostic> needs { std.sys.Clo
 // ---------------------------------------------------------------------------
 
 test "sync_dev #407: core erasable TypeScript & export default interface" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
         // Default mode rejects TypeScript
         let rt_js: Runtime = rt_new()
         let js_out: OutcomeData = rt_eval(mut rt_js, "const x: number = 42; return x;")
@@ -81,7 +81,7 @@ test "sync_dev #407: core erasable TypeScript & export default interface" {
 }
 
 test "sync_dev #407: non-erasable namespace bodies rejected & type-only namespaces erased" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
         let rejected: Vec<str> = [
             "namespace X { ; }",
             "namespace X { export type T = number; ; }",
@@ -142,7 +142,7 @@ test "sync_dev #407: non-erasable namespace bodies rejected & type-only namespac
 }
 
 test "sync_dev #407: use strict after erased decls, tsSkipBalanced, predicates, class modifiers, instantiation" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
         let strict_errs: Vec<str> = [
             "type X = number\n\"use strict\"\nreturn 010",
             "interface I {}\n\"use strict\"\nreturn 010",
@@ -262,7 +262,7 @@ priv fn tsd_run_labeled(cfg: LabelConfig, code: str) -> (OutcomeData, Vec<Decisi
 }
 
 test "sync_dev #409: describe_value and quiet_string do not poison later built-ins" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
         let cfg: LabelConfig = lbl_config_default()
         cfg.enabled = true
         cfg.record_events = true
@@ -288,7 +288,7 @@ test "sync_dev #409: describe_value and quiet_string do not poison later built-i
 }
 
 test "sync_dev #409: labeled class extends, D.prototype.constructor, static super, ctor return, console.log" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
         let cfg: LabelConfig = lbl_config_default()
         cfg.enabled = true
         cfg.record_events = true
@@ -419,7 +419,7 @@ test "sync_dev #409: labeled class extends, D.prototype.constructor, static supe
 // ---------------------------------------------------------------------------
 
 test "sync_dev #406: NewObject cap clamped to 65536 & sync-module local/param caps enforced at 65535" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
         // 1. Object literal past 65,536 props compiles with clamped OP_NEW_OBJECT hint and runs cleanly
         let b_obj: std.bytes.Bytes = std.bytes.Bytes.with_capacity(140000u64)
         b_obj.push_str("let a = 7; return {")
@@ -486,7 +486,7 @@ test "sync_dev #406: NewObject cap clamped to 65536 & sync-module local/param ca
 // ---------------------------------------------------------------------------
 
 test "sync_dev #404: RegExp zero-alloc reuse, rooted max_heap_bytes bursts, duplicate JSON keys" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
         // 1. Repeated numeric keys & RegExp test/exec on existing string do NOT trip max_strings
         let lim_str: VmLimits = diag_limits_default()
         lim_str.has_max_strings = true
@@ -537,7 +537,7 @@ test "sync_dev #404: RegExp zero-alloc reuse, rooted max_heap_bytes bursts, dupl
 // ---------------------------------------------------------------------------
 
 test "sync_dev #392: PositionMap shifts, anchors, validation, and runtime error mapping" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.SystemClock } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
         // Replacement `const x = __imp.a;` (18 chars) for `import { a as x } from "m";` (27 chars): delta = -9
         let lowered: str = "const x = __imp.a; return x + 1;"
         let starts: Vec<u32> = diag_build_line_starts(lowered)

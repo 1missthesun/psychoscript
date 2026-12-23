@@ -13,6 +13,8 @@ import {
   ToStringTagSymbol,
 } from "../runtime/model.js"
 import {
+  AbortControllerObj,
+  AbortSignalObj,
   accessorFunction,
   accessorHalf,
   Arguments,
@@ -154,6 +156,14 @@ export type HostBridge = {
    * the label of the call that returned it.
    */
   readonly blocksSuspend?: (value: Native) => string | undefined
+  /** The program signal behind a host `AbortSignal` produced by `toHost`, if any. */
+  readonly signalSource?: (value: object) => AbortSignalObj | undefined
+  /** Allocates the host `AbortSignal` linked to `signal` during restore (before its fields are filled). */
+  readonly signalFor?: (signal: AbortSignalObj) => AbortSignal
+  /** Syncs a restored host `AbortSignal` with `signal` once its fields are filled and validated. */
+  readonly syncSignal?: (signal: AbortSignalObj) => void
+  /** Propagates a program signal's abort to its linked host `AbortSignal`, if any. */
+  readonly abortSignal?: (signal: AbortSignalObj) => void
 }
 
 /** What the encoder asks of the runtime whose state it saves. */
@@ -292,6 +302,37 @@ const builtinSpecs = (): ReadonlyArray<ClassSpec> => [
     constants: { tag: "URLSearchParams" },
   },
   { name: "HeadersObj", ctor: HeadersObj, fields: ["headers"], obj: true, constants: { tag: "Headers" } },
+  {
+    name: "AbortSignalObj",
+    ctor: AbortSignalObj,
+    fields: [
+      "aborted",
+      "reason",
+      "onabort",
+      "listeners",
+      "nextListenerId",
+      "sources",
+      "dependents",
+      "removals",
+      "timeoutAt",
+      "readyTurn",
+      "cellTag",
+      "watched",
+    ],
+    obj: true,
+    constants: { tag: "AbortSignal" },
+    reset: checkAbortSignal,
+  },
+  {
+    name: "AbortControllerObj",
+    ctor: AbortControllerObj,
+    fields: ["signal"],
+    obj: true,
+    constants: { tag: "AbortController" },
+    reset: (controller: { signal: unknown }) => {
+      if (!(controller.signal instanceof AbortSignalObj)) invalid("an AbortController holds no AbortSignal.")
+    },
+  },
   { name: "URLObj", ctor: URLObj, fields: ["searchParams", "url"], obj: true, constants: { tag: "URL" } },
   { name: "ArrayBufferObj", ctor: ArrayBufferObj, fields: ["data"], obj: true, constants: { tag: "ArrayBuffer" } },
   { name: "TypedArrayObj", ctor: TypedArrayObj, fields: ["array", "buffer"], obj: true, reset: checkTypedArray },
@@ -433,6 +474,7 @@ const errorClasses = new Map<string, Function>([
   ["EvalError", EvalError],
   ["URIError", URIError],
   ["HostFailure", HostFailure],
+  ...(typeof DOMException === "undefined" ? [] : ([["DOMException", DOMException]] as const)),
 ])
 const errorNames = new Map([...errorClasses].map(([name, ctor]) => [ctor, name]))
 
@@ -556,6 +598,11 @@ export const walkGraph = (
           push(accessorFunction(slot.set))
         }
       }
+      continue
+    }
+    const vmSignal = options.hosts?.signalSource?.(item)
+    if (vmSignal !== undefined) {
+      push(vmSignal)
       continue
     }
     if (item instanceof Error) {
@@ -815,6 +862,8 @@ class Encoder {
       }
       return proto === null ? { t: "Object", e: entries, n: 1 } : { t: "Object", e: entries }
     }
+    const vmSignal = this.env.hosts?.signalSource?.(object)
+    if (vmSignal !== undefined) return { t: "HostAbortSignal", s: this.ref(vmSignal) }
     if (object instanceof Error) return this.error(object)
     if (object instanceof Interruption) return { t: "Interruption" }
     if (object instanceof URL) {
@@ -944,7 +993,9 @@ class Encoder {
       this.writeKey(fields, fields.length, key)
       this.writeValue(fields, fields.length, (error as unknown as { [key: string]: unknown })[key])
     }
-    return { t: "Error", c: name, m: error.message, e: fields }
+    return name === "DOMException"
+      ? { t: "Error", c: name, m: error.message, n: error.name, e: fields }
+      : { t: "Error", c: name, m: error.message, e: fields }
   }
 }
 
@@ -981,6 +1032,78 @@ const invalid = (message: string): never => {
 /** A host typed array's or DataView's record type. */
 const isView = (type: string): type is TypedArrayKind | "DataView" =>
   type === "DataView" || (typedArrayNames as ReadonlyArray<string>).includes(type)
+
+function checkAbortSignal(value: {
+  aborted: unknown
+  onabort: unknown
+  listeners: unknown
+  nextListenerId: unknown
+  sources: unknown
+  dependents: unknown
+  removals: unknown
+  timeoutAt: unknown
+  readyTurn: unknown
+  cellTag: unknown
+  watched: unknown
+}): void {
+  if (typeof value.aborted !== "boolean" || typeof value.watched !== "boolean") {
+    invalid("an AbortSignal has an invalid flag.")
+  }
+  if (value.onabort !== null && !(value.onabort instanceof Callable)) {
+    invalid("an AbortSignal's onabort is not callable.")
+  }
+  if (!Number.isSafeInteger(value.nextListenerId) || (value.nextListenerId as number) < 0) {
+    invalid("an AbortSignal has an invalid listener counter.")
+  }
+  if (!Number.isSafeInteger(value.readyTurn) || (value.readyTurn as number) < 0) {
+    invalid("an AbortSignal has an invalid turn counter.")
+  }
+  if (value.timeoutAt !== undefined && (typeof value.timeoutAt !== "number" || !Number.isFinite(value.timeoutAt))) {
+    invalid("an AbortSignal has an invalid timeout deadline.")
+  }
+  if (value.cellTag !== undefined && (!Number.isSafeInteger(value.cellTag) || (value.cellTag as number) < 0)) {
+    invalid("an AbortSignal has an invalid cell tag.")
+  }
+  if (
+    !Array.isArray(value.sources) ||
+    value.sources.some((item) => !(item instanceof AbortSignalObj)) ||
+    !Array.isArray(value.dependents) ||
+    value.dependents.some((item) => !(item instanceof AbortSignalObj))
+  ) {
+    invalid("an AbortSignal links to a non-AbortSignal.")
+  }
+  const isObj = (entry: unknown): entry is { readonly [key: string]: unknown } =>
+    typeof entry === "object" && entry !== null && !Array.isArray(entry)
+  if (
+    !Array.isArray(value.listeners) ||
+    value.listeners.some(
+      (entry) =>
+        !isObj(entry) ||
+        !Number.isSafeInteger(entry.id) ||
+        (entry.id as number) < 0 ||
+        !(entry.listener instanceof Obj) ||
+        typeof entry.once !== "boolean" ||
+        typeof entry.capture !== "boolean" ||
+        typeof entry.onabort !== "boolean" ||
+        typeof entry.removed !== "boolean" ||
+        (entry.signal !== undefined && !(entry.signal instanceof AbortSignalObj)),
+    )
+  ) {
+    invalid("an AbortSignal has a malformed listener.")
+  }
+  if (
+    !Array.isArray(value.removals) ||
+    value.removals.some(
+      (entry) =>
+        !isObj(entry) ||
+        !(entry.signal instanceof AbortSignalObj) ||
+        !Number.isSafeInteger(entry.id) ||
+        (entry.id as number) < 0,
+    )
+  ) {
+    invalid("an AbortSignal has a malformed removal.")
+  }
+}
 
 // A typed array's host array is of its kind (a Uint8Array exactly for Bytes), and its buffer, if it has one yet, holds it.
 function checkTypedArray(value: { array: unknown; buffer: unknown; tag: unknown }): void {
@@ -1034,6 +1157,7 @@ class Decoder {
   private readonly resets: Array<() => void> = []
   // Functions inside values host functions returned, wrapped again once every record is filled in.
   private readonly hostFunctions: Array<readonly [Native, { readonly [field: string]: unknown }]> = []
+  private readonly hostSignals: Array<AbortSignalObj> = []
   // Those values, given back once each by their owner's `snapshot.decode`, by `HostValue` record.
   private readonly hostValues = new Map<number, object>()
   private readonly specs: { readonly byCtor: Map<Function, ClassSpec>; readonly byName: Map<string, ClassSpec> }
@@ -1115,6 +1239,9 @@ class Decoder {
         const name = text(record.c, "an error class")
         const ctor = errorClasses.get(name) ?? invalid(`unknown error class ${name}.`)
         const message = text(record.m, "an error message")
+        if (name === "DOMException" && typeof DOMException !== "undefined") {
+          return new DOMException(message, record.n === undefined ? "Error" : text(record.n, "an error name"))
+        }
         const made = Object.create(ctor.prototype) as Error
         Object.defineProperty(made, "message", {
           value: message,
@@ -1123,6 +1250,14 @@ class Decoder {
           enumerable: false,
         })
         return made
+      }
+      case "HostAbortSignal": {
+        const hosts = this.env.hosts ?? invalid("an AbortSignal is saved, and this runtime has no host globals.")
+        const signalFor = hosts.signalFor ?? invalid("this runtime cannot restore a host AbortSignal.")
+        const signal = this.value(record.s)
+        if (!(signal instanceof AbortSignalObj)) return invalid(`record ${id} names no AbortSignal.`)
+        this.hostSignals.push(signal)
+        return signalFor(signal)
       }
       case "Date": {
         const time = this.value(record.v)
@@ -1254,6 +1389,7 @@ class Decoder {
         this.fillClass(target, record, hostFunction, false)
         this.hostFunctions.push([target as unknown as Native, record])
         return
+      case "HostAbortSignal":
       case "HostValue":
       case "Interruption":
       case "Date":
@@ -1294,6 +1430,10 @@ class Decoder {
   finish(): void {
     for (const reset of this.resets) reset()
     this.checkMemory()
+    if (this.hostSignals.length > 0) {
+      const sync = this.env.hosts?.syncSignal
+      for (const signal of this.hostSignals) sync?.(signal)
+    }
     if (this.hostFunctions.length === 0) return
     const hosts =
       this.env.hosts ?? invalid("a function a host function returned is saved, and this runtime has no host globals.")

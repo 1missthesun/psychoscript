@@ -1339,7 +1339,7 @@ priv fn prom_compact_jobs(mut vm: Vm) {
     let kept: Vec<Job> = []
     let i: u64 = vm.jobs_head
     while i < vm.jobs.len() {
-        kept.push(vm.jobs[i].clone())
+        kept.push(vm.jobs[i])
         i += 1u64
     }
     vm.jobs = kept

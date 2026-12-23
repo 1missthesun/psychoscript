@@ -1,6 +1,6 @@
 import type { Interruption } from "./runtime/signals.js"
 import { staticNames, unchanged } from "./runtime/intrinsic-names.js"
-import { Arr, ClassInfo, Fn, Native, Obj } from "./runtime/objects.js"
+import { AbortSignalObj, Arr, ClassInfo, Fn, Native, Obj } from "./runtime/objects.js"
 import { nodeId, type Source } from "./runtime/source.js"
 import { type ClassSpec, codecShape, decode, encode, type Json, SnapshotError, walkGraph } from "./snapshot/codec.js"
 import { FORMAT, type Header, hash, hostsId, type Snapshot, validate } from "./snapshot/snapshot.js"
@@ -100,7 +100,20 @@ const vmSpecs = (): ReadonlyArray<ClassSpec> =>
       name: "Vm",
       ctor: Vm,
       anchor: "vm",
-      fields: ["frames", "templates", "scheduler", "hosts", "depth", "sliced", "outcome", "activeTag", "cellOutcomes"],
+      fields: [
+        "frames",
+        "templates",
+        "scheduler",
+        "hosts",
+        "timers",
+        "timerNow",
+        "turn",
+        "depth",
+        "sliced",
+        "outcome",
+        "activeTag",
+        "cellOutcomes",
+      ],
       skip: ["ctx", "pool", "sourceCodes", "intrinsics", "fuel", "sliceStart", "tripEvery", "redo", "valueDepth", "markFunctions", "globalObject", "globalCell", "sessionCells", "unloadedCount", "fault", "onTagChange", "cellTdzOwner", "currentCell"],
       reset: restoreStack,
     },
@@ -108,7 +121,7 @@ const vmSpecs = (): ReadonlyArray<ClassSpec> =>
       name: "VmScheduler",
       ctor: VmScheduler,
       anchor: "scheduler",
-      fields: ["intrinsicThen", "parked", "queue", "head", "pending", "nextID", "unhandled", "unhandledTags"],
+      fields: ["intrinsicThen", "parked", "queue", "head", "pending", "nextID", "unhandled", "unhandledTags", "reported"],
       skip: ["vm"],
     },
     {
@@ -475,7 +488,9 @@ export const restoreVm = (vm: Vm, saved: unknown, options: RestoreOptions): Snap
         vm.hosts.queued.length > 0 ||
         vm.hosts.inbox.length > 0 ||
         vm.hosts.blocked !== undefined ||
-        vm.hosts.input !== undefined
+        vm.hosts.input !== undefined ||
+        vm.timers.length > 0 ||
+        vm.scheduler.reported.length > 0
       ) {
         invalid("session snapshot is not idle.")
       }
@@ -1280,6 +1295,14 @@ function restoreFrame(frame: Frame): void {
 
 // The job stack, checked: frames only, the program's frame only at the bottom, and a caller under every `CALLER` one.
 function restoreStack(vm: Vm): void {
+  const timers = vm.timers as unknown
+  if (!Array.isArray(timers) || timers.some((signal) => !(signal instanceof AbortSignalObj))) {
+    invalid("the timer list is not AbortSignals.")
+  }
+  if (typeof vm.timerNow !== "number" || !Number.isFinite(vm.timerNow) || vm.timerNow < 0) {
+    invalid("the timer clock is invalid.")
+  }
+  if (!Number.isSafeInteger(vm.turn) || vm.turn < 0) invalid("the macrotask turn counter is invalid.")
   const frames = vm.frames as unknown
   if (!Array.isArray(frames) || frames.some((frame) => !(frame instanceof Frame)))
     invalid("the job stack is not frames.")

@@ -707,6 +707,66 @@ export class Position implements TableCursor {
 }
 
 /** A built-in iterator: a live cursor over a host collection or an iterator helper, yielding program values. */
+/** A listener registered on an `AbortSignal` (via `addEventListener` or `onabort`). */
+export type AbortListener = {
+  readonly id: number
+  listener: Callable | Obj
+  readonly once: boolean
+  readonly capture: boolean
+  readonly onabort: boolean
+  removed: boolean
+  readonly signal?: AbortSignalObj
+}
+
+/** A listener on another `AbortSignal` to remove when the owning signal aborts (`{ signal }` option). */
+export type AbortRemoval = {
+  readonly signal: AbortSignalObj
+  readonly id: number
+}
+
+/** A program `AbortSignal`; crosses to host functions as a linked host `AbortSignal`. */
+export class AbortSignalObj extends Opaque {
+  override readonly tag = "AbortSignal"
+  aborted = false
+  reason: Value = undefined
+  onabort: Callable | null = null
+  listeners: Array<AbortListener> = []
+  nextListenerId = 0
+  /** Source signals for a composite signal made by `AbortSignal.any`; cleared once aborted. */
+  sources: Array<AbortSignalObj> = []
+  /** Composite signals watching this signal; cleared once aborted. */
+  dependents: Array<AbortSignalObj> = []
+  /** Listeners registered elsewhere with `{ signal: this }`; cleared once aborted. */
+  removals: Array<AbortRemoval> = []
+  /** Wall-clock millisecond deadline for `AbortSignal.timeout`, or undefined. */
+  timeoutAt: number | undefined = undefined
+  /** Earliest `Vm.turn` at which `timeoutAt` may fire, so `AbortSignal.timeout(0)` never aborts synchronously. */
+  readyTurn = 0
+  /** Owning session cell tag for concurrent cells; undefined for single-run programs. */
+  cellTag: number | undefined = undefined
+  /** Whether this signal is currently listed in `Vm.timers`. */
+  watched = false
+  override inspect(item?: (value: Value) => string) {
+    return this.aborted
+      ? `AbortSignal { aborted: true, reason: ${item === undefined ? String(this.reason) : item(this.reason)} }`
+      : "AbortSignal { aborted: false }"
+  }
+}
+
+/** A program `AbortController`, owning one `AbortSignalObj`. */
+export class AbortControllerObj extends Opaque {
+  override readonly tag = "AbortController"
+  constructor(
+    proto: Obj,
+    readonly signal: AbortSignalObj,
+  ) {
+    super(proto)
+  }
+  override inspect(item?: (value: Value) => string) {
+    return `AbortController { signal: ${this.signal.inspect(item)} }`
+  }
+}
+
 export class IteratorObj extends Opaque {
   /** The `@@toStringTag` of what it walks: `[object Array Iterator]`, or `[object Iterator]` for a helper. */
   override readonly tag: string

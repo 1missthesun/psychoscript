@@ -1,4 +1,4 @@
-namespace ps.ffi
+namespace ps.host
 
 priv fn tstdp_eval(cfg: ps.StdConfig, code: str) -> ps.OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let rt: ps.Runtime = ps.rt_new()
@@ -19,7 +19,7 @@ priv fn tstdp_cfg_basic() -> ps.StdConfig {
 
 // ---------------------------------------------------------------------------
 test "std JS process.exec: clean env, secret reveal & redaction, seal-first JSON paths, non-zero exit, timeout" {
-    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.CAbiOs, ps.PsHostAbi, std.sys.Host } {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.StdSysOs, std.sys.Host } {
         let code: str = "
             const tok = env.get('TOKEN', { secret: true });
             const secWord = env.get('S_SECRET', { secret: true });

@@ -45,6 +45,9 @@ const builtins = [
   "URL",
   "URLSearchParams",
   "Headers",
+  "AbortSignal",
+  "AbortController",
+  "DOMException",
   "ArrayBuffer",
   "DataView",
   "Buffer",
@@ -132,6 +135,14 @@ export const createBuiltins = (): Builtins => {
     URL: plain(),
     URLSearchParams: plain(),
     Headers: plain(),
+    AbortSignal: plain(),
+    AbortController: plain(),
+    DOMException: (() => {
+      const proto = new Obj(error)
+      define(proto, "name", "DOMException", hidden)
+      define(proto, "message", "", hidden)
+      return proto
+    })(),
     ArrayBuffer: plain(),
     DataView: plain(),
     ...(Object.fromEntries(
