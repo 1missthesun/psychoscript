@@ -4479,9 +4479,19 @@ priv fn bi_typed_text_decoder_of(vm: Vm, s: Slot) -> Option<u32> {
     .Some(id.to_u32())
 }
 
-/// Whether a real encoding label is one this runtime decodes (only UTF-8 is supported).
-priv fn bi_typed_label_ok(s: str) -> bool {
-    s == "utf-8" || s == "utf8" || s == "unicode-1-1-utf-8" || s == "unicode11utf8" || s == "unicode20utf8" || s == "x-unicode20utf8"
+/// The decoder for a normalized WHATWG label: 0 UTF-8, 1 UTF-16LE, 2 UTF-16BE, 255 unsupported.
+priv fn bi_typed_label_code(s: str) -> u8 {
+    if s == "utf-8" || s == "utf8" || s == "unicode-1-1-utf-8" || s == "unicode11utf8" || s == "unicode20utf8" || s == "x-unicode20utf8" {
+        return 0u8
+    }
+    if s == "utf-16le" || s == "utf-16" || s == "ucs-2" || s == "iso-10646-ucs-2"
+        || s == "csunicode" || s == "unicode" || s == "unicodefeff" {
+        return 1u8
+    }
+    if s == "utf-16be" || s == "unicodefffe" {
+        return 2u8
+    }
+    255u8
 }
 
 /// `new TextDecoder(label, options)`.
@@ -4501,8 +4511,9 @@ priv fn bi_typed_td_construct(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slo
     while lo < hi && bi_typed_is_ascii_space(raw_label.byte(lo)) { lo += 1u64 }
     while hi > lo && bi_typed_is_ascii_space(raw_label.byte(hi - 1u64)) { hi -= 1u64 }
     let label: str = bi_web_lower_ascii(raw_label[lo..hi])
-    if !bi_typed_label_ok(label) {
-        let msg: str = "The \"${label}\" encoding is not supported; only UTF-8 is."
+    let code: u8 = bi_typed_label_code(label)
+    if code == 255u8 {
+        let msg: str = "The \"${label}\" encoding is not supported"
         vm_throw_range(mut vm, msg)
         return SLOT_UNDEF
     }
@@ -4516,7 +4527,7 @@ priv fn bi_typed_td_construct(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slo
         let iv: Option<Slot> = ops_get_prop(mut vm, args[1], ik, false)
         if iv is .Some(i2) { ignore_flag = ops_truthy(vm, i2) }
     }
-    let encoding: str = "utf-8"
+    let encoding: str = if code == 1u8 { "utf-16le" } else if code == 2u8 { "utf-16be" } else { "utf-8" }
     let id: u32 = heap_alloc_text_decoder(mut vm.heap, vm.protos.text_decoder_proto.to_i32(), encoding, fatal_flag, ignore_flag)
     val_obj(id)
 }
@@ -4528,7 +4539,8 @@ priv fn bi_typed_td_getter(mut vm: Vm, which: u32, this_val: Slot) -> Slot {
         let ti: u64 = vm.heap.objs[tid.to_u64()].payload.to_u64()
         if which == 1u32 { return val_bool(vm.heap.text_decoders[ti].fatal) }
         if which == 2u32 { return val_bool(vm.heap.text_decoders[ti].ignore_bom) }
-        return val_str(str_intern(mut vm.strs, "utf-8"))
+        let encoding: str = vm.heap.text_decoders[ti].encoding.clone()
+        return val_str(str_intern(mut vm.strs, encoding))
     }
     let aname: str = if which == 0u32 { "encoding" } else if which == 1u32 { "fatal" } else { "ignoreBOM" }
     let desc: str = ops_describe(vm, this_val)
@@ -4556,6 +4568,82 @@ priv fn bi_typed_input_bytes(vm: Vm, s: Slot) -> Option<Vec<u8>> {
         }
     }
     .None
+}
+
+/// Decode the complete UTF-16 units in `buf`, retaining an incomplete unit or pair for streaming.
+@overflow(wrap)
+priv fn bi_typed_td_utf16(mut vm: Vm, ti: u64, buf: Vec<u8>, start: u64, little: bool, stream: bool, fatal: bool) -> Slot {
+    let units: Vec<u16> = Vec.with_capacity<u16>((buf.len() - start) / 2u64 + 1u64)
+    let i: u64 = start
+    while i < buf.len() {
+        if i + 2u64 > buf.len() {
+            if stream {
+                let tail: Vec<u8> = []
+                tail.push(buf[i])
+                vm.heap.text_decoders[ti].pending = tail
+                break
+            }
+            if fatal {
+                vm_throw_type(mut vm, "TextDecoder.decode: the input is not valid UTF-16.")
+                return SLOT_UNDEF
+            }
+            units.push(0xfffdu16)
+            break
+        }
+        let a: u16 = buf[i].to_u16()
+        let b: u16 = buf[i + 1u64].to_u16()
+        let u: u16 = if little { a | (b << 8u16) } else { (a << 8u16) | b }
+        if u >= 0xd800u16 && u <= 0xdbffu16 {
+            if i + 4u64 > buf.len() {
+                if stream {
+                    let tail: Vec<u8> = []
+                    let k: u64 = i
+                    while k < buf.len() {
+                        tail.push(buf[k])
+                        k += 1u64
+                    }
+                    vm.heap.text_decoders[ti].pending = tail
+                    break
+                }
+                if fatal {
+                    vm_throw_type(mut vm, "TextDecoder.decode: the input is not valid UTF-16.")
+                    return SLOT_UNDEF
+                }
+                units.push(0xfffdu16)
+                i += 2u64
+                continue
+            }
+            let c: u16 = buf[i + 2u64].to_u16()
+            let d: u16 = buf[i + 3u64].to_u16()
+            let next: u16 = if little { c | (d << 8u16) } else { (c << 8u16) | d }
+            if next >= 0xdc00u16 && next <= 0xdfffu16 {
+                units.push(u)
+                units.push(next)
+                i += 4u64
+                continue
+            }
+            if fatal {
+                vm_throw_type(mut vm, "TextDecoder.decode: the input is not valid UTF-16.")
+                return SLOT_UNDEF
+            }
+            units.push(0xfffdu16)
+            i += 2u64
+            continue
+        }
+        if u >= 0xdc00u16 && u <= 0xdfffu16 {
+            if fatal {
+                vm_throw_type(mut vm, "TextDecoder.decode: the input is not valid UTF-16.")
+                return SLOT_UNDEF
+            }
+            units.push(0xfffdu16)
+            i += 2u64
+            continue
+        }
+        units.push(u)
+        i += 2u64
+    }
+    let sid: u32 = str_alloc_utf16(mut vm.strs, move units)
+    val_str(sid)
 }
 
 /// `TextDecoder.prototype.decode(input, options)`.
@@ -4587,21 +4675,36 @@ priv fn bi_typed_td_decode(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot 
                 buf.push(bytes[i0])
                 i0 += 1u64
             }
+            let encoding: str = vm.heap.text_decoders[ti].encoding.clone()
             let seen: bool = vm.heap.text_decoders[ti].bom_seen
             let ignore_bom: bool = vm.heap.text_decoders[ti].ignore_bom
             let start: u64 = 0u64
             if !seen {
                 if !ignore_bom {
-                    if buf.len() >= 3u64 {
-                        if buf[0] == 0xefu8 && buf[1] == 0xbbu8 && buf[2] == 0xbfu8 { start = 3u64 }
-                    } else if stream {
-                        vm.heap.text_decoders[ti].pending = buf
-                        return val_str(ATOM_EMPTY)
+                    if encoding == "utf-8" {
+                        if buf.len() >= 3u64 {
+                            if buf[0] == 0xefu8 && buf[1] == 0xbbu8 && buf[2] == 0xbfu8 { start = 3u64 }
+                        } else if stream {
+                            vm.heap.text_decoders[ti].pending = buf
+                            return val_str(ATOM_EMPTY)
+                        }
+                    } else {
+                        if buf.len() >= 2u64 {
+                            let little_bom: bool = encoding == "utf-16le" && buf[0] == 0xffu8 && buf[1] == 0xfeu8
+                            let big_bom: bool = encoding == "utf-16be" && buf[0] == 0xfeu8 && buf[1] == 0xffu8
+                            if little_bom || big_bom { start = 2u64 }
+                        } else if stream {
+                            vm.heap.text_decoders[ti].pending = buf
+                            return val_str(ATOM_EMPTY)
+                        }
                     }
                 }
                 vm.heap.text_decoders[ti].bom_seen = true
             }
             let fatal: bool = vm.heap.text_decoders[ti].fatal
+            if encoding != "utf-8" {
+                return bi_typed_td_utf16(mut vm, ti, buf, start, encoding == "utf-16le", stream, fatal)
+            }
             // ASCII needs no decoder: one vector scan over the remaining bytes, then each byte is
             // its own code unit. A truncated sequence is impossible in ASCII, so `stream` is moot.
             if std.bytes.is_ascii(buf.items.slice_u8(start, buf.len())) {

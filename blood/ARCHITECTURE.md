@@ -8,12 +8,12 @@ The `blood/` workspace is split along real capability and FFI boundaries. Use `b
 | --- | --- | --- | --- | --- | --- |
 | `psychoscript` | `psychoscript/` | `ps` | `[]` (`test_caps: [.Clock]`) | none | Pure-Blood VM, compiler, parser, GC, snapshots, `ps.run_pure*`, `ps.compile_*`, `ps.OsAbi`, `ps.NoOs`, and internal `ps.abi_*` helpers (`Runtime` stays opaque). |
 | `psychoscript.host` | `psychoscript/host/` | `ps.host` | `[.Fs, .Env, .Random, .Process, .Net]` | none | Pure-Blood `std.sys.*` OS leaves, `ps.StdSysOs`, and `ps.run*` entry points. |
-| `psychoscript.ffi` | `psychoscript/ffi/` | `ps.ffi` | `[.Fs, .Env, .Random, .Net, .Process, .Clock]` | `ps_*` (`c/host_trampoline.c`, Linux/macOS) | C11 shared library (`ps_*`), `ps.PsHostAbi`, and `ps.CAbiOs`. |
+| `psychoscript.ffi` | `psychoscript/ffi/` | `ps.ffi` | `[.Fs, .Env, .Random, .Net, .Process, .Clock]` | `ps_*` (`c/host_trampoline.c`, Linux/macOS/Windows) | C11 shared library (`ps_*`), `ps.PsHostAbi`, and `ps.CAbiOs`. |
 | `psychoscript-cli` | `psychoscript-cli/` | `ps_cli` | `[.Fs, .Env, .Stdio, .Clock, .Random, .Net, .Process]` | none | Native CLI (`ps_cli.main`) wired to `ps.StdSysOs`. |
 
 Internal splits inside `psychoscript/src/` are plain subfolders sharing the flat `namespace ps` (no nested `package.blood` for internal organization).
 
-## Blood `0.0.19` Conventions
+## Blood `0.0.23` Conventions
 
 1. **Zero `unsafe`**, **zero `.copy()`** (use `.clone()` for heap owners; use `@derive(Copy)` for bitwise-copy value types), and **zero `let mut`** (locals are mutable by default until borrowed).
 2. **Explicit visibility (pre-Option 1B):** write `pub` on exported items and exported `pub struct` fields, and `priv` on hidden items and fields. Do not leave new internal helpers bare. `priv` top-level functions are visible across sibling files in the same package/namespace (each qualified name is unique per package), whereas a `priv` companion method (`priv fn Type.helper`) is visible only in its declaring file.
@@ -86,7 +86,7 @@ Compiled bytecode never crosses the wire. The payload stores source text, module
 
 ## C11 ABI (`psychoscript/ffi/src/abi.blood` -> `psychoscript_blood.h`)
 
-ABI version is `1` (`ps_abi_version`). Each runtime handle is a `std.hot` shared box around the opaque `ps.Runtime`, claimed exclusively for the duration of a call. `psychoscript/ffi/c/host_trampoline.c` (260 lines, standard C11 headers only) contains only the 6 indirect callback trampolines, the 3 thread-local `>64 KiB` reply helpers, and the 11 `PS_GUARD` wrappers translating Blood's public `--cdylib` trap API (`blood_cdylib_last_trap()` / `blood_last_trap_msg()`) to `PS_ERR_TRAP` (`-6`). Negative status codes:
+ABI version is `1` (`ps_abi_version`). Each runtime handle is a `std.hot` shared box around the opaque `ps.Runtime`, claimed exclusively for the duration of a call. `psychoscript/ffi/c/host_trampoline.c` (282 lines, standard C11 headers only) contains only the 6 indirect callback trampolines, the 3 thread-local `>64 KiB` reply helpers, and the 11 `PS_GUARD` wrappers translating Blood's public `--cdylib` trap API (`blood_cdylib_last_trap()` / `blood_last_trap_msg()`) to `PS_ERR_TRAP` (`-6`). Negative status codes:
 
 - `-1` (`PS_ERR_HANDLE`): invalid, zero, or closed handle.
 - `-2` (`PS_ERR_BUSY`): handle is currently borrowed on another thread.

@@ -38,3 +38,119 @@ jobs:
           bun conformance/generate.ts && bun conformance/host.ts && bun conformance/boundary.ts && bun conformance/streaming.ts
           git diff --exit-code -- conformance
           test -z "$(git status --porcelain -- conformance)"
+
+  blood-windows:
+    name: Blood (Windows x64)
+    runs-on: windows-2025
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      BLOOD_RELEASE_REPO: anomalyco/blood
+      BLOOD_VERSION: "0.0.23"
+      BLOOD_SHA256_WINDOWS_X86_64: "5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc"
+      BLOOD_TOOLCHAIN: local
+      SOURCE_DATE_EPOCH: "1700000000"
+    steps:
+      - name: Configure Git LF line endings
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install Blood toolchain and locate LLVM
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $llvmBin = 'C:\Program Files\LLVM\bin'
+          foreach ($tool in @('clang.exe', 'lld-link.exe')) {
+            $toolPath = Join-Path $llvmBin $tool
+            if (-not (Test-Path -LiteralPath $toolPath -PathType Leaf)) {
+              throw "Missing required LLVM tool: $toolPath"
+            }
+          }
+          $archive = "blood-$($env:BLOOD_VERSION)-windows-x86_64.zip"
+          $url = "https://github.com/$($env:BLOOD_RELEASE_REPO)/releases/download/v$($env:BLOOD_VERSION)/$archive"
+          $dir = Join-Path $env:RUNNER_TEMP 'blood'
+          $zipPath = Join-Path $env:RUNNER_TEMP $archive
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          curl.exe -fsSL --retry 3 --retry-delay 2 -o $zipPath $url
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to download $url (exit $LASTEXITCODE)"
+          }
+          $actual = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $env:BLOOD_SHA256_WINDOWS_X86_64) {
+            throw "SHA-256 mismatch for ${archive}: got $actual, expected $($env:BLOOD_SHA256_WINDOWS_X86_64)"
+          }
+          Expand-Archive -LiteralPath $zipPath -DestinationPath $dir -Force
+          Remove-Item -LiteralPath $zipPath -Force
+          $bloodBin = Join-Path $dir 'bin'
+          $cacheDir = Join-Path $env:RUNNER_TEMP 'blood-cache'
+          $storeDir = Join-Path $env:RUNNER_TEMP 'blood-store'
+          New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $bloodBin
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $llvmBin
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "BLOOD_CC=$(Join-Path $llvmBin 'clang.exe')"
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "BLOOD_CACHE_DIR=$cacheDir"
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "BLOOD_DB=$storeDir"
+          & (Join-Path $bloodBin 'blood.exe') --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & (Join-Path $llvmBin 'clang.exe') --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage dependencies and check Blood sources
+        working-directory: blood
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./psychoscript/deps.sh
+          blood load --stage-only .
+          blood check --all-errors psychoscript/src/ psychoscript/host/src/ psychoscript/ffi/src/ psychoscript-cli/src/
+          "$BLOOD_CC" -std=c23 -Wall -Wextra -Werror -fms-runtime-lib=dll -fsyntax-only psychoscript/ffi/c/host_trampoline.c
+
+      - name: Lint Blood sources
+        working-directory: blood
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $reportPath = Join-Path $env:RUNNER_TEMP 'blood-lint.json'
+          $raw = & blood lint --json psychoscript/src/ psychoscript/host/src/ psychoscript/ffi/src/ psychoscript-cli/src/
+          $lintExit = $LASTEXITCODE
+          $raw | Set-Content -LiteralPath $reportPath -Encoding utf8
+          $report = Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json
+          if ($null -eq $report.warnings) {
+            throw "Unexpected blood lint JSON output (exit $lintExit)"
+          }
+          Write-Host "blood lint: $($report.warnings) warnings, $($report.advice) advice"
+          if ($report.warnings -gt 0) {
+            $report.findings | Where-Object { $_.severity -eq 'warning' } | ConvertTo-Json -Depth 5
+          }
+          if ($lintExit -ne 0 -or $report.warnings -gt 0) {
+            exit 1
+          }
+
+      - name: Run Blood native unit tests
+        working-directory: blood
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood test --engine native psychoscript/src/ psychoscript/host/src/ psychoscript/ffi/src/
+
+      - name: Build DLL, CLI, and run C smoke and CLI checks
+        working-directory: blood
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./build.sh --smoke
+          "$BLOOD_CC" -std=c23 -Wall -Wextra -Werror -fms-runtime-lib=dll -fuse-ld=lld -Ibin \
+            examples/c_smoke.c bin/psychoscript_blood.lib \
+            -Wl,/NODEFAULTLIB:libcmt -Wl,/STACK:8388608 -lmsvcrt -lucrt -lvcruntime \
+            -o bin/c_smoke_c23.exe
+          ./bin/c_smoke_c23.exe
+          ./bin/psychoscript-blood.exe --eval "return 6 * 7;"
+          ./bin/psychoscript-blood.exe --fuzz 25 20261226

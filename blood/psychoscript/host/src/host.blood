@@ -44,7 +44,6 @@ priv fn os_store_u32_le(mut dst: [u8], off: u64, v: u32) {
 pub fn os_write_atomic_mode(p: str, data: [u8], mode: i32) -> i64 needs { std.sys.Fs } {
     if p.len() == 0u64 { return 2i64 }
     if std.text.find_byte_in(p, 0u64, p.len(), 0u8) < p.len() { return 22i64 }
-    os_mkdir_parents(p)
     let flavor: std.path.PathFlavor = std.path.host_flavor()
     if std.path.is_sep_in(flavor, p.byte(p.len() - 1u64)) {
         return 21i64
@@ -54,11 +53,14 @@ pub fn os_write_atomic_mode(p: str, data: [u8], mode: i32) -> i64 needs { std.sy
     } catch {
         std.NotFound { .. } => return 22i64,
     }
-    let dir: str = try {
+    let mk_err: i64 = os_mkdir_parents(p)
+    if mk_err != 0i64 { return mk_err }
+    let dir_raw: str = try {
         std.path.parent_in(flavor, p)?
     } catch {
         std.NotFound { .. } => ".",
     }
+    let dir: str = if dir_raw.len() == 0u64 { "." } else { dir_raw }
     let seed: (i32, u64) = std.sys.Fs.temp_seed(leaf)
     for attempt: u64 in 0..64u64 {
         let tmp: str = std.os.temp_name(dir, leaf, seed.0, std.u64.wrapping_add(seed.1, attempt))
@@ -117,21 +119,22 @@ pub fn os_write_atomic_mode(p: str, data: [u8], mode: i32) -> i64 needs { std.sy
     17i64
 }
 
-priv fn os_mkdir_parents(path: str) needs { std.sys.Fs } {
-    let bs: [u8] = path
-    let last_slash: i64 = -1i64
-    for i in 0..bs.len() {
-        if bs[i] == 47u8 { last_slash = i.to_i64() }
+priv fn os_mkdir_parents(path: str) -> i64 needs { std.sys.Fs } {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let parent: str = try {
+        std.path.parent_in(flavor, path)?
+    } catch {
+        std.NotFound { .. } => return 0i64,
     }
-    if last_slash <= 0i64 { return }
-    let lim: u64 = last_slash.to_u64()
-    for i in 1u64..(lim + 1u64) {
-        if i == lim || bs[i] == 47u8 {
-            let dir: str = std.text.from_utf8_lossy(bs[0u64..i])
-            if dir.len() > 0u64 {
-                let _: Result<bool, std.sys.IoError> = try { std.sys.Fs.create_dir(dir)?; .Ok(true) } catch { e => .Err(e) }
-            }
-        }
+    if parent.len() == 0u64 || parent == "." || std.path.is_root_in(flavor, parent) {
+        return 0i64
+    }
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+        0i64
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.Exists, .. } => 0i64,
+        e => os_io_errno(e),
     }
 }
 
@@ -141,13 +144,18 @@ priv fn os_rm_recursive(path: str) -> i64 needs { std.sys.Fs } {
         e => return -(1000i64 + os_io_errno(e)),
     }
     let st: std.sys.Stat = match st_opt { .Some(s) => s, .None => return 0i64 }
+    if std.os.target() is .Windows {
+        try { std.sys.Fs.remove_tree(path)? } catch { e => return -(1000i64 + os_io_errno(e)) }
+        return 1i64
+    }
     if st.kind is std.sys.FileKind.Dir {
         let entries_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try { .Ok(std.sys.Fs.list(path)?) } catch { e => .Err(e) }
         match entries_res {
             .Err(e) => return -(1000i64 + os_io_errno(e)),
             .Ok(entries) => {
+                let flavor: std.path.PathFlavor = std.path.host_flavor()
                 for i in 0..entries.len() {
-                    let child: str = "${path}/${entries[i].name}"
+                    let child: str = std.path.join_in(flavor, path, entries[i].name)
                     let r: i64 = os_rm_recursive(child)
                     if r < 0i64 { return r }
                 }

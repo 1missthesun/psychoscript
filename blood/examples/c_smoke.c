@@ -24,17 +24,65 @@
  * Exits 0 when every check passes, 1 otherwise.
  */
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <process.h>
+#else
 #define _POSIX_C_SOURCE 200809L
+#include <pthread.h>
+#endif
 
 #include "psychoscript_blood.h"
 
 #include <inttypes.h>
-#include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef _WIN32
+typedef HANDLE ps_thread_t;
+struct ps_thread_start {
+    void *(*fn)(void *);
+    void *arg;
+};
+static unsigned __stdcall ps_thread_entry(void *raw) {
+    struct ps_thread_start *st = (struct ps_thread_start *)raw;
+    void *(*fn)(void *) = st->fn;
+    void *arg = st->arg;
+    free(st);
+    (void)fn(arg);
+    return 0u;
+}
+static int ps_thread_create(ps_thread_t *out, void *(*fn)(void *), void *arg) {
+    struct ps_thread_start *st = (struct ps_thread_start *)malloc(sizeof(*st));
+    if (!st) return -1;
+    st->fn = fn;
+    st->arg = arg;
+    uintptr_t h = _beginthreadex(NULL, 0u, ps_thread_entry, st, 0u, NULL);
+    if (h == 0u) {
+        free(st);
+        return -1;
+    }
+    *out = (HANDLE)h;
+    return 0;
+}
+static int ps_thread_join(ps_thread_t th) {
+    DWORD rc = WaitForSingleObject(th, INFINITE);
+    BOOL closed = CloseHandle(th);
+    return (rc == WAIT_OBJECT_0 && closed) ? 0 : -1;
+}
+#else
+typedef pthread_t ps_thread_t;
+static int ps_thread_create(ps_thread_t *out, void *(*fn)(void *), void *arg) {
+    return pthread_create(out, NULL, fn, arg);
+}
+static int ps_thread_join(ps_thread_t th) {
+    return pthread_join(th, NULL);
+}
+#endif
 
 /* Large enough for every envelope this test produces. */
 #define OUT_CAP ((size_t)1u << 20)
@@ -1158,7 +1206,7 @@ static void *thread_main(void *opaque) {
 
 static void test_8_threads(void) {
     int before = g_failures;
-    pthread_t threads[THREAD_COUNT];
+    ps_thread_t threads[THREAD_COUNT];
     struct thread_arg args[THREAD_COUNT];
     int created[THREAD_COUNT];
     int failures = 0;
@@ -1173,7 +1221,7 @@ static void test_8_threads(void) {
     }
 
     for (i = 0; i < THREAD_COUNT; i++) {
-        int rc = pthread_create(&threads[i], NULL, thread_main, &args[i]);
+        int rc = ps_thread_create(&threads[i], thread_main, &args[i]);
         if (rc != 0) {
             failf("pthread_create(%d) failed: %d", i, rc);
             args[i].failures = 1;
@@ -1184,7 +1232,7 @@ static void test_8_threads(void) {
 
     for (i = 0; i < THREAD_COUNT; i++) {
         if (created[i]) {
-            int rc = pthread_join(threads[i], NULL);
+            int rc = ps_thread_join(threads[i]);
             if (rc != 0) {
                 failf("pthread_join(%d) failed: %d", i, rc);
                 args[i].failures = 1;
@@ -1417,7 +1465,7 @@ static void test_9_abi_safety(void) {
 
     /* Four threads, each with its own session and its own snapshot bytes. */
     {
-        pthread_t threads[THREAD_COUNT];
+        ps_thread_t threads[THREAD_COUNT];
         struct abi_thread_arg args[THREAD_COUNT];
         int created[THREAD_COUNT];
         int failures = 0;
@@ -1429,7 +1477,7 @@ static void test_9_abi_safety(void) {
         }
 
         for (i = 0; i < THREAD_COUNT; i++) {
-            int rc = pthread_create(&threads[i], NULL, abi_thread_main, &args[i]);
+            int rc = ps_thread_create(&threads[i], abi_thread_main, &args[i]);
             if (rc != 0) {
                 failf("pthread_create(%d) failed: %d", i, rc);
                 args[i].failures = 1;
@@ -1440,7 +1488,7 @@ static void test_9_abi_safety(void) {
 
         for (i = 0; i < THREAD_COUNT; i++) {
             if (created[i]) {
-                int rc = pthread_join(threads[i], NULL);
+                int rc = ps_thread_join(threads[i]);
                 if (rc != 0) {
                     failf("pthread_join(%d) failed: %d", i, rc);
                     args[i].failures = 1;
@@ -1520,16 +1568,21 @@ static void test_10_trap_isolation(void) {
     ps_runtime_free(rt);
 
     /* 4 POSIX threads concurrently triggering and recovering from traps! */
-    pthread_t th[4];
+    ps_thread_t th[4];
     trap_thread_arg_t ta[4];
+    int tc[4] = {0, 0, 0, 0};
     for (int i = 0; i < 4; i++) {
         ta[i].id = i;
         ta[i].failures = 0;
-        pthread_create(&th[i], NULL, trap_thread_main, &ta[i]);
+        if (ps_thread_create(&th[i], trap_thread_main, &ta[i]) == 0) {
+            tc[i] = 1;
+        } else {
+            ta[i].failures = 1;
+        }
     }
     int tf = 0;
     for (int i = 0; i < 4; i++) {
-        pthread_join(th[i], NULL);
+        if (tc[i] && ps_thread_join(th[i]) != 0) ta[i].failures++;
         tf += ta[i].failures;
     }
     check(tf == 0, "4 concurrent threads caught traps and recovered cleanly");
@@ -1648,7 +1701,11 @@ static void test_12_c_std(void) {
         "const pub = new Uint8Array(32);"
         "for (let i = 0; i < 32; i++) pub[i] = parseInt(hex.slice(i*2, i*2+2), 16);"
         "const box = await crypto.sealedBox(pub, t);"
+#ifdef _WIN32
+        "const ex = await process.exec(['cmd.exe', '/d', '/s', '/c', '(<nul set /p =%T%) & exit /b 0'], { env: { T: t } });"
+#else
         "const ex = await process.exec(['/bin/sh', '-c', 'printf %s \"$T\"'], { env: { T: t } });"
+#endif
         "let ssrf = ''; try { await fetch('http://127.0.0.1:9999/'); } catch (e) { ssrf = e.message; }"
         "return { h: t.startsWith('__secret_'), blen: box.length, out: ex.stdout, ssrf: ssrf.includes('private or reserved') };";
     uint8_t out[4096];

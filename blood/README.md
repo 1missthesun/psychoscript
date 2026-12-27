@@ -6,9 +6,9 @@ See [`ARCHITECTURE.md`](./ARCHITECTURE.md) for the design, workspace package spl
 
 ## Prerequisites
 
-- **Blood compiler**: `blood 0.0.19` (self-hosted) in `PATH` with its bundled `std-store`.
-- **Blood `regex` dependency**: a sibling `blood` checkout (or set `BLOOD_REPO`) containing the `v0.0.19` commit pinned in [`psychoscript/deps.sh`](./psychoscript/deps.sh). Otherwise the script fetches tag `v0.0.19` anonymously from `https://github.com/anomalyco/blood.git` and verifies its commit SHA. The script replaces the ignored `pkg/regex` (and its `test_deps` sibling `pkg/verify`) directories with the unmodified packages. No checkout is needed at runtime.
-- **C11 compiler** (for the C smoke test): `cc` / `clang` / `gcc` with POSIX threads.
+- **Blood compiler**: `blood 0.0.23` (self-hosted) in `PATH` with its bundled `std-store` (Linux, macOS, and Windows x64).
+- **Blood `regex` dependency**: a sibling `blood` checkout (or set `BLOOD_REPO`) containing the `v0.0.23` commit pinned in [`psychoscript/deps.sh`](./psychoscript/deps.sh). Otherwise the script fetches tag `v0.0.23` anonymously from `https://github.com/anomalyco/blood.git` and verifies its commit SHA. The script replaces the ignored `pkg/regex` (and its `test_deps` sibling `pkg/verify`) directories with the unmodified packages. No checkout is needed at runtime.
+- **C11 compiler** (for the C smoke test): `cc` / `clang` / `gcc` with POSIX threads on Linux/macOS; LLVM `clang` + `lld-link` with MSVC C++ Build Tools and the Windows SDK on Windows x64 (set `BLOOD_CC` to `clang.exe`, and run `./build.sh` from Git Bash).
 - **Rust toolchain** (optional, for the FFI embedder): Rust `1.99.1` (`cargo`, matching `crates/psychoscript-blood/Cargo.toml`).
 
 ## Build
@@ -21,9 +21,9 @@ From `blood/`:
 
 This fetches `pkg/regex` (plus its `test_deps` sibling `pkg/verify`), stages the Blood workspace (`blood load --stage-only .`), and builds:
 
-- `bin/libpsychoscript_blood.{dylib,so}` — C11 shared library exporting the 34 public `ps_*` ABI entry points (plus 11 internal `ps__inner_*` trap-guard wrappers)
-- `bin/psychoscript_blood.h` — generated C11 header
-- `bin/psychoscript-blood` — native Blood CLI (`--eval`, `--file`, `--bench`, `--bench-compiled`, `--fuzz`, `--bench-plan-cache`, `--bench-label-plan`)
+- `bin/libpsychoscript_blood.{dylib,so}` (macOS/Linux) or `bin/psychoscript_blood.{dll,lib}` (Windows x64): C11 shared library exporting the 34 public `ps_*` ABI entry points (plus 11 internal `ps__inner_*` trap-guard wrappers)
+- `bin/psychoscript_blood.h`: generated C11 header
+- `bin/psychoscript-blood` (`bin/psychoscript-blood.exe` on Windows): native Blood CLI (`--eval`, `--file`, `--bench`, `--bench-compiled`, `--fuzz`, `--bench-plan-cache`, `--bench-label-plan`)
 
 On macOS, `blood build` ad-hoc signs both the executable and `--cdylib` outputs directly during linking.
 

@@ -20,7 +20,38 @@ priv fn tstdp_cfg_basic() -> ps.StdConfig {
 // ---------------------------------------------------------------------------
 test "std JS process.exec: clean env, secret reveal & redaction, seal-first JSON paths, non-zero exit, timeout" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.StdSysOs, std.sys.Host } {
-        let code: str = "
+        let code: str = if std.os.target() is .Windows {
+            "
+            const tok = env.get('TOKEN', { secret: true });
+            const secWord = env.get('S_SECRET', { secret: true });
+            // 1. Secret reaches child via env/stdin, gets redacted in stdout!
+            const r1 = await process.exec(['cmd.exe', '/d', '/v:on', '/s', '/c', 'set /p L=&(<nul set /p =!MY_TOK!^|!L!)&exit /b 0'], {
+                env: { MY_TOK: tok },
+                stdin: tok,
+            });
+            // 2. Seal-first JSON paths: sealed field stays handle, unsealed field redacted, handle never mangled by 'secret'!
+            const r2 = await process.exec(['cmd.exe', '/d', '/v:on', '/s', '/c', 'echo {!Q!SessionToken!Q!:!Q!!T!!Q!,!Q!Leak!Q!:!Q!!T!!Q!,!Q!Word!Q!:!Q!!W!!Q!}'], {
+                env: { T: tok, W: secWord, Q: '\"' },
+                seal: ['$$.SessionToken'],
+            });
+            const p2 = JSON.parse(r2.stdout);
+            // 3. Non-zero exit code is NOT an error
+            const r3 = await process.exec(['cmd.exe', '/d', '/c', 'exit 3']);
+            // 4. Timeout kills child and throws TimeoutError
+            let timeoutName = '';
+            try { await process.exec(['ping.exe', '-n', '10', '127.0.0.1'], { timeoutMs: 80 }); } catch (e) { timeoutName = e.name; }
+            return {
+                r1Code: r1.code,
+                r1Out: r1.stdout,
+                r2TokHandle: p2.SessionToken.startsWith('__secret_'),
+                r2Leak: p2.Leak,
+                r2Word: p2.Word,
+                r3Code: r3.code,
+                timeoutName,
+            };
+            "
+        } else {
+            "
             const tok = env.get('TOKEN', { secret: true });
             const secWord = env.get('S_SECRET', { secret: true });
             // 1. Secret reaches child via env/stdin, gets redacted in stdout!
@@ -50,6 +81,7 @@ test "std JS process.exec: clean env, secret reveal & redaction, seal-first JSON
                 timeoutName,
             };
         "
+        }
         let out: ps.OutcomeData = tstdp_eval(tstdp_cfg_basic(), code)
         assert out.ok
         assert out.value_json.contains("\"r1Code\":0")

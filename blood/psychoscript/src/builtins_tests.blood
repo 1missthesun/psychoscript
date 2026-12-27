@@ -434,6 +434,50 @@ test "builtins: uint8 base64 hex buffer and text codecs" {
     }
 }
 
+test "builtins: text decoder utf16 labels and accessors" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = rt_new()
+        assert tbi_text(mut rt, "['utf-16le','utf-16','ucs-2','iso-10646-ucs-2','csunicode','unicode','unicodefeff'].map(s=>new TextDecoder(s).encoding).join(',')") == "utf-16le,utf-16le,utf-16le,utf-16le,utf-16le,utf-16le,utf-16le"
+        assert tbi_text(mut rt, "['utf-16be','unicodefffe'].map(s=>new TextDecoder(s).encoding).join(',')") == "utf-16be,utf-16be"
+        assert tbi_text(mut rt, "new TextDecoder(String.fromCharCode(9,10,12,13,32)+'UTF-16'+String.fromCharCode(32)).encoding") == "utf-16le"
+        assert tbi_text(mut rt, "(()=>{const d=new TextDecoder('utf-16be',{fatal:true,ignoreBOM:true}); return d.encoding+'|'+d.fatal+'|'+d.ignoreBOM})()") == "utf-16be|true|true"
+        assert tbi_text(mut rt, "(()=>{try{new TextDecoder('utf16le');return false}catch(e){return e instanceof RangeError}})()") == "true"
+        assert tbi_text(mut rt, "(()=>{try{new TextDecoder('latin1');return false}catch(e){return e instanceof RangeError}})()") == "true"
+    }
+}
+
+test "builtins: text decoder utf16 content BOM and views" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = rt_new()
+        assert tbi_text(mut rt, "(()=>{const want=String.fromCharCode(65,233,0,0x4f60,0x597d,0x2325,0x21e7,0x2318,75)+String.fromCodePoint(0x1f600); const le=new TextDecoder('utf-16le').decode(Uint8Array.fromHex('fffe4100e9000000604f7d592523e72118234b003dd800de')); const be=new TextDecoder('utf-16be').decode(Uint8Array.fromHex('feff004100e900004f60597d232521e72318004bd83dde00')); return le===want && be===want})()") == "true"
+        assert tbi_text(mut rt, "(()=>{const d=new TextDecoder('utf-16le'); const s=d.decode(Uint8Array.fromHex('fffefffe4100')); return s.length===2 && s.charCodeAt(0)===0xfeff && s[1]==='A'})()") == "true"
+        assert tbi_text(mut rt, "(()=>{const d=new TextDecoder('utf-16le',{ignoreBOM:true}); const s=d.decode(Uint8Array.fromHex('fffe4100')); return s.length===2 && s.charCodeAt(0)===0xfeff && s[1]==='A'})()") == "true"
+        assert tbi_text(mut rt, "(()=>{const b=Uint8Array.fromHex('00004100e9000000'); const view=new Uint8Array(b.buffer,2,4); const dv=new DataView(b.buffer,2,4); return new TextDecoder('utf-16le').decode(view)==='Aé' && new TextDecoder('utf-16le').decode(dv)==='Aé' && new TextDecoder('utf-16le').decode(b.buffer.slice(2,6))==='Aé'})()") == "true"
+        assert tbi_text(mut rt, "new TextDecoder('utf-16be',{ignoreBOM:true}).decode(Uint8Array.fromHex('feff0041')).charCodeAt(0)===0xfeff") == "true"
+    }
+}
+
+test "builtins: text decoder utf16 malformed and fatal" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = rt_new()
+        assert tbi_text(mut rt, "(()=>{const d=new TextDecoder('utf-16le'); const a=d.decode(Uint8Array.fromHex('00d8')); const b=d.decode(Uint8Array.fromHex('00dc')); const c=d.decode(Uint8Array.fromHex('00d84100')); const e=d.decode(Uint8Array.fromHex('41')); return a.charCodeAt(0)===0xfffd && b.charCodeAt(0)===0xfffd && c.charCodeAt(0)===0xfffd && c[1]==='A' && e.charCodeAt(0)===0xfffd})()") == "true"
+        assert tbi_text(mut rt, "(()=>{const bad=['00d8','00dc','00d84100','41']; for(const hex of bad){try{new TextDecoder('utf-16le',{fatal:true}).decode(Uint8Array.fromHex(hex));return false}catch(e){if(!(e instanceof TypeError))return false}} return true})()") == "true"
+        assert tbi_text(mut rt, "(()=>{try{new TextDecoder('utf-16be',{fatal:true}).decode(Uint8Array.fromHex('d800'));return false}catch(e){return e instanceof TypeError}})()") == "true"
+        assert tbi_text(mut rt, "(()=>{const d=new TextDecoder('utf-16be'); const s=d.decode(Uint8Array.fromHex('d800dc00')); return s===String.fromCodePoint(0x10000)})()") == "true"
+    }
+}
+
+test "builtins: text decoder utf16 streaming boundaries and flush" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = rt_new()
+        assert tbi_text(mut rt, "(()=>{const d=new TextDecoder('utf-16le'); const a=d.decode(Uint8Array.fromHex('ff'),{stream:true}); const b=d.decode(Uint8Array.fromHex('fe41'),{stream:true}); const c=d.decode(Uint8Array.fromHex('00e9'),{stream:true}); const e=d.decode(); return a==='' && b==='' && c==='A' && e.charCodeAt(0)===0xfffd})()") == "true"
+        assert tbi_text(mut rt, "(()=>{const d=new TextDecoder('utf-16le'); const a=d.decode(Uint8Array.fromHex('3dd800'),{stream:true}); const b=d.decode(Uint8Array.fromHex('de'),{stream:true}); const c=d.decode(); return a==='' && b===String.fromCodePoint(0x1f600) && c===''})()") == "true"
+        assert tbi_text(mut rt, "(()=>{const d=new TextDecoder('utf-16be'); const a=d.decode(Uint8Array.fromHex('d8'),{stream:true}); const b=d.decode(Uint8Array.fromHex('3d00'),{stream:true}); const c=d.decode(Uint8Array.fromHex('41')); return a==='' && b==='' && c.length===2 && c.charCodeAt(0)===0xfffd && c[1]==='A'})()") == "true"
+        assert tbi_text(mut rt, "(()=>{const d=new TextDecoder('utf-16le',{fatal:true}); d.decode(Uint8Array.fromHex('41'),{stream:true}); try{d.decode();return false}catch(e){return e instanceof TypeError}})()") == "true"
+        assert tbi_text(mut rt, "(()=>{const d=new TextDecoder('utf-16le',{fatal:true}); d.decode(Uint8Array.fromHex('3dd8'),{stream:true}); try{d.decode();return false}catch(e){return e instanceof TypeError}})()") == "true"
+    }
+}
+
 test "builtins: regexp captures flags exec and escape" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
         let rt: Runtime = rt_new()

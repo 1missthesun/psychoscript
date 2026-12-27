@@ -1031,10 +1031,10 @@ priv fn gc_sweep_strs(mut gc: GcState, mut strs: StrTable) {
     for i in strs.base_count.to_u64()..n {
         if !strs.entries[i].alive { continue }
         if gc.str_marked[i] != GC_WHITE { continue }
-        // A lone surrogate is never a key, so the intern table cannot speak for a wide literal or a
-        // slice of one; it stays alive through the roots instead, because `vm_collect_roots` packs
-        // every `vm.program.consts` slot. An unreachable lone-surrogate string built at runtime
-        // owns nothing but its own buffers, so it is swept like any other dead string.
+        // Wide literals (non-ASCII and lone surrogates) allocated by `comp_intern_text` are not in
+        // the intern table; they stay alive through the roots because `vm_collect_roots` packs
+        // non-interned `vm.program.const_strs` and `vm.program.templates` cooked entries. An
+        // unreachable wide string built at runtime is swept like any other dead string.
         if str_gc_sweep_release(mut strs, i.to_u32()) { freed_grow = true }
     }
     if freed_grow { str_gc_after_sweep(mut strs) }
@@ -1042,8 +1042,8 @@ priv fn gc_sweep_strs(mut gc: GcState, mut strs: StrTable) {
 
 /// Mark every `StrId` the intern map still hands out, so its text outlives the collection.
 ///
-/// `const_strs`, `globals`, and the regex pattern pool hold `StrId`s that are not GC roots: the
-/// compiler interns them, and that intern entry is what keeps them alive. Marking the ids is one
+/// Interned `const_strs`, `globals`, and the regex pattern pool stay alive through their intern
+/// entry (non-interned wide literals are rooted in `vm_collect_roots`). Marking the ids is one
 /// bounds-checked write each, and it keeps exactly the protection the old per-string probe gave.
 priv fn gc_mark_interned(mut gc: GcState, strs: StrTable) {
     let ids: [u32] = strs.intern.values_view()
