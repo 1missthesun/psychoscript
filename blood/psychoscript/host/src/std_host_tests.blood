@@ -88,10 +88,19 @@ test "std JS crypto: digest contentType, HMAC seal:true/false, randomUUID, rando
 
 test "std JS fs: write, stat, list, read with { seal } paths & regex, fail-closed options, and FsScope" {
     provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.StdSysOs, std.sys.Host } {
+        let td: std.r#test.TempDir = match (try std.r#test.TempDir.with_prefix("ps-std-fs")) {
+            .Ok(d) => move d,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let root_dir: str = td.path()
+        defer std.r#test.TempDir.close_quiet(move td)
         let cfg: ps.StdConfig = tstd_cfg_basic()
         cfg.fs_restricted = true
-        cfg.fs_roots = ["/tmp/ps_std_test_dir"]
-        cfg.cwd = "/tmp/ps_std_test_dir"
+        cfg.fs_roots = [root_dir.clone()]
+        cfg.cwd = root_dir.clone()
         let code: str = "
             await fs.write('creds.json', JSON.stringify({ user: 'dax', accessToken: 'tok_secret_999', nested: { keys: ['k1', 'k2'] } }));
             await fs.write('env.ini', 'region=us-east-1\\nsecret_key=ini_super_secret\\n');

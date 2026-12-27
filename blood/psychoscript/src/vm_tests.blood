@@ -528,3 +528,26 @@ out
         assert got == "range"
     }
 }
+
+test "vm: GC keeps unreferenced wide string and template literals alive" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let got: str = tvm_value_limited("""
+let sink = [];
+for (let i = 0; i < 6000; i++) {
+    sink.push({ k: "opencode.session_" + i, v: "prompt_" + i });
+    if (sink.length > 64) sink = [];
+}
+function tag(parts) { return parts[0]; }
+const a = "live ⌥⇧⌘K knobs — 你好";
+const b = `tpl ⌥⇧⌘K $${1}`;
+const c = tag`tagged ⌥⇧⌘K`;
+const d = "\\uD800";
+const ok = a.charCodeAt(5) === 0x2325 && a.charCodeAt(6) === 0x21e7 && a.charCodeAt(7) === 0x2318
+    && b === "tpl ⌥⇧⌘K 1"
+    && c === "tagged ⌥⇧⌘K"
+    && d.length === 1 && d.charCodeAt(0) === 0xd800;
+ok ? "ok" : (a + "|" + b + "|" + c + "|" + d.charCodeAt(0))
+""", tvm_heap_limits(10000000u64, 4000000u64))
+        assert got == "ok"
+    }
+}

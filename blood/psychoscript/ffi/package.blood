@@ -13,5 +13,6 @@ Package {
         symbols: ["ps_*"]
         linux: Link { c_sources: ["c/host_trampoline.c"] }
         macos: Link { c_sources: ["c/host_trampoline.c"] }
+        windows: Link { c_sources: ["c/host_trampoline.c"] }
     } }
 }

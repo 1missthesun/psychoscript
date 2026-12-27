@@ -759,7 +759,8 @@ method works on it, and its text conversions default to UTF-8.
       fields drop). Shared references stay shared in the copy, and the copy is extensible even when the source was
       frozen. Functions, symbols, promises, iterators, URL, Headers, and host references cannot be cloned; without a
       `DOMException`, the failure is a `TypeError` whose message starts with `DataCloneError:`.
-- [x] `TextEncoder` and `TextDecoder` for UTF-8 only: any other label is a `RangeError`. `TextDecoder` accepts the
+- [x] `TextEncoder` and `TextDecoder` for UTF-8, UTF-16LE and UTF-16BE, including their WHATWG aliases;
+      unsupported labels are a `RangeError`. `TextDecoder` accepts the
       `fatal` and `ignoreBOM` options. `decode` takes an ArrayBuffer, a typed array or a DataView; `decode(chunk, { stream: true })` accepts incremental input;
       `decode()` flushes the stream. `encodeInto(text, bytes)` returns `{ read, written }`.
 - [x] `new Headers()` from records, synchronous iterables of pairs, and Headers, wrapping the host's `Headers`: names
@@ -779,7 +780,7 @@ method works on it, and its text conversions default to UTF-8.
       the program.
 - [ ] `Request`, `Response`, and `Blob`.
 - [x] A host-provided streaming fetch response exposes `type`, `bodyUsed`, `clone()`, whole-body readers, a default stream reader (with `closed`) and `for await` iteration. `arrayBuffer()` crosses as a `Uint8Array`. `blob()`, `formData()` and the body's `tee`, `pipeTo` and `pipeThrough` throw a TypeError.
-- [ ] `crypto.subtle` and non-UTF-8 `TextDecoder` encodings.
+- [ ] `crypto.subtle` and `TextDecoder` encodings other than UTF-8, UTF-16LE and UTF-16BE.
 
 ## Host functions
 

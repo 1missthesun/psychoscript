@@ -1006,18 +1006,40 @@ return { status: resp.status, newSecretTok: data.newSecret, randTok, digSealed, 
 
 
         // Also exercise pure-Blood StdSysOs fs.write/read + process.exec (with stdin & secret redaction) — ZERO ps.PsHostAbi!
+        let drv_tmp: str = if std.os.target() is .Windows { std.sys.temp_dir() } else { "/tmp" }
+        let drv_file: str = std.path.join_in(std.path.host_flavor(), drv_tmp, "ps-stdsysos-test-${std.sys.Process.pid()}.txt")
         let drv_spec: ps.RunSpec = ps.run_spec_default()
-        drv_spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/test" })
-        drv_spec.bindings = [ps.Global.Value { name: "__tok", value: ps.str(tok) }]
-        let drv_out: ps.Outcome = ps.run(drv_spec, ps.Script {
-            name: "driver_sys.js",
-            code: """
-await fs.write("/tmp/ps-stdsysos-test.txt", "hello-stdsys:" + __tok);
-const rawBack = await fs.read("/tmp/ps-stdsysos-test.txt", "utf8");
-await fs.remove("/tmp/ps-stdsysos-test.txt");
+        drv_spec.std = .Some(ps.Std { cwd: drv_tmp, user_agent: "thermite/test" })
+        let drv_code: str = if std.os.target() is .Windows {
+            let ps_exe: str = tth_win_ps_exe()
+            drv_spec.bindings = [
+                ps.Global.Value { name: "__tok", value: ps.str(tok) },
+                ps.Global.Value { name: "__file", value: ps.str(drv_file) },
+                ps.Global.Value { name: "__ps", value: ps.str(ps_exe) },
+            ]
+            """
+await fs.write(__file, "hello-stdsys:" + __tok);
+const rawBack = await fs.read(__file, "utf8");
+await fs.remove(__file);
+const ex1 = await process.exec([__ps, "-NoProfile", "-NonInteractive", "-Command", "$$i=[Console]::OpenStandardInput(); $$o=[Console]::OpenStandardOutput(); $$i.CopyTo($$o); $$o.Flush()"], { stdin: "piped:" + __tok });
+return { rawBack, code: ex1.code, stdout: ex1.stdout };
+"""
+        } else {
+            drv_spec.bindings = [
+                ps.Global.Value { name: "__tok", value: ps.str(tok) },
+                ps.Global.Value { name: "__file", value: ps.str(drv_file) },
+            ]
+            """
+await fs.write(__file, "hello-stdsys:" + __tok);
+const rawBack = await fs.read(__file, "utf8");
+await fs.remove(__file);
 const ex1 = await process.exec(["/bin/sh", "-c", "cat"], { stdin: "piped:" + __tok });
 return { rawBack, code: ex1.code, stdout: ex1.stdout };
-""",
+"""
+        }
+        let drv_out: ps.Outcome = ps.run(drv_spec, ps.Script {
+            name: "driver_sys.js",
+            code: drv_code,
         })
         match drv_out.result {
             ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
@@ -1991,12 +2013,21 @@ return {
     }
 }
 
+priv fn tth_win_sys_root() -> str needs { std.sys.Env } {
+    std.sys.Env.var("SystemRoot") ?? (std.sys.Env.var("SYSTEMROOT") ?? "C:\\Windows")
+}
+
+priv fn tth_win_ps_exe() -> str needs { std.sys.Env } {
+    std.path.join_in(std.path.host_flavor(), tth_win_sys_root(), "System32\\WindowsPowerShell\\v1.0\\powershell.exe")
+}
+
 test "thermite PR386: StdSysOs fs.write honors explicit mode atomically and fs.stat masks 0o7777" {
     provide { ps.NoHost, ps.InternalSecrets, std.sys.Host } {
         let pid: u32 = std.sys.Process.pid()
-        let dir: str = "/tmp/ps-mode-test-${pid}"
+        let tmp: str = if std.os.target() is .Windows { std.sys.temp_dir() } else { "/tmp" }
+        let dir: str = std.path.join_in(std.path.host_flavor(), tmp, "ps-mode-test-${pid}")
         let spec: ps.RunSpec = ps.run_spec_default()
-        spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
+        spec.std = .Some(ps.Std { cwd: tmp.clone(), user_agent: "thermite/0.8" })
         spec.bindings = [ps.Global.Value { name: "__dir", value: ps.str(dir) }]
 
         let out: ps.Outcome = ps.run(spec, ps.Script {
@@ -2042,10 +2073,14 @@ return {
         })
         match out.result {
             ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
+                // Windows has no POSIX mode bits and reports 0o644 for writable files (matching Rust psychoscript-std).
+                let want_755: f64 = if std.os.target() is .Windows { 420.0f64 } else { 493.0f64 }
+                let want_600: f64 = if std.os.target() is .Windows { 420.0f64 } else { 384.0f64 }
+                let want_400: f64 = if std.os.target() is .Windows { 420.0f64 } else { 256.0f64 }
                 match values[0u64] { ps.Value.Number { value: n } => assert n == 420.0f64, _ => assert false } // 0o644
-                match values[1u64] { ps.Value.Number { value: n } => assert n == 493.0f64, _ => assert false } // 0o755
-                match values[2u64] { ps.Value.Number { value: n } => assert n == 384.0f64, _ => assert false } // 0o600
-                match values[3u64] { ps.Value.Number { value: n } => assert n == 256.0f64, _ => assert false } // 0o400
+                match values[1u64] { ps.Value.Number { value: n } => assert n == want_755, _ => assert false } // 0o755
+                match values[2u64] { ps.Value.Number { value: n } => assert n == want_600, _ => assert false } // 0o600
+                match values[3u64] { ps.Value.Number { value: n } => assert n == want_400, _ => assert false } // 0o400
                 match values[4u64] {
                     ps.Value.Number { value: n } => {
                         let m: u64 = n.to_u64()
@@ -2065,7 +2100,7 @@ return {
         }
 
         // Verify restricted fs_roots masks setuid/setgid/sticky bits (0o4755 -> 0o755) via StdSysOs
-        let rdir: str = "/tmp/ps-mode-restricted-${pid}"
+        let rdir: str = std.path.join_in(std.path.host_flavor(), tmp, "ps-mode-restricted-${pid}")
         let _ = try std.sys.Fs.make_dir_all(rdir)
         provide { ps.StdSysOs, ps.NoCodeStore } {
             let rt: ps.Runtime = ps.rt_new()
@@ -2083,7 +2118,8 @@ return st.mode;
 """)
             let _ = try std.sys.Fs.remove_tree(rdir)
             assert rout.ok
-            assert rout.value_json == "493" // 0o755
+            let want_r: str = if std.os.target() is .Windows { "420" } else { "493" }
+            assert rout.value_json == want_r // 0o755 on POSIX, 0o644 on Windows
         }
     }
 }
@@ -2091,13 +2127,88 @@ return st.mode;
 test "thermite PR386: process.exec OS-pipe stdin (no /tmp, no /bin/sh, >256KiB, EPIPE, NUL, VM timeout cap)" {
     provide { ps.NoHost, TthSecretsCtrlMem, TthMockSecrets, std.sys.Host } {
         let tok: str = ps.Secrets.seal(std.bytes.of_str("pipe_secret_val_987"))
+        let tmp: str = if std.os.target() is .Windows { std.sys.temp_dir() } else { "/tmp" }
         let spec: ps.RunSpec = ps.run_spec_default()
-        spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
-        spec.bindings = [ps.Global.Value { name: "__tok", value: ps.str(tok) }]
+        spec.std = .Some(ps.Std { cwd: tmp.clone(), user_agent: "thermite/0.8" })
+        let pipe_code: str = if std.os.target() is .Windows {
+            let ps_exe: str = tth_win_ps_exe()
+            let echo_ps1: str = std.path.join_in(std.path.host_flavor(), tmp, "ps-echo-args-${std.sys.Process.pid()}.ps1")
+            spec.bindings = [
+                ps.Global.Value { name: "__tok", value: ps.str(tok) },
+                ps.Global.Value { name: "__tmp", value: ps.str(tmp) },
+                ps.Global.Value { name: "__ps", value: ps.str(ps_exe) },
+                ps.Global.Value { name: "__echoPs1", value: ps.str(echo_ps1) },
+            ]
+            """
+const psCat = [__ps, "-NoProfile", "-NonInteractive", "-Command", "$$i=[Console]::OpenStandardInput(); $$o=[Console]::OpenStandardOutput(); $$i.CopyTo($$o); $$o.Flush()"];
+const psWc = [__ps, "-NoProfile", "-NonInteractive", "-Command", "$$PSModuleAutoloadingPreference='None'; $$i=[Console]::OpenStandardInput(); $$b=[byte[]]::new(4096); $$n=0; while(($$k=$$i.Read($$b,0,$$b.Length)) -gt 0){$$n+=$$k}; [Console]::Out.Write($$n)"];
+const psHead5 = [__ps, "-NoProfile", "-NonInteractive", "-Command", "$$PSModuleAutoloadingPreference='None'; $$i=[Console]::OpenStandardInput(); $$o=[Console]::OpenStandardOutput(); $$b=[byte[]]::new(5); $$r=0; while($$r -lt 5){$$k=$$i.Read($$b,$$r,5-$$r); if($$k -le 0){break}; $$r+=$$k}; $$o.Write($$b,0,$$r); $$o.Flush(); $$i.Close()"];
 
-        let out: ps.Outcome = ps.run(spec, ps.Script {
-            name: "proc_pipe.js",
-            code: """
+// 1. Secret piped over OS pipe: reaches child (exact 19 bytes), redacted in stdout, 0 ps-stdin-* files
+const wc = await process.exec(psWc, { stdin: __tok });
+const echoSec = await process.exec(psCat, { stdin: "got:" + __tok });
+const tmpEntries = await fs.list(__tmp);
+const leakedTmp = tmpEntries.some((e) => e.name.startsWith("ps-stdin-"));
+
+// 2. Large >256 KiB bidirectional stdin -> stdout (no pipe-buffer deadlock)
+const big = "0123456789abcdef".repeat(19200); // 307,200 bytes
+const catBig = await process.exec(psCat, { stdin: big });
+
+// 3. Early-exiting child (BrokenPipe): 256 KiB into exit 0 and 5-byte reader
+const big2 = "ABCDEFGHIJKLMNOP".repeat(16384); // 262,144 bytes
+const earlyTrue = await process.exec(["cmd.exe", "/d", "/c", "exit 0"], { stdin: big2 });
+const earlyHead = await process.exec(psHead5, { stdin: big2 });
+
+// 4. Direct exec without cmd.exe: shell metacharacters preserved verbatim, missing binary -> ENOENT
+await fs.write(__echoPs1, "[Console]::Out.Write(($$args -join ' '))");
+const meta = await process.exec([__ps, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", __echoPs1, "$$HOME", "$$(id)", "a b", "'q'"], { stdin: "x" });
+await fs.remove(__echoPs1);
+let missingCode = "";
+try {
+  await process.exec(["nonexistent-ps-pipe-bin-xyz.exe"], { stdin: "hi" });
+} catch (e) {
+  missingCode = e.code || e.name;
+}
+
+// 5. Explicit empty stdin, binary NUL bytes, cwd, custom env, command timeoutMs
+const emptyIn = await process.exec(psCat, { stdin: "" });
+const nulIn = await process.exec(psWc, { stdin: new Uint8Array([0, 1, 2, 0, 255]) });
+const cwdRes = await process.exec(["cmd.exe", "/d", "/c", "cd"], { cwd: __tmp, stdin: "" });
+const envRes = await process.exec(["cmd.exe", "/d", "/s", "/c", "(<nul set /p =%PS_PIPE_ENV%) & exit /b 0"], { env: { PS_PIPE_ENV: "ok_val" }, stdin: "" });
+let cmdTimedOut = "";
+try {
+  await process.exec(["ping.exe", "-n", "10", "127.0.0.1"], { stdin: "ignored", timeoutMs: 80 });
+} catch (e) {
+  cmdTimedOut = e.name;
+}
+
+// 6. 50 consecutive piped process.exec calls (handle leak smoke)
+let loopOk = true;
+for (let i = 0; i < 50; i++) {
+  const r = await process.exec(["cmd.exe", "/d", "/v:on", "/s", "/c", "set /p L=&(<nul set /p =!L!)&exit /b 0"], { stdin: "iter-" + i });
+  if (r.code !== 0 || r.stdout !== "iter-" + i) { loopOk = false; break; }
+}
+
+return {
+  wcBytes: Number(wc.stdout.trim()),
+  echoRedacted: echoSec.stdout,
+  leakedTmp,
+  bigOk: catBig.code === 0 && catBig.stdout.length === big.length && catBig.stdout.startsWith("0123456789abcdef") && catBig.stdout.endsWith("0123456789abcdef"),
+  earlyTrueCode: earlyTrue.code,
+  earlyHeadOk: earlyHead.code === 0 && earlyHead.stdout === "ABCDE",
+  metaOut: meta.stdout.trim(),
+  missingCode,
+  emptyOk: emptyIn.code === 0 && emptyIn.stdout === "",
+  nulBytes: Number(nulIn.stdout.trim()),
+  cwdOk: cwdRes.code === 0 && cwdRes.stdout.trim().toLowerCase() === __tmp.toLowerCase(),
+  envOk: envRes.code === 0 && envRes.stdout.trim() === "ok_val",
+  cmdTimedOut,
+  loopOk,
+};
+"""
+        } else {
+            spec.bindings = [ps.Global.Value { name: "__tok", value: ps.str(tok) }]
+            """
 // 1. Secret piped over OS pipe: reaches child (exact 19 bytes via wc -c), redacted in stdout, 0 /tmp/ps-stdin-* files
 const wc = await process.exec(["/usr/bin/wc", "-c"], { stdin: __tok });
 const echoSec = await process.exec(["/bin/cat"], { stdin: "got:" + __tok });
@@ -2157,7 +2268,11 @@ return {
   cmdTimedOut,
   loopOk,
 };
-""",
+"""
+        }
+        let out: ps.Outcome = ps.run(spec, ps.Script {
+            name: "proc_pipe.js",
+            code: pipe_code,
         })
         match out.result {
             ps.RunResult.Done { value: ps.Value.Object { values, .. } } => {
@@ -2183,18 +2298,25 @@ return {
         // 7. VM timeoutMs caps process.exec even when command timeoutMs is omitted or much larger!
         let t0: u64 = std.sys.Clock.now()
         let vm_to_spec: ps.RunSpec = ps.run_spec_default()
-        vm_to_spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
+        vm_to_spec.std = .Some(ps.Std { cwd: tmp, user_agent: "thermite/0.8" })
         vm_to_spec.limits.timeout_ms = .Some(150u64)
+        let vm_to_code: str = if std.os.target() is .Windows {
+            "await process.exec(['ping.exe', '-n', '10', '127.0.0.1'], { timeoutMs: 30000 }); return 1;"
+        } else {
+            "await process.exec(['/bin/sleep', '10'], { timeoutMs: 30000 }); return 1;"
+        }
         let vm_to_out: ps.Outcome = ps.run(vm_to_spec, ps.Script {
             name: "proc_vm_timeout.js",
-            code: "await process.exec(['/bin/sleep', '10'], { timeoutMs: 30000 }); return 1;",
+            code: vm_to_code,
         })
         let elapsed_ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000u64
         match vm_to_out.result {
             ps.RunResult.Failed { error } => assert error.kind == "TimeoutExceeded",
             _ => assert false,
         }
-        assert elapsed_ms < 2000u64
+        // Windows IoChild.abort drains cancelled IOCP reads for up to 2000ms; ping -n 10 runs ~9000ms.
+        let vm_to_max_ms: u64 = if std.os.target() is .Windows { 5000u64 } else { 2000u64 }
+        assert elapsed_ms < vm_to_max_ms
     }
 }
 
@@ -2294,9 +2416,10 @@ return {
 test "thermite PR386: fs.read multiline regex seal on CRLF INI file strips CR identically to LF" {
     provide { ps.NoHost, ps.InternalSecrets, std.sys.Host } {
         let pid: u32 = std.sys.Process.pid()
-        let dir: str = "/tmp/ps-crlf-seal-${pid}"
+        let tmp: str = if std.os.target() is .Windows { std.sys.temp_dir() } else { "/tmp" }
+        let dir: str = std.path.join_in(std.path.host_flavor(), tmp, "ps-crlf-seal-${pid}")
         let spec: ps.RunSpec = ps.run_spec_default()
-        spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
+        spec.std = .Some(ps.Std { cwd: tmp, user_agent: "thermite/0.8" })
         spec.bindings = [ps.Global.Value { name: "__dir", value: ps.str(dir) }]
 
         let out: ps.Outcome = ps.run(spec, ps.Script {
@@ -2368,10 +2491,19 @@ return {
 test "thermite PR386: deterministic zip.create and zip.read verified with Python zipfile" {
     provide { ps.NoHost, ps.InternalSecrets, std.sys.Host } {
         let pid: u32 = std.sys.Process.pid()
-        let zip_path: str = "/tmp/ps-zip-verify-${pid}.zip"
+        let tmp: str = if std.os.target() is .Windows { std.sys.temp_dir() } else { "/tmp" }
+        let zip_path: str = std.path.join_in(std.path.host_flavor(), tmp, "ps-zip-verify-${pid}.zip")
         let spec: ps.RunSpec = ps.run_spec_default()
-        spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
-        spec.bindings = [ps.Global.Value { name: "__zipPath", value: ps.str(zip_path) }]
+        spec.std = .Some(ps.Std { cwd: tmp, user_agent: "thermite/0.8" })
+        let is_win: bool = std.os.target() is .Windows
+        let ps_exe: str = if is_win { tth_win_ps_exe() } else { "" }
+        let sys_root: str = if is_win { tth_win_sys_root() } else { "" }
+        spec.bindings = [
+            ps.Global.Value { name: "__zipPath", value: ps.str(zip_path) },
+            ps.Global.Value { name: "__isWin", value: ps.Value.Bool { value: is_win } },
+            ps.Global.Value { name: "__ps", value: ps.str(ps_exe) },
+            ps.Global.Value { name: "__sysRoot", value: ps.str(sys_root) },
+        ]
 
         let out: ps.Outcome = ps.run(spec, ps.Script {
             name: "zip_test.js",
@@ -2405,13 +2537,18 @@ const roundTripOk =
   back[3].name === "empty.txt" && back[3].data.length === 0 && back[3].mode === 0o100644 &&
   back[4].name === "raw.bin" && back[4].data.length === 5 && back[4].data[4] === 255 && back[4].mode === 0o100600;
 
-// Write to disk and verify with Python's zipfile module as an independent outside judge!
+// Write to disk and verify with an independent outside judge (Python zipfile on POSIX, .NET ZipFile on Windows).
 await fs.write(__zipPath, z1);
-const py = await process.exec([
-  "/usr/bin/python3", "-c",
-  "import zipfile, sys; z = zipfile.ZipFile(sys.argv[1]); assert z.testzip() is None; infos = z.infolist(); assert [(i.filename, i.external_attr >> 16) for i in infos] == [('index.js', 0o100644), ('bin/', 0o040755), ('bin/run', 0o100755), ('empty.txt', 0o100644), ('raw.bin', 0o100600)]; assert z.read('raw.bin') == bytes([0,1,2,254,255]); assert z.read('bin/run') == b'#!/bin/sh' + bytes([10]); print('PY_ZIP_OK')",
-  __zipPath,
-]);
+const py = __isWin
+  ? await process.exec([
+      __ps, "-NoProfile", "-NonInteractive", "-Command",
+      "$$ErrorActionPreference='Stop'; $$PSModuleAutoloadingPreference='None'; [void][Reflection.Assembly]::Load('System.IO.Compression.FileSystem, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089'); $$z=[System.IO.Compression.ZipFile]::OpenRead($$env:ZIP_PATH); try { $$got = ($$z.Entries | ForEach-Object { $$_.FullName + ':' + (($$_.ExternalAttributes -shr 16) -band 0xffff) }) -join ','; if ($$got -ne 'index.js:33188,bin/:16877,bin/run:33261,empty.txt:33188,raw.bin:33152') { throw ('bad entries: ' + $$got) }; function ReadBytes($$e) { $$s=$$e.Open(); $$m=[System.IO.MemoryStream]::new(); $$s.CopyTo($$m); $$s.Dispose(); return ,$$m.ToArray() }; foreach ($$e in $$z.Entries) { [void](ReadBytes $$e) }; $$rb = (ReadBytes ($$z.GetEntry('raw.bin'))) -join ','; if ($$rb -ne '0,1,2,254,255') { throw ('bad raw: ' + $$rb) }; $$sh = (ReadBytes ($$z.GetEntry('bin/run'))) -join ','; if ($$sh -ne '35,33,47,98,105,110,47,115,104,10') { throw ('bad sh: ' + $$sh) }; [Console]::Out.Write('PY_ZIP_OK') } finally { $$z.Dispose() }",
+    ], { env: { SystemRoot: __sysRoot, ZIP_PATH: __zipPath } })
+  : await process.exec([
+      "/usr/bin/python3", "-c",
+      "import zipfile, sys; z = zipfile.ZipFile(sys.argv[1]); assert z.testzip() is None; infos = z.infolist(); assert [(i.filename, i.external_attr >> 16) for i in infos] == [('index.js', 0o100644), ('bin/', 0o040755), ('bin/run', 0o100755), ('empty.txt', 0o100644), ('raw.bin', 0o100600)]; assert z.read('raw.bin') == bytes([0,1,2,254,255]); assert z.read('bin/run') == b'#!/bin/sh' + bytes([10]); print('PY_ZIP_OK')",
+      __zipPath,
+    ]);
 await fs.remove(__zipPath);
 
 return {
@@ -2461,6 +2598,29 @@ priv layer TthWorkerProcess: std.sys.Process {
 }
 
 test "thermite PR386: ps.run runs process.exec in true parallel across fork workers" {
+    let work_tmp: str = if std.os.target() is .Windows {
+        provide { std.sys.Host } { std.sys.temp_dir() }
+    } else {
+        "/tmp"
+    }
+    let sleep_code: str = if std.os.target() is .Windows {
+        "const r = await process.exec(['ping.exe', '-n', '3', '127.0.0.1']); return r.code === 0;"
+    } else {
+        "const r = await process.exec(['/bin/sleep', '0.2']); return r.code === 0;"
+    }
+    let pipe_code: str = if std.os.target() is .Windows {
+        """
+const wc = await process.exec(['cmd.exe', '/d', '/v:on', '/s', '/c', 'set /p L=&set N=0&((for /l %i in (0,1,64) do @(set C=!L:~%i,1!&if defined C set /a N+=1))>nul)&(<nul set /p =!N!)&exit /b 0'], { stdin: __tok });
+const cat = await process.exec(['cmd.exe', '/d', '/v:on', '/s', '/c', 'set /p L=&(<nul set /p =!L!)&exit /b 0'], { stdin: 'p:' + __tok });
+return Number(wc.stdout.trim()) === 18 && cat.stdout === 'p:[secret]';
+"""
+    } else {
+        """
+const wc = await process.exec(['/usr/bin/wc', '-c'], { stdin: __tok });
+const cat = await process.exec(['/bin/cat'], { stdin: 'p:' + __tok });
+return Number(wc.stdout.trim()) === 18 && cat.stdout === 'p:[secret]';
+"""
+    }
     provide { std.tasks.PoolTasks, ps.NoHost, TthSecretsCtrlMem, TthMockSecrets, std.sys.SystemFs, TthWorkerEnv, std.sys.Random.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Clock.Live } {
         let tok: str = ps.Secrets.seal(std.bytes.of_str("worker_pipe_secret"))
         let t0: u64 = std.sys.Clock.now()
@@ -2468,36 +2628,33 @@ test "thermite PR386: ps.run runs process.exec in true parallel across fork work
         let ok_sleep2: bool = false
         let ok_pipe: bool = false
         let ok_run: bool = false
+        let elapsed_ms: u64 = 0u64
         scope {
             let w1 = fork {
                 let spec: ps.RunSpec = ps.run_spec_default()
-                spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
+                spec.std = .Some(ps.Std { cwd: work_tmp.clone(), user_agent: "thermite/0.8" })
                 let out: ps.Outcome = ps.run(spec, ps.Script {
                     name: "w1.js",
-                    code: "const r = await process.exec(['/bin/sleep', '0.2']); return r.code === 0;",
+                    code: sleep_code.clone(),
                 })
                 match out.result { ps.RunResult.Done { value: ps.Value.Bool { value: b } } => b, _ => false }
             }
             let w2 = fork {
                 let spec: ps.RunSpec = ps.run_spec_default()
-                spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
+                spec.std = .Some(ps.Std { cwd: work_tmp.clone(), user_agent: "thermite/0.8" })
                 let out: ps.Outcome = ps.run(spec, ps.Script {
                     name: "w2.js",
-                    code: "const r = await process.exec(['/bin/sleep', '0.2']); return r.code === 0;",
+                    code: sleep_code.clone(),
                 })
                 match out.result { ps.RunResult.Done { value: ps.Value.Bool { value: b } } => b, _ => false }
             }
             let w3 = fork {
                 let spec: ps.RunSpec = ps.run_spec_default()
-                spec.std = .Some(ps.Std { cwd: "/tmp", user_agent: "thermite/0.8" })
+                spec.std = .Some(ps.Std { cwd: work_tmp.clone(), user_agent: "thermite/0.8" })
                 spec.bindings = [ps.Global.Value { name: "__tok", value: ps.str(tok.clone()) }]
                 let out: ps.Outcome = ps.run(spec, ps.Script {
                     name: "w3.js",
-                    code: """
-const wc = await process.exec(['/usr/bin/wc', '-c'], { stdin: __tok });
-const cat = await process.exec(['/bin/cat'], { stdin: 'p:' + __tok });
-return Number(wc.stdout.trim()) === 18 && cat.stdout === 'p:[secret]';
-""",
+                    code: pipe_code.clone(),
                 })
                 match out.result { ps.RunResult.Done { value: ps.Value.Bool { value: b } } => b, _ => false }
             }
@@ -2511,13 +2668,15 @@ return Number(wc.stdout.trim()) === 18 && cat.stdout === 'p:[secret]';
             }
             ok_sleep1 = w1.join_ok()
             ok_sleep2 = w2.join_ok()
+            elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
             ok_pipe = w3.join_ok()
             ok_run = w4.join_ok()
         }
-        let elapsed_ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000u64
         assert ok_sleep1 && ok_sleep2 && ok_pipe && ok_run
-        // Two 200ms sleeps running in parallel across OS workers finish well under 380ms (serialized >= 400ms)!
-        assert elapsed_ms < 380u64
+        // Two sleeps running in parallel finish well under the serialized total
+        // (POSIX: 2x200ms < 380ms; Windows: 2x2000ms ping < 3500ms).
+        let max_ms: u64 = if std.os.target() is .Windows { 3500u64 } else { 380u64 }
+        assert elapsed_ms < max_ms
     }
 }
 

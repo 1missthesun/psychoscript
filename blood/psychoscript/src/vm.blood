@@ -3679,6 +3679,38 @@ priv fn vm_collect_roots(vm: Vm) -> Vec<Slot> {
         roots.push(vm.program.consts[i])
         i += 1u64
     }
+    // Wide (non-ASCII / lone-surrogate) string and template literals are allocated via
+    // `str_alloc_utf16` without entering `strs.intern`, so `gc_mark_interned` does not
+    // keep them alive. Root every non-interned entry in `const_strs` and `templates`.
+    let str_n: u64 = vm.strs.entries.len()
+    i = 0u64
+    n = vm.program.const_strs.len()
+    while i < n {
+        let sid: u32 = vm.program.const_strs[i]
+        let at: u64 = sid.to_u64()
+        if at < str_n && !vm.strs.entries[at].interned {
+            roots.push(val_str(sid))
+        }
+        i += 1u64
+    }
+    i = 0u64
+    n = vm.program.templates.len()
+    while i < n {
+        let cooked_n: u64 = vm.program.templates[i].cooked.len()
+        let j: u64 = 0u64
+        while j < cooked_n {
+            let cid: i32 = vm.program.templates[i].cooked[j]
+            if cid >= 0i32 {
+                let sid: u32 = cid.to_u32()
+                let at: u64 = sid.to_u64()
+                if at < str_n && !vm.strs.entries[at].interned {
+                    roots.push(val_str(sid))
+                }
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
     let mc_vals: Vec<Slot> = vm.module_cache.values()
     i = 0u64
     n = mc_vals.len()

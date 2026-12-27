@@ -287,19 +287,24 @@ pub fn rt_pending_call_json(rt: Runtime) -> str {
 /// Settles the active run's pending host call and continues it: another suspension keeps the VM,
 /// otherwise the run finishes and its outcome is returned and recorded.
 pub fn rt_resume_call(mut rt: Runtime, call_id: u64, is_err: bool, err_kind: str, val_json: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if rt.session_failed {
+        return rt_fail_session(mut rt)
+    }
     if !rt.has_active_vm {
         return rt_fail(mut rt, "No run is suspended on a host call.")
     }
+    // The clocks restart before the call settles: the wait for the answer is host time, and
+    // settling it already runs the program on (its promise jobs), which must be charged.
+    rt_stamp_clocks(mut rt.active_vm)
     let settled: Option<str> = host_resume_call(mut rt.active_vm, call_id, is_err, err_kind, val_json)
     if settled is .Some(msg) {
         return rt_fail(mut rt, msg)
     }
-    rt_stamp_clocks(mut rt.active_vm)
     vm_resume_loop(mut rt.active_vm)
     prom_drain_jobs(mut rt.active_vm)
     if rt.active_vm.has_fatal || rt.active_vm.has_exception || rt.active_vm.program_rejected {
         if rt.is_session {
-            return rt_finish_session(mut rt)
+            return rt_session_killed(mut rt)
         }
         return rt_finish_active(mut rt)
     }
@@ -309,6 +314,10 @@ pub fn rt_resume_call(mut rt: Runtime, call_id: u64, is_err: bool, err_kind: str
     if rt.is_session {
         return rt_unwrap_session_promise(mut rt)
     }
+    // Only once the run is finishing: a promise that rejected while a call was still pending may
+    // be awaited and caught in a later slice. A session call's awaited promise is left to
+    // `rt_unwrap_session_promise`, which turns its rejection into the call's error.
+    prom_collect_unhandled(mut rt.active_vm)
     rt_finish_active(mut rt)
 }
 
@@ -1018,10 +1027,15 @@ priv fn rt_finish_active(mut rt: Runtime) -> OutcomeData needs { ps.Host, ps.Sec
     rt_store(mut rt, out)
 }
 
-/// Finishes the active session's result while keeping the session alive.
+/// Finishes the active session's result while keeping the session alive, unless a fatal limit
+/// fired (including while converting the result to JSON), in which case the session is marked dead.
 priv fn rt_finish_session(mut rt: Runtime) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let lim: VmLimits = vm_limits_copy(rt.limits)
     let out: OutcomeData = rt_outcome_for(mut rt.active_vm, lim)
+    if rt.active_vm.has_fatal && !rt.session_failed {
+        let fatal: Diagnostic = rt.active_vm.fatal.clone()
+        rt_session_mark_failed(mut rt, fatal)
+    }
     let measured: u64 = rt_measure(mut rt.active_vm)
     rt.last_heap_bytes = measured
     rt_store(mut rt, out)

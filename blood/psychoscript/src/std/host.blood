@@ -345,11 +345,106 @@ priv fn std_normalize_path(raw: str) -> str {
     if res.len() == 0u64 { if is_abs { "/" } else { "." } } else { res }
 }
 
-priv fn std_fs_resolve(cfg: StdConfig, raw: str) -> Result<str, str> {
+priv fn std_win_is_reserved_device(seg: [u8]) -> bool {
+    let dot: u64 = 0u64
+    while dot < seg.len() && seg[dot] != '.' { dot += 1u64 }
+    if dot == 3u64 {
+        return std.bytes.eq_ignore_ascii_case(seg, 0u64, 3u64, "CON")
+            || std.bytes.eq_ignore_ascii_case(seg, 0u64, 3u64, "PRN")
+            || std.bytes.eq_ignore_ascii_case(seg, 0u64, 3u64, "AUX")
+            || std.bytes.eq_ignore_ascii_case(seg, 0u64, 3u64, "NUL")
+    }
+    if dot == 4u64 {
+        let d: u8 = seg[3u64]
+        if d >= '1' && d <= '9' {
+            return std.bytes.eq_ignore_ascii_case(seg, 0u64, 3u64, "COM")
+                || std.bytes.eq_ignore_ascii_case(seg, 0u64, 3u64, "LPT")
+        }
+    }
+    false
+}
+
+/// Rejects Windows path spellings that bypass or diverge from lexical `FsScope` checks:
+/// drive-relative (`C:foo`), verbatim (`\\?\...`), device (`\\.\...`), incomplete UNC, NTFS
+/// alternate data streams (`:` after the volume prefix), trailing dots/spaces stripped by Win32,
+/// and reserved DOS device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`).
+priv fn std_win_has_bad_restricted_syntax(rb: [u8]) -> bool {
+    let wp: std.path.WinPrefix = std.path.parse_win_prefix(rb)
+    match wp.kind {
+        std.path.WinPrefixKind.Relative
+        | std.path.WinPrefixKind.Rooted
+        | std.path.WinPrefixKind.DriveAbs => ()
+        std.path.WinPrefixKind.Unc => {
+            if !std.path.win_prefix_is_complete(rb, wp) { return true }
+        }
+        std.path.WinPrefixKind.DriveRel
+        | std.path.WinPrefixKind.VerbatimDrive
+        | std.path.WinPrefixKind.VerbatimUnc
+        | std.path.WinPrefixKind.Verbatim
+        | std.path.WinPrefixKind.Device => return true
+    }
+    let pos: u64 = wp.root_end
+    while pos < rb.len() {
+        while pos < rb.len() && (rb[pos] == '/' || rb[pos] == '\\') { pos += 1u64 }
+        let start: u64 = pos
+        while pos < rb.len() && rb[pos] != '/' && rb[pos] != '\\' {
+            if rb[pos] == ':' { return true }
+            pos += 1u64
+        }
+        if pos > start {
+            let slen: u64 = pos - start
+            let is_dot: bool = slen == 1u64 && rb[start] == '.'
+            let is_dotdot: bool = slen == 2u64 && rb[start] == '.' && rb[start + 1u64] == '.'
+            if !is_dot && !is_dotdot {
+                let last: u8 = rb[pos - 1u64]
+                if last == '.' || last == ' ' { return true }
+                if std_win_is_reserved_device(rb[start..pos]) { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn std_win_prefix_allowed_root(b: [u8], wp: std.path.WinPrefix) -> bool {
+    match wp.kind {
+        std.path.WinPrefixKind.DriveAbs => true,
+        std.path.WinPrefixKind.Unc => std.path.win_prefix_is_complete(b, wp),
+        _ => false,
+    }
+}
+
+priv fn std_fs_resolve_in(cfg: StdConfig, raw: str, flavor: std.path.PathFlavor) -> Result<str, str> {
     if raw.len() == 0u64 { return .Err("a path is a non-empty string") }
     let rb: [u8] = raw
     for i in 0..rb.len() {
         if rb[i] == 0u8 { return .Err("${raw}: outside the run's file system scope") }
+    }
+    if flavor is std.path.PathFlavor.Windows {
+        if cfg.fs_restricted && std_win_has_bad_restricted_syntax(rb) {
+            return .Err("${raw}: outside the run's file system scope")
+        }
+        let joined: str = if cfg.cwd.len() == 0u64 {
+            raw.clone()
+        } else {
+            std.path.join_in(flavor, cfg.cwd, raw)
+        }
+        let norm: str = std.path.normalize_in(flavor, joined)
+        if !cfg.fs_restricted { return .Ok(norm) }
+        let nb: [u8] = norm
+        let nwp: std.path.WinPrefix = std.path.parse_win_prefix(nb)
+        if !std_win_prefix_allowed_root(nb, nwp) {
+            return .Err("${raw}: outside the run's file system scope")
+        }
+        for i in 0..cfg.fs_roots.len() {
+            let root: str = std.path.normalize_in(flavor, cfg.fs_roots[i])
+            let rtb: [u8] = root
+            let rwp: std.path.WinPrefix = std.path.parse_win_prefix(rtb)
+            if !std_win_prefix_allowed_root(rtb, rwp) { continue }
+            if std.text.eq_ignore_ascii_case(norm, root) || std.path.is_under_in(flavor, norm, root) {
+                return .Ok(norm)
+            }
+        }
+        return .Err("${raw}: outside the run's file system scope")
     }
     let joined: str = if rb[0u64] == 47u8 || cfg.cwd.len() == 0u64 {
         raw.clone()
@@ -365,6 +460,10 @@ priv fn std_fs_resolve(cfg: StdConfig, raw: str) -> Result<str, str> {
         }
     }
     .Err("${raw}: outside the run's file system scope")
+}
+
+priv fn std_fs_resolve(cfg: StdConfig, raw: str) -> Result<str, str> {
+    std_fs_resolve_in(cfg, raw, std.path.host_flavor())
 }
 
 // ---------------------------------------------------------------------------

@@ -679,6 +679,44 @@ return first.concat(second);
     }
 }
 
+/// Spins until `ms` milliseconds of host time have passed, standing in for a slow host answer.
+priv fn trt_host_wait(ms: u64) needs { std.sys.Clock } {
+    let until: u64 = vm_mono_ns() + ms * 1_000_000u64
+    while vm_mono_ns() < until {}
+}
+
+/// Runs two awaited host calls under `lim`, answering each one 30 ms late.
+priv fn trt_late_answers(lim: VmLimits) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.r#test.Asserts, std.sys.Clock } {
+    let rt: Runtime = rt_new()
+    rt_register_host_fn(mut rt, "ask", 1u32, HOST_FLAG_ASYNC | HOST_FLAG_DURABLE, HOST_MIN_INDIRECT_FP, 0u64)
+    assert rt_set_limits(mut rt, lim) is .None
+    let first: OutcomeData = rt_eval_resumable(mut rt, "let n = 0; for (let i = 0; i < 2; i++) { n += await ask(i) } return n")
+    assert first.ok
+    trt_host_wait(30u64)
+    let second: OutcomeData = rt_resume_call(mut rt, 1u64, false, "", "1")
+    assert second.ok
+    trt_host_wait(30u64)
+    rt_resume_call(mut rt, 2u64, false, "", "1")
+}
+
+test "runtime: the wait for a host call is not charged to timeout_ms or slice_ms" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, TrtSuspendOs, std.sys.Clock.Live } {
+        let time: VmLimits = diag_limits_default()
+        time.has_timeout_ms = true
+        time.timeout_ms = 20u64
+        let timed: OutcomeData = trt_late_answers(time)
+        assert timed.ok
+        assert timed.value_json == "2"
+
+        let slice: VmLimits = diag_limits_default()
+        slice.has_slice_ms = true
+        slice.slice_ms = 20u64
+        let sliced: OutcomeData = trt_late_answers(slice)
+        assert sliced.ok
+        assert sliced.value_json == "2"
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Native bench tools
 // ---------------------------------------------------------------------------
@@ -798,3 +836,104 @@ return JSON.stringify({ pre, snaps, finalLen: out.length });
     }
 }
 
+/// A fresh runtime with the durable async host function `job` for the resume tests below.
+priv fn trt_job_runtime() -> Runtime needs { std.sys.Clock } {
+    let rt: Runtime = rt_new()
+    rt_register_host_fn(mut rt, "job", 1u32, HOST_FLAG_ASYNC | HOST_FLAG_DURABLE, HOST_MIN_INDIRECT_FP, 0u64)
+    rt
+}
+
+test "runtime: rejections left un-awaited after rt_resume_call become warnings" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, TrtSuspendOs, std.sys.Clock.Live } {
+        // Rejected after the only host call was answered.
+        let a: Runtime = trt_job_runtime()
+        assert rt_eval_resumable_batch(mut a, "await job(1); Promise.reject(new Error('lost')); await null; return 1").ok
+        let a_done: OutcomeData = rt_resume_call(mut a, 1u64, false, "", "1")
+        assert a_done.ok && a_done.value_json == "1"
+        assert a_done.warnings.len() == 1u64
+        assert a_done.warnings[0u64].message == "Unhandled rejection from an un-awaited promise."
+
+        // An un-awaited async function that throws after its host call, while another call is still pending.
+        let b: Runtime = trt_job_runtime()
+        assert rt_eval_resumable_batch(mut b, "async function f() { await job(1); throw new Error('lost') } f(); await job(2); return 1").ok
+        assert rt_resume_call(mut b, 1u64, false, "", "1").ok
+        let b_done: OutcomeData = rt_resume_call(mut b, 2u64, false, "", "2")
+        assert b_done.ok && b_done.value_json == "1"
+        assert b_done.warnings.len() == 1u64
+
+        // A rejection the program handles is not reported.
+        let c: Runtime = trt_job_runtime()
+        assert rt_eval_resumable_batch(mut c, "await job(1); try { await Promise.reject(new Error('seen')) } catch {} return 2").ok
+        let c_done: OutcomeData = rt_resume_call(mut c, 1u64, false, "", "1")
+        assert c_done.ok && c_done.value_json == "2"
+        assert c_done.warnings.len() == 0u64
+
+        // A top-level rejection after a resume is still the run's error, not a warning.
+        let d: Runtime = trt_job_runtime()
+        assert rt_eval_resumable_batch(mut d, "await job(1); throw new Error('top')").ok
+        let d_done: OutcomeData = rt_resume_call(mut d, 1u64, false, "", "1")
+        assert !d_done.ok
+        assert d_done.warnings.len() == 0u64
+
+        // A rejection that settles while another call is pending, then is awaited and caught later.
+        let e: Runtime = trt_job_runtime()
+        assert rt_eval_resumable_batch(mut e, "const a = job(1); const b = job(2); await a; try { await b } catch {} return 3").ok
+        assert rt_resume_call(mut e, 2u64, true, "", "\"no\"").ok
+        let e_done: OutcomeData = rt_resume_call(mut e, 1u64, false, "", "1")
+        assert e_done.ok && e_done.value_json == "3"
+        assert e_done.warnings.len() == 0u64
+    }
+}
+
+test "runtime: a fatal limit during rt_resume_call permanently kills a session" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, TrtSuspendOs, std.sys.Clock.Live } {
+        let src: str = """
+return {
+    async both() { const a = job(1); const b = job(2); await a; while (true) {} return await b },
+    async spin() { await job(1); while (true) {} },
+    async boom() { await job(1); throw new Error("nope") },
+    status() { return "alive" }
+}
+"""
+        // Step limit hit while resuming a suspended session call kills the session for later
+        // calls, remaining pending resumes, and snapshots.
+        let rt: Runtime = trt_job_runtime()
+        let step_lim: VmLimits = diag_limits_default()
+        step_lim.has_max_steps = true
+        step_lim.max_steps = 5000u64
+        assert rt_set_limits(mut rt, step_lim) is .None
+        assert rt_session_start(mut rt, src).ok
+        assert rt_session_call(mut rt, "both", "[]").ok
+        let killed: OutcomeData = rt_resume_call(mut rt, 1u64, false, "", "1")
+        assert !killed.ok && killed.error.kind == DIAG_STEP_EXCEEDED
+        assert rt.session_failed
+        let after_call: OutcomeData = rt_session_call(mut rt, "status", "[]")
+        assert !after_call.ok && after_call.error.kind == DIAG_STEP_EXCEEDED
+        let after_resume: OutcomeData = rt_resume_call(mut rt, 2u64, false, "", "2")
+        assert !after_resume.ok && after_resume.error.kind == DIAG_STEP_EXCEEDED
+        assert rt_snapshot_to_bytes(rt) is .Err(_)
+
+        // Wall-clock timeout_ms hit while resuming also kills the session permanently.
+        let rt2: Runtime = trt_job_runtime()
+        let time_lim: VmLimits = diag_limits_default()
+        time_lim.has_timeout_ms = true
+        time_lim.timeout_ms = 20u64
+        assert rt_set_limits(mut rt2, time_lim) is .None
+        assert rt_session_start(mut rt2, src).ok
+        assert rt_session_call(mut rt2, "spin", "[]").ok
+        let timed: OutcomeData = rt_resume_call(mut rt2, 1u64, false, "", "1")
+        assert !timed.ok && timed.error.kind == DIAG_TIMEOUT_EXCEEDED
+        assert rt2.session_failed
+        let after_time: OutcomeData = rt_session_call(mut rt2, "status", "[]")
+        assert !after_time.ok && after_time.error.kind == DIAG_TIMEOUT_EXCEEDED
+
+        // An ordinary exception thrown after resume still leaves the session alive.
+        let rt3: Runtime = trt_job_runtime()
+        assert rt_session_start(mut rt3, src).ok
+        assert rt_session_call(mut rt3, "boom", "[]").ok
+        let threw: OutcomeData = rt_resume_call(mut rt3, 1u64, false, "", "1")
+        assert !threw.ok && threw.error.kind == DIAG_EXECUTION_FAILURE
+        assert !rt3.session_failed
+        assert trt_result(mut rt3, "status", "[]") == "\"alive\""
+    }
+}

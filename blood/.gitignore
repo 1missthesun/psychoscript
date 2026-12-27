@@ -4,8 +4,13 @@ crates/psychoscript-blood/target/
 crates/psychoscript-blood/Cargo.lock
 *.dylib
 *.so
+*.dll
+*.lib
+*.exp
+*.pdb
 *.a
 *.o
+*.obj
 /pkg/regex/
 /pkg/verify/
 /pkg/.regex.*/

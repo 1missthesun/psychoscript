@@ -3,6 +3,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef _WIN32
+#define PS_HIDDEN
+#else
+#define PS_HIDDEN __attribute__((visibility("hidden")))
+#endif
+
 // ---------------------------------------------------------------------------
 // Host function, namespace, label-hook, fetch-hook, and module-hook trampolines
 // ---------------------------------------------------------------------------
@@ -26,7 +32,7 @@ typedef int64_t (*ps_label_hook_t)(
     const uint8_t *json_ptr, size_t json_len,
     uint8_t *out_ptr, size_t out_len);
 
-__attribute__((visibility("hidden")))
+PS_HIDDEN
 int64_t ps_c_invoke_host(
     uint64_t fp,
     uint64_t user_data,
@@ -46,7 +52,7 @@ int64_t ps_c_invoke_host(
         out_ptr, out_len);
 }
 
-__attribute__((visibility("hidden")))
+PS_HIDDEN
 int64_t ps_c_invoke_ns_keys(
     uint64_t fp,
     uint64_t user_data,
@@ -59,7 +65,7 @@ int64_t ps_c_invoke_ns_keys(
         out_ptr, out_len);
 }
 
-__attribute__((visibility("hidden")))
+PS_HIDDEN
 int64_t ps_c_invoke_label_decide(
     uint64_t fp,
     uint64_t user_data,
@@ -70,7 +76,7 @@ int64_t ps_c_invoke_label_decide(
         user_data, json_ptr, json_len, out_ptr, out_len);
 }
 
-__attribute__((visibility("hidden")))
+PS_HIDDEN
 int64_t ps_c_invoke_label_derive(
     uint64_t fp,
     uint64_t user_data,
@@ -81,7 +87,7 @@ int64_t ps_c_invoke_label_derive(
         user_data, json_ptr, json_len, out_ptr, out_len);
 }
 
-__attribute__((visibility("hidden")))
+PS_HIDDEN
 int64_t ps_c_invoke_fetch(
     uint64_t fp,
     uint64_t user_data,
@@ -92,7 +98,7 @@ int64_t ps_c_invoke_fetch(
         user_data, req_ptr, req_len, out_ptr, out_len);
 }
 
-__attribute__((visibility("hidden")))
+PS_HIDDEN
 int64_t ps_c_invoke_module(
     uint64_t fp,
     uint64_t user_data,
@@ -109,7 +115,7 @@ int64_t ps_c_invoke_module(
 static _Thread_local uint8_t *g_ps_tls_reply = NULL;
 static _Thread_local size_t g_ps_tls_reply_len = 0;
 
-__attribute__((visibility("hidden")))
+PS_HIDDEN
 int64_t ps_c_write_reply(const uint8_t *ptr, size_t len) {
     free(g_ps_tls_reply);
     g_ps_tls_reply = NULL;
@@ -123,12 +129,12 @@ int64_t ps_c_write_reply(const uint8_t *ptr, size_t len) {
     return -102; // PS_CB_TLS_REPLY
 }
 
-__attribute__((visibility("hidden")))
+PS_HIDDEN
 int64_t ps_c_reply_len(void) {
     return (int64_t)g_ps_tls_reply_len;
 }
 
-__attribute__((visibility("hidden")))
+PS_HIDDEN
 int64_t ps_c_take_reply(uint8_t *out_ptr, size_t out_len) {
     size_t n = g_ps_tls_reply_len;
     size_t cp = n < out_len ? n : out_len;
@@ -151,8 +157,23 @@ int64_t ps_c_take_reply(uint8_t *out_ptr, size_t out_len) {
 // CLI and `blood test` (`RtMode.Program`) linking cleanly without referencing
 // private runtime TLS symbols.
 
-__attribute__((weak)) int32_t blood_cdylib_last_trap(void) { return 0; }
-__attribute__((weak)) const char *blood_last_trap_msg(void) { return ""; }
+#ifdef _MSC_VER
+// COFF/MSVC has no ELF-style weak definitions; /alternatename resolves to the
+// fallback only when the real symbol is absent (e.g. `blood test` / CLI).
+#define PS_PRAGMA(x) _Pragma(#x)
+#define PS_ALTNAME(sym) PS_PRAGMA(comment(linker, "/alternatename:" #sym "=ps_fallback_" #sym))
+#define PS_WEAK_DEF(ret, sym, params, body) \
+    ret sym params; \
+    ret ps_fallback_##sym params; \
+    ret ps_fallback_##sym params body \
+    PS_ALTNAME(sym)
+#else
+#define PS_WEAK_DEF(ret, sym, params, body) \
+    __attribute__((weak)) ret sym params body
+#endif
+
+PS_WEAK_DEF(int32_t, blood_cdylib_last_trap, (void), { return 0; })
+PS_WEAK_DEF(const char *, blood_last_trap_msg, (void), { return ""; })
 
 static _Thread_local char g_ps_last_trap[1024];
 static _Thread_local size_t g_ps_last_trap_len = 0;
@@ -173,17 +194,17 @@ static void ps_record_trap(const char *msg) {
     g_ps_last_trap_len = n;
 }
 
-__attribute__((weak)) int64_t ps__inner_eval(uint64_t rt, const uint8_t *src, size_t src_len, uint8_t *out, size_t out_len) { (void)rt; (void)src; (void)src_len; (void)out; (void)out_len; return -999999; }
-__attribute__((weak)) int64_t ps__inner_compile(uint64_t rt, const uint8_t *src, size_t src_len) { (void)rt; (void)src; (void)src_len; return -999999; }
-__attribute__((weak)) int64_t ps__inner_eval_compiled(uint64_t rt, uint32_t prog_id, uint8_t *out, size_t out_len) { (void)rt; (void)prog_id; (void)out; (void)out_len; return -999999; }
-__attribute__((weak)) int64_t ps__inner_eval_resumable(uint64_t rt, const uint8_t *src, size_t src_len, uint8_t *out, size_t out_len) { (void)rt; (void)src; (void)src_len; (void)out; (void)out_len; return -999999; }
-__attribute__((weak)) int64_t ps__inner_resume_call(uint64_t rt, uint64_t call_id, uint32_t is_err, const uint8_t *ek, size_t ek_len, const uint8_t *vj, size_t vj_len, uint8_t *out, size_t out_len) { (void)rt; (void)call_id; (void)is_err; (void)ek; (void)ek_len; (void)vj; (void)vj_len; (void)out; (void)out_len; return -999999; }
-__attribute__((weak)) int64_t ps__inner_snapshot_to_bytes(uint64_t rt, uint8_t *out, size_t out_len) { (void)rt; (void)out; (void)out_len; return -999999; }
-__attribute__((weak)) int32_t ps__inner_snapshot_from_bytes(uint64_t rt, const uint8_t *snap, size_t snap_len) { (void)rt; (void)snap; (void)snap_len; return -999999; }
-__attribute__((weak)) int64_t ps__inner_session_start(uint64_t rt, const uint8_t *src, size_t src_len, uint8_t *out, size_t out_len) { (void)rt; (void)src; (void)src_len; (void)out; (void)out_len; return -999999; }
-__attribute__((weak)) int64_t ps__inner_session_call(uint64_t rt, const uint8_t *nm, size_t nm_len, const uint8_t *aj, size_t aj_len, uint8_t *out, size_t out_len) { (void)rt; (void)nm; (void)nm_len; (void)aj; (void)aj_len; (void)out; (void)out_len; return -999999; }
-__attribute__((weak)) int64_t ps__inner_session_eval_module(uint64_t rt, const uint8_t *nm, size_t nm_len, const uint8_t *src, size_t src_len, uint8_t *out, size_t out_len) { (void)rt; (void)nm; (void)nm_len; (void)src; (void)src_len; (void)out; (void)out_len; return -999999; }
-__attribute__((weak)) int64_t ps__inner_trap_self_test(uint32_t kind) { (void)kind; return -999999; }
+PS_WEAK_DEF(int64_t, ps__inner_eval, (uint64_t rt, const uint8_t *src, size_t src_len, uint8_t *out, size_t out_len), { (void)rt; (void)src; (void)src_len; (void)out; (void)out_len; return -999999; })
+PS_WEAK_DEF(int64_t, ps__inner_compile, (uint64_t rt, const uint8_t *src, size_t src_len), { (void)rt; (void)src; (void)src_len; return -999999; })
+PS_WEAK_DEF(int64_t, ps__inner_eval_compiled, (uint64_t rt, uint32_t prog_id, uint8_t *out, size_t out_len), { (void)rt; (void)prog_id; (void)out; (void)out_len; return -999999; })
+PS_WEAK_DEF(int64_t, ps__inner_eval_resumable, (uint64_t rt, const uint8_t *src, size_t src_len, uint8_t *out, size_t out_len), { (void)rt; (void)src; (void)src_len; (void)out; (void)out_len; return -999999; })
+PS_WEAK_DEF(int64_t, ps__inner_resume_call, (uint64_t rt, uint64_t call_id, uint32_t is_err, const uint8_t *ek, size_t ek_len, const uint8_t *vj, size_t vj_len, uint8_t *out, size_t out_len), { (void)rt; (void)call_id; (void)is_err; (void)ek; (void)ek_len; (void)vj; (void)vj_len; (void)out; (void)out_len; return -999999; })
+PS_WEAK_DEF(int64_t, ps__inner_snapshot_to_bytes, (uint64_t rt, uint8_t *out, size_t out_len), { (void)rt; (void)out; (void)out_len; return -999999; })
+PS_WEAK_DEF(int32_t, ps__inner_snapshot_from_bytes, (uint64_t rt, const uint8_t *snap, size_t snap_len), { (void)rt; (void)snap; (void)snap_len; return -999999; })
+PS_WEAK_DEF(int64_t, ps__inner_session_start, (uint64_t rt, const uint8_t *src, size_t src_len, uint8_t *out, size_t out_len), { (void)rt; (void)src; (void)src_len; (void)out; (void)out_len; return -999999; })
+PS_WEAK_DEF(int64_t, ps__inner_session_call, (uint64_t rt, const uint8_t *nm, size_t nm_len, const uint8_t *aj, size_t aj_len, uint8_t *out, size_t out_len), { (void)rt; (void)nm; (void)nm_len; (void)aj; (void)aj_len; (void)out; (void)out_len; return -999999; })
+PS_WEAK_DEF(int64_t, ps__inner_session_eval_module, (uint64_t rt, const uint8_t *nm, size_t nm_len, const uint8_t *src, size_t src_len, uint8_t *out, size_t out_len), { (void)rt; (void)nm; (void)nm_len; (void)src; (void)src_len; (void)out; (void)out_len; return -999999; })
+PS_WEAK_DEF(int64_t, ps__inner_trap_self_test, (uint32_t kind), { (void)kind; return -999999; })
 
 #define PS_GUARD(ret_ty, call_expr) do { \
     ret_ty _r = (call_expr); \
@@ -196,7 +217,7 @@ __attribute__((weak)) int64_t ps__inner_trap_self_test(uint32_t kind) { (void)ki
 
 #define PS_GUARD_I64(call_expr) PS_GUARD(int64_t, call_expr)
 
-__attribute__((visibility("hidden")))
+PS_HIDDEN
 int64_t ps_c_read_last_trap(uint8_t *out_ptr, size_t out_len) {
     size_t n = g_ps_last_trap_len;
     if (n == 0) return 0;
@@ -205,57 +226,57 @@ int64_t ps_c_read_last_trap(uint8_t *out_ptr, size_t out_len) {
     return (int64_t)n;
 }
 
-__attribute__((visibility("hidden")))
+PS_HIDDEN
 int64_t ps_c_guard_eval(uint64_t rt, const uint8_t *src, size_t src_len, uint8_t *out, size_t out_len) {
     PS_GUARD_I64(ps__inner_eval(rt, src, src_len, out, out_len));
 }
 
-__attribute__((visibility("hidden")))
+PS_HIDDEN
 int64_t ps_c_guard_compile(uint64_t rt, const uint8_t *src, size_t src_len) {
     PS_GUARD_I64(ps__inner_compile(rt, src, src_len));
 }
 
-__attribute__((visibility("hidden")))
+PS_HIDDEN
 int64_t ps_c_guard_eval_compiled(uint64_t rt, uint32_t prog_id, uint8_t *out, size_t out_len) {
     PS_GUARD_I64(ps__inner_eval_compiled(rt, prog_id, out, out_len));
 }
 
-__attribute__((visibility("hidden")))
+PS_HIDDEN
 int64_t ps_c_guard_eval_resumable(uint64_t rt, const uint8_t *src, size_t src_len, uint8_t *out, size_t out_len) {
     PS_GUARD_I64(ps__inner_eval_resumable(rt, src, src_len, out, out_len));
 }
 
-__attribute__((visibility("hidden")))
+PS_HIDDEN
 int64_t ps_c_guard_resume_call(uint64_t rt, uint64_t call_id, uint32_t is_err, const uint8_t *ek, size_t ek_len, const uint8_t *vj, size_t vj_len, uint8_t *out, size_t out_len) {
     PS_GUARD_I64(ps__inner_resume_call(rt, call_id, is_err, ek, ek_len, vj, vj_len, out, out_len));
 }
 
-__attribute__((visibility("hidden")))
+PS_HIDDEN
 int64_t ps_c_guard_snapshot_to_bytes(uint64_t rt, uint8_t *out, size_t out_len) {
     PS_GUARD_I64(ps__inner_snapshot_to_bytes(rt, out, out_len));
 }
 
-__attribute__((visibility("hidden")))
+PS_HIDDEN
 int32_t ps_c_guard_snapshot_from_bytes(uint64_t rt, const uint8_t *snap, size_t snap_len) {
     PS_GUARD(int32_t, ps__inner_snapshot_from_bytes(rt, snap, snap_len));
 }
 
-__attribute__((visibility("hidden")))
+PS_HIDDEN
 int64_t ps_c_guard_session_start(uint64_t rt, const uint8_t *src, size_t src_len, uint8_t *out, size_t out_len) {
     PS_GUARD_I64(ps__inner_session_start(rt, src, src_len, out, out_len));
 }
 
-__attribute__((visibility("hidden")))
+PS_HIDDEN
 int64_t ps_c_guard_session_call(uint64_t rt, const uint8_t *nm, size_t nm_len, const uint8_t *aj, size_t aj_len, uint8_t *out, size_t out_len) {
     PS_GUARD_I64(ps__inner_session_call(rt, nm, nm_len, aj, aj_len, out, out_len));
 }
 
-__attribute__((visibility("hidden")))
+PS_HIDDEN
 int64_t ps_c_guard_session_eval_module(uint64_t rt, const uint8_t *nm, size_t nm_len, const uint8_t *src, size_t src_len, uint8_t *out, size_t out_len) {
     PS_GUARD_I64(ps__inner_session_eval_module(rt, nm, nm_len, src, src_len, out, out_len));
 }
 
-__attribute__((visibility("hidden")))
+PS_HIDDEN
 int64_t ps_c_guard_trap_self_test(uint32_t kind) {
     PS_GUARD_I64(ps__inner_trap_self_test(kind));
 }
