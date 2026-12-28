@@ -262,6 +262,9 @@ export const hostGlobals = <R>(
   // around their calls (permission checks, say) runs when the program calls them, and the host could call one
   // without it.
   const hosted = new WeakMap<object, Function>()
+  // Rebuilds the program-side native for a result function kept in `hosted` (such as `body.getReader`) if a host
+  // returns it back to the program, keeping its cached `closed` getter.
+  const nativeFor = new WeakMap<Function, () => Native>()
   // The streaming response behind each program function made for one and each host function its own functions return,
   // so a suspend whose state reaches any of them knows the program still holds the response.
   const heldBy = new WeakMap<Obj, HeldResponse>()
@@ -601,7 +604,8 @@ export const hostGlobals = <R>(
     }
     if (typeof value === "function") {
       const within = place.within
-      const made = wrap(plain(value), label, { label, path: place.global, owner: within?.owner }, value)
+      const made =
+        nativeFor.get(value)?.() ?? wrap(plain(value), label, { label, path: place.global, owner: within?.owner }, value)
       if (place.installed !== true) hosted.set(made, value)
       const held = responseOf.get(value)
       if (held !== undefined) heldBy.set(made, held)
@@ -682,10 +686,24 @@ export const hostGlobals = <R>(
             "cancel",
             next(async (reason?: unknown) => end(await body.cancel(reason)), `${label}.body.cancel`),
           )
+          const attachReader = () => {
+            const reader = body.getReader()
+            const methods = {
+              read: async () => {
+                const step = await reader.read()
+                return step.done ? end(step) : step
+              },
+              cancel: async (reason?: unknown) => end(await reader.cancel(reason)),
+              releaseLock: () => reader.releaseLock(),
+            }
+            tie(methods.read)
+            tie(methods.cancel)
+            tie(methods.releaseLock)
+            return { reader, methods }
+          }
           // Made here rather than by a host function so the reader can hold `closed`, one promise for every read.
-          define(
-            stream,
-            "getReader",
+          // Registered in `hosted` so a `takesFunctions` host function can stream the body while still updating `ended`.
+          const makeGetReader = () =>
             native(builtins, {
               runtime: "host",
               name: "getReader",
@@ -694,18 +712,8 @@ export const hostGlobals = <R>(
                 if (options instanceof Obj && get(options, "mode") !== undefined)
                   throw typeError("Only the default stream reader is supported.")
                 if (body.locked) throw typeError("ReadableStream is locked.")
-                const reader = body.getReader()
-                const made = next(
-                  {
-                    read: async () => {
-                      const step = await reader.read()
-                      return step.done ? end(step) : step
-                    },
-                    cancel: async (reason?: unknown) => end(await reader.cancel(reason)),
-                    releaseLock: () => reader.releaseLock(),
-                  },
-                  `${label}.body.getReader()`,
-                ) as Obj
+                const { reader, methods } = attachReader()
+                const made = next(methods, `${label}.body.getReader()`) as Obj
                 const watch = plain(() => reader.closed)
                 let closed: Value | undefined
                 const getter = native(builtins, {
@@ -727,8 +735,26 @@ export const hostGlobals = <R>(
                 defineAccessorHalf(made, "closed", "get", getter, false)
                 return hold(made)
               },
-            }),
-          )
+            })
+          const getReader = makeGetReader()
+          if (place.installed !== true) {
+            const hostGetReader = tie(function getReader(options: unknown = undefined) {
+              if (
+                ((typeof options === "object" && options !== null) || typeof options === "function") &&
+                (options as { readonly mode?: unknown }).mode !== undefined
+              )
+                throw new TypeError("Only the default stream reader is supported.")
+              if (body.locked) throw new TypeError("ReadableStream is locked.")
+              const { reader, methods } = attachReader()
+              return Object.defineProperty(methods, "closed", {
+                get: () => reader.closed,
+                configurable: true,
+              })
+            })
+            hosted.set(getReader, hostGetReader)
+            nativeFor.set(hostGetReader, makeGetReader)
+          }
+          define(stream, "getReader", getReader)
           define(stream, "tee", next(unsupported("ReadableStream.tee()"), `${label}.body.tee`))
           define(stream, "pipeThrough", next(unsupported("ReadableStream.pipeThrough()"), `${label}.body.pipeThrough`))
           define(
