@@ -403,6 +403,13 @@ const programs: Array<string> = [
      try { out.push(echo(v)) } catch (e) { out.push([e.name, e.message]) }
    }
    return out`,
+  `const r = await fetch(${JSON.stringify(text)}); const b = echo(r.body); const reader = b.getReader()
+   const same = reader.closed === reader.closed
+   const reads = []
+   for (let i = 0; i < 3; i++) { const { done, value } = await reader.read(); reads.push([done, value === undefined ? null : [...value]]) }
+   await reader.closed
+   return [Object.keys(b), typeof b.getReader, b.getReader.name, b.getReader.length, b.getReader === r.body.getReader, Object.keys(reader), same, r.bodyUsed, reads]`,
+  `const r = await fetch(${JSON.stringify(text)}); const b = await send(r.body); return [Object.keys(b), typeof b.getReader]`,
   `const r = await fetch(${JSON.stringify(text)}); return [typeof r.clone, typeof r.formData, typeof r.blob, r.type, typeof r.body.tee, typeof r.body.pipeTo, r.body.values]`,
   `const r = await fetch(${JSON.stringify(text)}); const copy = { ...r }; return [Object.keys(copy), copy.bodyUsed]`,
   `const r = await fetch(${JSON.stringify(text)}); const reader = r.body.getReader(); reader.releaseLock(); reader.releaseLock(); return [await reader.cancel().catch((e) => e.message), r.body.locked]`,
