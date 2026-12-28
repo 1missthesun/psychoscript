@@ -202,7 +202,10 @@ template's host tag receives both the cooked strings and their original `raw` st
   body streams (`text()`, `json()`, `bytes()`, `clone()`, `body` readers, `for await`). A suspend fails with a
   `SuspendError`, leaving the run running, while the state it would save still reaches the response, its body, or a
   reader or iterator taken from it, and the body can still deliver data. A response the program dropped, or whose
-  body it read to the end or cancelled, never blocks. An idle `session.save()` still saves a held response as lost: using it after a restore throws.
+  body it read to the end or cancelled, never blocks. Passing a response or its `body` back to a host function with
+  `takesFunctions: true` keeps `body.getReader` callable on the host (returning `{ read, cancel, releaseLock }` with a
+  non-enumerable `closed` getter), and reading it to `done: true` or cancelling it clears the suspend block the same
+  way. An idle `session.save()` still saves a held response as lost: using it after a restore throws.
 - **`translate`** (runtime option): what happens to a program function or promise inside an argument. By default both
   fail the call; `{ functions: "drop", promises: "await" }` drops functions (as `JSON.stringify` does) and awaits
   promises. `functions: "mark"` puts `Host.functionMarker` where each function was, in arguments and in the run's
