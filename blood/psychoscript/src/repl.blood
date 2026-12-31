@@ -1,0 +1,938 @@
+/// Persistent REPL sessions (`rt_repl_*`), mirroring the TypeScript reference's
+/// `src/runtime/session.ts` and `compileCell` for single-active-cell execution.
+///
+/// Top-level `var`, `let`, `const`, `function`, and `class` declarations live in
+/// persistent `vm.cells` slots seeded into each cell's program frame before
+/// execution, so closures capture live cells without adding any VM opcodes.
+namespace ps
+
+priv const REPL_KIND_VAR: u8 = 0u8
+priv const REPL_KIND_LET: u8 = 1u8
+priv const REPL_KIND_CONST: u8 = 2u8
+priv const REPL_KIND_FUNC: u8 = 3u8
+priv const REPL_KIND_CLASS: u8 = 4u8
+
+priv const REPL_CANCEL_MSG: str = "Host call was cancelled when the previous cell ended."
+priv const REPL_MAX_NEXT_SOURCE: u64 = 1_000_000_000u64
+
+/// One outer binding passed into `comp_compile_cell` (and stored pruned per saved source).
+priv struct ReplOuterEntry {
+    name: str
+    kind: u8
+}
+
+/// One program-frame local slot that `vm_run_cell` must seed with a `vm.cells` index.
+priv struct CellSlotBinding {
+    name: str
+    kind: u8
+    slot: u32
+}
+
+/// Output of `comp_compile_cell`.
+priv struct CellCompileResult {
+    ok: bool
+    program: ProgramData
+    error: Diagnostic
+    decls: Vec<CellSlotBinding>
+    outer: Vec<CellSlotBinding>
+}
+
+/// One live persistent top-level binding in a REPL session.
+priv struct ReplBinding {
+    name: str
+    name_id: u32
+    kind: u8
+    cell_idx: u32
+    cell_id: str
+}
+
+/// An uninitialized lexical cell left behind by a failed cell, adopted by a later
+/// declaration of the same name so closures created before the failure stay linked.
+priv struct ReplOrphan {
+    name: str
+    kind: u8
+    cell_idx: u32
+}
+
+/// One compiled cell source kept in merge order so snapshots recompile identical `proto_id`s.
+priv struct ReplSource {
+    id: str
+    code: str
+    hash: u64
+    typescript: bool
+    labels_enabled: bool
+    outer: Vec<ReplOuterEntry>
+}
+
+/// Rollback record for a binding added or replaced by the currently running cell.
+priv struct ReplAddedEntry {
+    name: str
+    kind: u8
+    cell_idx: u32
+    has_prev: bool
+    prev_kind: u8
+    prev_cell_idx: u32
+    prev_cell_id: str
+}
+
+/// Rollback record for a hoisted (`var` <-> `function`) kind change on a shared cell.
+priv struct ReplRekindedEntry {
+    name: str
+    cell_idx: u32
+    prev_kind: u8
+    prev_val: Slot
+}
+
+/// Previous `vm.globals` entry displaced by a temporary per-cell binding.
+priv struct ReplSavedGlobal {
+    name: str
+    name_id: u32
+    had_prev: bool
+    prev_val: Slot
+}
+
+/// Persistent REPL state carried on `Vm` (inactive for one-shot runs and plugin sessions).
+priv struct ReplState {
+    enabled: bool
+    next_source: u64
+    host_globals: Vec<str>
+    sources: Vec<ReplSource>
+    bindings: Vec<ReplBinding>
+    orphans: Vec<ReplOrphan>
+    in_flight: bool
+    active_coro: i32
+    added: Vec<ReplAddedEntry>
+    rekinded: Vec<ReplRekindedEntry>
+    saved_globals: Vec<ReplSavedGlobal>
+}
+
+priv fn repl_state_new() -> ReplState {
+    ReplState {
+        enabled: false
+        next_source: 1u64
+        host_globals: []
+        sources: []
+        bindings: []
+        orphans: []
+        in_flight: false
+        active_coro: -1i32
+        added: []
+        rekinded: []
+        saved_globals: []
+    }
+}
+
+priv fn repl_kind_valid(kind: u8) -> bool {
+    kind <= REPL_KIND_CLASS
+}
+
+priv fn repl_kind_is_hoisted(kind: u8) -> bool {
+    kind == REPL_KIND_VAR || kind == REPL_KIND_FUNC
+}
+
+priv fn repl_kind_name(kind: u8) -> str {
+    if kind == REPL_KIND_VAR { return "var" }
+    if kind == REPL_KIND_LET { return "let" }
+    if kind == REPL_KIND_CONST { return "const" }
+    if kind == REPL_KIND_FUNC { return "function" }
+    "class"
+}
+
+priv fn repl_kind_to_comp_lk(kind: u8) -> u8 {
+    if kind == REPL_KIND_VAR { return COMP_LK_VAR }
+    if kind == REPL_KIND_LET { return COMP_LK_LET }
+    if kind == REPL_KIND_CONST { return COMP_LK_CONST }
+    if kind == REPL_KIND_FUNC { return COMP_LK_FUNC }
+    COMP_LK_CLASS
+}
+
+priv fn repl_has_str(list: Vec<str>, target: str) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = list.len()
+    while i < n {
+        if list[i] == target { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn repl_has_pair_name(list: Vec<(str, Slot)>, target: str) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = list.len()
+    while i < n {
+        if list[i].0 == target { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn repl_find_binding(st: ReplState, name: str) -> i64 {
+    let i: u64 = 0u64
+    let n: u64 = st.bindings.len()
+    while i < n {
+        if st.bindings[i].name == name { return i.to_i64() }
+        i += 1u64
+    }
+    -1i64
+}
+
+/// Zero-allocation fallback for `OP_GET_GLOBAL` / `OP_TYPEOF_GLOBAL` so a closure compiled
+/// in an earlier cell sees a top-level binding declared in a later cell.
+priv fn repl_lookup_slot(vm: Vm, name_id: u32) -> Option<Slot> {
+    let i: u64 = 0u64
+    let n: u64 = vm.repl.bindings.len()
+    while i < n {
+        if vm.repl.bindings[i].name_id == name_id {
+            let cid: u64 = vm.repl.bindings[i].cell_idx.to_u64()
+            if cid < vm.cells.len() {
+                return .Some(vm.cells[cid])
+            }
+            return .Some(SLOT_UNDEF)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn repl_add_host_global_name(mut st: ReplState, name: str) {
+    if name.len() == 0u64 { return }
+    if !repl_has_str(st.host_globals, name) {
+        st.host_globals.push(name.clone())
+    }
+}
+
+priv fn repl_add_runtime_host_globals(mut st: ReplState, fns: Vec<HostFnEntry>, nss: Vec<HostNsEntry>) {
+    let i: u64 = 0u64
+    while i < fns.len() {
+        repl_add_host_global_name(mut st, fns[i].name)
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < nss.len() {
+        repl_add_host_global_name(mut st, nss[j].name)
+        j += 1u64
+    }
+}
+
+/// Copies `lim` into `vm.limits` and refreshes `vm.meter` so `rt_set_limits` changes to
+/// `max_heap_bytes` take effect immediately on the next REPL cell.
+priv fn repl_sync_limits(mut vm: Vm, lim: VmLimits) {
+    vm.limits = vm_limits_copy(lim)
+    vm.meter.has_limit = lim.has_max_heap_bytes
+    vm.meter.limit = if lim.has_max_heap_bytes { lim.max_heap_bytes } else { 0u64 }
+}
+
+priv fn repl_remove_binding_at(mut st: ReplState, at: u64) {
+    let n: u64 = st.bindings.len()
+    if at >= n { return }
+    let kept: Vec<ReplBinding> = Vec.with_capacity<ReplBinding>(n - 1u64)
+    let i: u64 = 0u64
+    while i < n {
+        if i != at {
+            kept.push(st.bindings[i].clone())
+        }
+        i += 1u64
+    }
+    st.bindings = kept
+}
+
+priv fn repl_put_orphan(mut st: ReplState, name: str, kind: u8, cell_idx: u32) {
+    let i: u64 = 0u64
+    let n: u64 = st.orphans.len()
+    while i < n {
+        if st.orphans[i].name == name && st.orphans[i].kind == kind {
+            st.orphans[i].cell_idx = cell_idx
+            return
+        }
+        i += 1u64
+    }
+    st.orphans.push(ReplOrphan { name: name.clone(), kind: kind, cell_idx: cell_idx })
+}
+
+/// Adopts a saved orphan cell for `name`, preferring an exact `kind` match (matching TS `takeOrphan`).
+priv fn repl_take_orphan(mut st: ReplState, name: str, kind: u8) -> Option<u32> {
+    let n: u64 = st.orphans.len()
+    let pick: i64 = -1i64
+    let i: u64 = 0u64
+    while i < n {
+        if st.orphans[i].name == name {
+            if st.orphans[i].kind == kind {
+                pick = i.to_i64()
+                break
+            }
+            if pick < 0i64 {
+                pick = i.to_i64()
+            }
+        }
+        i += 1u64
+    }
+    if pick < 0i64 { return .None }
+    let at: u64 = pick.to_u64()
+    let cid: u32 = st.orphans[at].cell_idx
+    let kept: Vec<ReplOrphan> = Vec.with_capacity<ReplOrphan>(n - 1u64)
+    let j: u64 = 0u64
+    while j < n {
+        if j != at {
+            kept.push(st.orphans[j].clone())
+        }
+        j += 1u64
+    }
+    st.orphans = kept
+    .Some(cid)
+}
+
+/// Parses `cell_bindings_json` into `(name, value)` pairs, skipping protected host globals so
+/// host globals always win over per-cell bindings.
+priv fn repl_parse_cell_bindings(mut vm: Vm, json: str) -> Result<Vec<(str, Slot)>, str> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let out: Vec<(str, Slot)> = []
+    if json.len() == 0u64 { return .Ok(out) }
+    let text: str = std.text.trim(json)
+    if text.len() == 0u64 || text == "null" { return .Ok(out) }
+    if text.byte(0u64) != 0x7bu8 { return .Err("Bindings must be a JSON object.") }
+    let parsed: Option<Slot> = bi_json_parse_str(mut vm, text)
+    if vm.has_fatal {
+        let fmsg: str = vm.fatal.message.clone()
+        vm.has_fatal = false
+        vm.fatal = diag_new(DIAG_EXECUTION_FAILURE, "")
+        return .Err(fmsg)
+    }
+    let raw_obj: Slot = match parsed {
+        .Some(x) => x,
+        .None => return .Err("Bindings are not valid JSON."),
+    }
+    if !val_is_obj(raw_obj) { return .Err("Bindings must be a JSON object.") }
+    let obj: Slot = if text.contains("__ps_labeled") {
+        let h: Slot = lbl_hydrate_from_host_slot(mut vm, raw_obj, "Bindings", 0u32)
+        if vm.has_fatal {
+            let fmsg: str = vm.fatal.message.clone()
+            vm.has_fatal = false
+            vm.fatal = diag_new(DIAG_EXECUTION_FAILURE, "")
+            return .Err(fmsg)
+        }
+        if vm.has_exception {
+            let emsg: str = rt_show_err_msg(vm, vm.exception)
+            vm.has_exception = false
+            vm.exception = SLOT_UNDEF
+            return .Err(emsg)
+        }
+        h
+    } else {
+        raw_obj
+    }
+    if !val_is_obj(obj) { return .Err("Bindings must be a JSON object.") }
+    let id: u32 = val_as_id(obj)
+    if ops_obj_kind(vm, id) != KIND_ORDINARY { return .Err("Bindings must be a JSON object.") }
+    let keys: Vec<PropKey> = ops_own_keys_canonical(vm, id, false, false)
+    let i: u64 = 0u64
+    let n: u64 = keys.len()
+    while i < n {
+        let key: PropKey = keys[i]
+        let name: str = str_get_utf8(vm.strs, key.key)
+        if !repl_has_str(vm.repl.host_globals, name) {
+            let got: Option<Slot> = ops_get_prop(mut vm, obj, key.key, false)
+            if vm.has_fatal || vm.has_exception {
+                vm.has_fatal = false
+                vm.fatal = diag_new(DIAG_EXECUTION_FAILURE, "")
+                vm.has_exception = false
+                vm.exception = SLOT_UNDEF
+                return .Err("A binding could not be read.")
+            }
+            let value: Slot = match got {
+                .Some(x) => x,
+                .None => return .Err("A binding could not be read."),
+            }
+            out.push((name, value))
+        }
+        i += 1u64
+    }
+    .Ok(out)
+}
+
+/// Installs temporary per-cell bindings into `vm.globals`, recording displaced entries for restore.
+priv fn repl_install_cell_bindings(mut vm: Vm, pairs: Vec<(str, Slot)>) {
+    vm.repl.saved_globals.clear()
+    let i: u64 = 0u64
+    let n: u64 = pairs.len()
+    while i < n {
+        let name: str = pairs[i].0.clone()
+        let val: Slot = pairs[i].1
+        let nid: u32 = str_intern(mut vm.strs, name)
+        let prev: Option<Slot> = vm.globals.lookup(nid)
+        let had: bool = prev is .Some(_)
+        let pv: Slot = match prev {
+            .Some(v) => v,
+            .None => SLOT_UNDEF,
+        }
+        vm.repl.saved_globals.push(ReplSavedGlobal {
+            name: name
+            name_id: nid
+            had_prev: had
+            prev_val: pv
+        })
+        vm.globals.insert(nid, val)
+        i += 1u64
+    }
+    vm.glob_cache_idx = 0xffff_ffffu32
+}
+
+/// Restores `vm.globals` entries displaced by the finished cell in reverse order.
+priv fn repl_restore_cell_bindings(mut vm: Vm) {
+    let i: u64 = vm.repl.saved_globals.len()
+    while i > 0u64 {
+        i -= 1u64
+        let sg: ReplSavedGlobal = vm.repl.saved_globals[i].clone()
+        if !repl_has_str(vm.repl.host_globals, sg.name) {
+            if sg.had_prev {
+                vm.globals.insert(sg.name_id, sg.prev_val)
+            } else {
+                if vm.globals.remove(sg.name_id) is .Some(_) { () }
+            }
+        }
+    }
+    vm.repl.saved_globals.clear()
+    vm.glob_cache_idx = 0xffff_ffffu32
+}
+
+/// Rejects any still-unsettled host calls left when a REPL cell finishes or is cancelled,
+/// marking their promises handled so they do not emit spurious warnings in later cells while
+/// remaining catchable if a later cell awaits a saved promise.
+priv fn repl_cancel_pending_calls(mut vm: Vm) {
+    let i: u64 = 0u64
+    let n: u64 = vm.pending_calls.len()
+    while i < n {
+        if !vm.pending_calls[i].settled {
+            vm.pending_calls[i].settled = true
+            let pid: u32 = vm.pending_calls[i].promise_id
+            if prom_is_promise(vm, val_obj(pid)) {
+                let err: Slot = vm_make_error(mut vm, "Error", REPL_CANCEL_MSG)
+                prom_reject(mut vm, pid, err)
+                let payload: u64 = prom_payload(vm, pid)
+                if payload < vm.heap.promises.len() {
+                    vm.heap.promises[payload].handled = true
+                }
+            }
+        }
+        i += 1u64
+    }
+    vm.pending_calls.clear()
+}
+
+/// Finishes/rolls back the active REPL cell and returns `vm` to a clean idle state.
+priv fn repl_cleanup_cell(mut vm: Vm, ok: bool, was_fatal: bool) {
+    if !ok {
+        let ri: u64 = 0u64
+        let rn: u64 = vm.repl.rekinded.len()
+        while ri < rn {
+            let rk: ReplRekindedEntry = vm.repl.rekinded[ri].clone()
+            let at: i64 = repl_find_binding(vm.repl, rk.name)
+            if at >= 0i64 {
+                let bi: u64 = at.to_u64()
+                if vm.repl.bindings[bi].cell_idx == rk.cell_idx {
+                    let ci: u64 = rk.cell_idx.to_u64()
+                    if ci < vm.cells.len() && vm.cells[ci].raw == rk.prev_val.raw {
+                        vm.repl.bindings[bi].kind = rk.prev_kind
+                    }
+                }
+            }
+            ri += 1u64
+        }
+    }
+    let ai: u64 = 0u64
+    let an: u64 = vm.repl.added.len()
+    while ai < an {
+        let ad: ReplAddedEntry = vm.repl.added[ai].clone()
+        let ci: u64 = ad.cell_idx.to_u64()
+        let cur: Slot = if ci < vm.cells.len() { vm.cells[ci] } else { SLOT_UNINIT }
+        let uninit: bool = val_is_uninit(cur) || (!ok && ad.has_prev && ad.kind == REPL_KIND_VAR && val_is_undef(cur))
+        if uninit {
+            let at: i64 = repl_find_binding(vm.repl, ad.name)
+            if at >= 0i64 {
+                let bi: u64 = at.to_u64()
+                if vm.repl.bindings[bi].cell_idx == ad.cell_idx {
+                    if ad.has_prev {
+                        vm.repl.bindings[bi].kind = ad.prev_kind
+                        vm.repl.bindings[bi].cell_idx = ad.prev_cell_idx
+                        vm.repl.bindings[bi].cell_id = ad.prev_cell_id.clone()
+                    } else {
+                        repl_remove_binding_at(mut vm.repl, bi)
+                        repl_put_orphan(mut vm.repl, ad.name, ad.kind, ad.cell_idx)
+                    }
+                }
+            }
+        }
+        ai += 1u64
+    }
+    vm.repl.added.clear()
+    vm.repl.rekinded.clear()
+
+    // Clear fatal/exception/label-abort before settling cancelled promises.
+    vm.has_fatal = false
+    vm.fatal = diag_new(DIAG_EXECUTION_FAILURE, "")
+    vm.has_exception = false
+    vm.exception = SLOT_UNDEF
+    vm.labels.has_aborted = false
+    vm.labels.aborted = diag_new(DIAG_EXECUTION_FAILURE, "")
+
+    // Complete any generator frames left executing (e.g. when a fatal limit broke out of the
+    // dispatch loop without unwinding) so they cannot stay stuck in GEN_EXECUTING or break snapshots.
+    let fi: u64 = 0u64
+    let fn_len: u64 = vm.frames.len()
+    while fi < fn_len {
+        let fk: u8 = vm.frames[fi].kind
+        if fk == FRAME_GENERATOR || fk == FRAME_GEN_ITER {
+            vm_finish_generator(mut vm, vm.frames[fi].aux_id)
+        }
+        fi += 1u64
+    }
+    if was_fatal {
+        let oi: u64 = vm.heap.builtin_watermark.to_u64()
+        let on: u64 = vm.heap.objs.len()
+        while oi < on {
+            if vm.heap.objs[oi].alive {
+                let okind: u8 = vm.heap.objs[oi].kind
+                if okind == KIND_GENERATOR || okind == KIND_ASYNC_GENERATOR {
+                    let gp: u64 = vm.heap.objs[oi].payload.to_u64()
+                    if gp < vm.heap.generators.len() && vm.heap.generators[gp].state == GEN_EXECUTING {
+                        vm_finish_generator(mut vm, oi.to_u32())
+                    }
+                }
+            }
+            oi += 1u64
+        }
+    }
+
+    // Retire the cell's own program coroutine, settle its internal promise if still pending (so
+    // `vm.pending_promises` stays exact), and detach `promise_id` so the cell's return value is
+    // never permanently rooted across future cells.
+    if vm.repl.active_coro >= 0i32 {
+        let ac: u64 = vm.repl.active_coro.to_u64()
+        if ac < vm.coroutines.len() {
+            let pid: i32 = vm.coroutines[ac].promise_id
+            if pid >= 0i32 && prom_is_promise(vm, val_obj(pid.to_u32())) {
+                let pid_u: u32 = pid.to_u32()
+                let payload: u64 = prom_payload(vm, pid_u)
+                if payload < vm.heap.promises.len() {
+                    if vm.heap.promises[payload].state == PROM_PENDING {
+                        prom_reject(mut vm, pid_u, SLOT_UNDEF)
+                    }
+                    vm.heap.promises[payload].handled = true
+                }
+            }
+            vm.coroutines[ac].promise_id = -1i32
+            vm.coroutines[ac].done = true
+            vm.coroutines[ac].is_program = false
+            vm.coroutines[ac].saved = heap_saved_frame_blank()
+        }
+    }
+    vm.repl.active_coro = -1i32
+
+    // Detach any other parked child coroutines from the ended cell (matching TS clearing
+    // `scheduler.parked`). Do not recycle indices into `vm.coro_free` while a live user promise
+    // may still hold a `REACT_AWAIT` pointing at that index.
+    let ci: u64 = 0u64
+    let cn: u64 = vm.coroutines.len()
+    while ci < cn {
+        if !vm.coroutines[ci].done || vm.coroutines[ci].is_program {
+            vm.coroutines[ci].promise_id = -1i32
+            vm.coroutines[ci].done = true
+            vm.coroutines[ci].is_program = false
+            vm.coroutines[ci].saved = heap_saved_frame_blank()
+        }
+        ci += 1u64
+    }
+
+    repl_cancel_pending_calls(mut vm)
+    repl_restore_cell_bindings(mut vm)
+
+    // Mark any remaining rejected promises from this cell handled (matching TS
+    // `scheduler.unhandled.clear()`) so failed or cancelled cells do not warn in later cells.
+    let pi: u64 = 0u64
+    let pn: u64 = vm.heap.objs.len()
+    while pi < pn {
+        if vm.heap.objs[pi].alive && vm.heap.objs[pi].kind == KIND_PROMISE {
+            let pp: u64 = vm.heap.objs[pi].payload.to_u64()
+            if pp < vm.heap.promises.len() && vm.heap.promises[pp].state == PROM_REJECTED {
+                vm.heap.promises[pp].handled = true
+            }
+        }
+        pi += 1u64
+    }
+
+    vm.frames.clear()
+    vm.stack.clear()
+    vm.handlers.clear()
+    vm.jobs.clear()
+    vm.jobs_head = 0u64
+    vm.has_running_job = false
+    vm.native_depth = 0u32
+    vm.pending_new_target = SLOT_UNDEF
+    vm.host_args_busy = false
+    vm.suspended = false
+    vm.program_done = true
+    vm.program_rejected = false
+    vm.program_result = SLOT_UNDEF
+    vm.repl.in_flight = false
+    vm.glob_cache_idx = 0xffff_ffffu32
+}
+
+/// Shared post-step decision for `rt_repl_eval_mode` and `rt_resume_call`: suspends when the cell
+/// is still awaiting a pending host call (including when it directly returned a pending promise
+/// such as `return job(1)`), and otherwise finishes and cleans up the cell.
+priv fn rt_repl_settle_or_suspend(mut rt: Runtime) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if rt.active_vm.has_fatal || rt.active_vm.has_exception || rt.active_vm.program_rejected {
+        return rt_repl_finish_cell(mut rt, false)
+    }
+    if !rt.active_vm.program_done {
+        if rt_has_pending(rt.active_vm) {
+            return rt_suspend(mut rt)
+        }
+        return rt_repl_finish_cell(mut rt, false)
+    }
+    vm_unwrap_program_result(mut rt.active_vm)
+    if rt.active_vm.has_fatal || rt.active_vm.has_exception || rt.active_vm.program_rejected {
+        return rt_repl_finish_cell(mut rt, false)
+    }
+    if rt_promise_status(rt.active_vm, rt.active_vm.program_result) == RT_PROM_PENDING {
+        if rt_has_pending(rt.active_vm) {
+            rt.active_vm.suspended = true
+            return rt_suspend(mut rt)
+        }
+        rt.active_vm.program_done = false
+        return rt_repl_finish_cell(mut rt, false)
+    }
+    prom_collect_unhandled(mut rt.active_vm)
+    let ok: bool = !rt.active_vm.program_rejected && !rt.active_vm.has_exception && !rt.active_vm.has_fatal
+    rt_repl_finish_cell(mut rt, ok)
+}
+
+/// Captures the active REPL cell's outcome, cleans up/rolls back, and keeps the REPL VM alive.
+priv fn rt_repl_finish_cell(mut rt: Runtime, ok_hint: bool) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let lim: VmLimits = vm_limits_copy(rt.limits)
+    let out: OutcomeData = rt_outcome_for(mut rt.active_vm, lim)
+    let was_fatal: bool = rt.active_vm.has_fatal
+    let ok: bool = ok_hint && out.ok && !was_fatal
+    repl_cleanup_cell(mut rt.active_vm, ok, was_fatal)
+    let measured: u64 = rt_measure(mut rt.active_vm)
+    rt.last_heap_bytes = measured
+    rt_store(mut rt, out)
+}
+
+/// Starts a fresh, empty persistent REPL session on `rt`.
+///
+/// Registered host functions and namespaces are recorded as protected host globals so user cells
+/// cannot shadow them with top-level declarations. Existing `rt_session_start` / `rt_session_call`
+/// (used for exported-object plugin sessions) remain separate and unchanged.
+pub fn rt_repl_start(mut rt: Runtime) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    rt_drop_run(mut rt)
+    let vm: Vm = rt_boot_vm(mut rt)
+    if vm.has_fatal {
+        return rt_finish_vm(mut rt, mut vm)
+    }
+    vm.program = bc_program_new("", "<repl>")
+    vm.code_flat.clear()
+    vm.proto_code_off.clear()
+    vm.ic.clear()
+    vm.templates_cache.clear()
+    vm.repl = repl_state_new()
+    vm.repl.enabled = true
+    repl_add_runtime_host_globals(mut vm.repl, rt.host_fns, rt.host_nss)
+    vm.program_done = true
+    rt.active_vm = vm
+    rt.has_active_vm = true
+    rt.is_repl = true
+    rt.is_session = false
+    let measured: u64 = rt_measure(mut rt.active_vm)
+    rt.last_heap_bytes = measured
+    let no_logs: Vec<str> = []
+    let no_warn: Vec<Diagnostic> = []
+    rt_store(mut rt, diag_outcome_ok("null", no_logs, no_warn, false, ""))
+}
+
+/// Marks `name` as a protected host global on the active REPL session so later cells cannot
+/// declare it at top level (and per-cell bindings cannot override it). Persisted in snapshots.
+pub fn rt_repl_add_host_global(mut rt: Runtime, name: str) {
+    if !rt.has_active_vm || !rt.is_repl { return }
+    repl_add_host_global_name(mut rt.active_vm.repl, name)
+}
+
+/// Returns true when `rt` currently holds a persistent REPL session.
+pub fn rt_is_repl(rt: Runtime) -> bool {
+    rt.has_active_vm && rt.is_repl && rt.active_vm.repl.enabled
+}
+
+/// Returns true when the active REPL session has a suspended cell awaiting `rt_resume_call`
+/// or `rt_repl_cancel`.
+pub fn rt_repl_is_busy(rt: Runtime) -> bool {
+    rt.has_active_vm && rt.is_repl && rt.active_vm.repl.in_flight
+}
+
+/// Returns a JSON array of the active REPL session's initialized persistent bindings:
+/// `[{"name":"x","kind":"let","cell_id":"cell-1"}, ...]`, or `"[]"` when none/inactive.
+pub fn rt_repl_bindings_json(rt: Runtime) -> str {
+    if !rt.has_active_vm || !rt.is_repl { return "[]" }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    b.push_byte(0x5bu8)
+    let first: bool = true
+    let i: u64 = 0u64
+    let n: u64 = rt.active_vm.repl.bindings.len()
+    while i < n {
+        let entry: ReplBinding = rt.active_vm.repl.bindings[i].clone()
+        let ci: u64 = entry.cell_idx.to_u64()
+        let live: bool = ci < rt.active_vm.cells.len() && !val_is_uninit(rt.active_vm.cells[ci])
+        if live {
+            if !first { b.push_byte(0x2cu8) }
+            first = false
+            b.push_str("{\"name\":")
+            snap_w_escaped(mut b, entry.name)
+            b.push_str(",\"kind\":")
+            snap_w_escaped(mut b, repl_kind_name(entry.kind))
+            b.push_str(",\"cell_id\":")
+            snap_w_escaped(mut b, entry.cell_id)
+            b.push_byte(0x7du8)
+        }
+        i += 1u64
+    }
+    b.push_byte(0x5du8)
+    b.to_str() ?? "[]"
+}
+
+/// Evaluates one cell in the active persistent REPL session, suspending on the first unsettled
+/// durable host call. `cell_bindings_json` is an optional JSON object scoped to this cell only.
+pub fn rt_repl_eval_resumable(mut rt: Runtime, source: str, cell_bindings_json: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    rt_repl_eval_mode(mut rt, source, cell_bindings_json, false)
+}
+
+/// Evaluates one cell in the active persistent REPL session, allowing `Promise.all` to enqueue
+/// multiple unsettled durable host calls before suspending. `cell_bindings_json` is an optional
+/// JSON object scoped to this cell only.
+pub fn rt_repl_eval_resumable_batch(mut rt: Runtime, source: str, cell_bindings_json: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    rt_repl_eval_mode(mut rt, source, cell_bindings_json, true)
+}
+
+/// Cancels the currently suspended REPL cell, rejecting its unsettled host calls, rolling back
+/// uninitialized declarations and unchanged kind switches, and restoring per-cell bindings while
+/// keeping the REPL session alive and ready for the next cell.
+pub fn rt_repl_cancel(mut rt: Runtime) -> OutcomeData {
+    if !rt.has_active_vm || !rt.is_repl {
+        return rt_fail(mut rt, "No REPL session is active.")
+    }
+    if !rt.active_vm.repl.in_flight {
+        return rt_fail(mut rt, "No REPL cell is running.")
+    }
+    let logs: Vec<str> = rt.active_vm.logs.clone()
+    let warns: Vec<Diagnostic> = rt.active_vm.warnings.clone()
+    let meta: str = rt.active_vm.metadata_json.clone()
+    repl_cleanup_cell(mut rt.active_vm, false, false)
+    let measured: u64 = rt_measure(mut rt.active_vm)
+    rt.last_heap_bytes = measured
+    let err: Diagnostic = diag_new(DIAG_EXECUTION_FAILURE, "The run was aborted.")
+    rt_store(mut rt, diag_outcome_err(err, logs, warns, false, meta))
+}
+
+priv fn rt_repl_eval_mode(mut rt: Runtime, source: str, cell_bindings_json: str, batch_calls: bool) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if rt.session_failed {
+        return rt_fail_session(mut rt)
+    }
+    if !rt.has_active_vm || !rt.is_repl {
+        return rt_fail(mut rt, "No REPL session is active.")
+    }
+    if rt.active_vm.repl.in_flight {
+        return rt_fail(mut rt, "A REPL cell is already suspended; resume or cancel it first.")
+    }
+    if std.text.trim(source).len() == 0u64 {
+        return rt_finish_error(mut rt, diag_new(DIAG_PARSE_ERROR, "Code cannot be empty."))
+    }
+
+    if rt.active_vm.repl.next_source >= REPL_MAX_NEXT_SOURCE {
+        return rt_fail(mut rt, "REPL session reached the maximum number of cells.")
+    }
+    // Refresh limits (including heap meter) before parsing per-cell bindings.
+    repl_sync_limits(mut rt.active_vm, rt.limits)
+
+    // Parse per-cell bindings first (host globals are filtered out so they win).
+    let parsed_cb: Result<Vec<(str, Slot)>, str> = repl_parse_cell_bindings(mut rt.active_vm, cell_bindings_json)
+    let cell_bindings: Vec<(str, Slot)> = match parsed_cb {
+        .Ok(v) => v,
+        .Err(msg) => return rt_fail(mut rt, msg),
+    }
+
+    // Exclude names temporarily shadowed by per-cell bindings from `compile_outer` so direct reads
+    // in this cell compile as global lookups and see the temporary binding.
+    let compile_outer: Vec<ReplOuterEntry> = []
+    let bi: u64 = 0u64
+    let bn: u64 = rt.active_vm.repl.bindings.len()
+    while bi < bn {
+        let bname: str = rt.active_vm.repl.bindings[bi].name.clone()
+        if !repl_has_pair_name(cell_bindings, bname) {
+            compile_outer.push(ReplOuterEntry {
+                name: bname
+                kind: rt.active_vm.repl.bindings[bi].kind
+            })
+        }
+        bi += 1u64
+    }
+
+    let counter: u64 = rt.active_vm.repl.next_source
+    let cell_id: str = "cell-${counter}"
+    let labels_on: bool = rt.active_vm.labels.cfg.enabled
+    let ts_on: bool = rt.typescript
+    let comp: CellCompileResult = comp_compile_cell(
+        source,
+        cell_id,
+        rt.limits.max_source_bytes,
+        labels_on,
+        ts_on,
+        compile_outer,
+        mut rt.active_vm.strs,
+    )
+    if !comp.ok {
+        return rt_finish_error(mut rt, comp.error)
+    }
+
+    // Validate every top-level declaration against protected host globals and per-cell bindings
+    // before mutating any REPL state.
+    let di: u64 = 0u64
+    let dn: u64 = comp.decls.len()
+    while di < dn {
+        let dname: str = comp.decls[di].name.clone()
+        if repl_has_str(rt.active_vm.repl.host_globals, dname) {
+            return rt_finish_error(mut rt, diag_new(DIAG_PARSE_ERROR, "Cannot declare top-level '${dname}' because it is a host global."))
+        }
+        if repl_has_pair_name(cell_bindings, dname) {
+            return rt_finish_error(mut rt, diag_new(DIAG_PARSE_ERROR, "Cannot declare top-level '${dname}' because it is a cell binding."))
+        }
+        di += 1u64
+    }
+
+    // Resolve outer slot seeds BEFORE applying declaration transitions (so a cell redeclaring an
+    // outer name still seeds the outer slot cleanly, while its own scope shadows it).
+    let seeds: Vec<(u32, u32)> = Vec.with_capacity<(u32, u32)>(comp.outer.len() + comp.decls.len())
+    let saved_outer: Vec<ReplOuterEntry> = Vec.with_capacity<ReplOuterEntry>(comp.outer.len())
+    let oi: u64 = 0u64
+    let on: u64 = comp.outer.len()
+    while oi < on {
+        let oe: CellSlotBinding = comp.outer[oi].clone()
+        let at: i64 = repl_find_binding(rt.active_vm.repl, oe.name)
+        if at >= 0i64 {
+            seeds.push((oe.slot, rt.active_vm.repl.bindings[at.to_u64()].cell_idx))
+        }
+        saved_outer.push(ReplOuterEntry { name: oe.name, kind: oe.kind })
+        oi += 1u64
+    }
+
+    // Apply top-level declaration transitions, recording rollback entries.
+    rt.active_vm.repl.added.clear()
+    rt.active_vm.repl.rekinded.clear()
+    di = 0u64
+    while di < dn {
+        let decl: CellSlotBinding = comp.decls[di].clone()
+        let at: i64 = repl_find_binding(rt.active_vm.repl, decl.name)
+        if at >= 0i64 && repl_kind_is_hoisted(rt.active_vm.repl.bindings[at.to_u64()].kind) && repl_kind_is_hoisted(decl.kind) {
+            let idx: u64 = at.to_u64()
+            let cid: u32 = rt.active_vm.repl.bindings[idx].cell_idx
+            let prev_kind: u8 = rt.active_vm.repl.bindings[idx].kind
+            if prev_kind != decl.kind {
+                let pv: Slot = if cid.to_u64() < rt.active_vm.cells.len() { rt.active_vm.cells[cid.to_u64()] } else { SLOT_UNDEF }
+                rt.active_vm.repl.rekinded.push(ReplRekindedEntry {
+                    name: decl.name.clone()
+                    cell_idx: cid
+                    prev_kind: prev_kind
+                    prev_val: pv
+                })
+                rt.active_vm.repl.bindings[idx].kind = decl.kind
+            }
+            seeds.push((decl.slot, cid))
+        } else {
+            let cid: u32 = if at < 0i64 {
+                match repl_take_orphan(mut rt.active_vm.repl, decl.name, decl.kind) {
+                    .Some(ocid) => {
+                        if decl.kind == REPL_KIND_VAR && ocid.to_u64() < rt.active_vm.cells.len() {
+                            rt.active_vm.cells[ocid.to_u64()] = SLOT_UNDEF
+                        }
+                        ocid
+                    },
+                    .None => {
+                        let ncid: u32 = rt.active_vm.cells.len().to_u32()
+                        let init_val: Slot = if decl.kind == REPL_KIND_VAR { SLOT_UNDEF } else { SLOT_UNINIT }
+                        rt.active_vm.cells.push(init_val)
+                        ncid
+                    },
+                }
+            } else {
+                let ncid: u32 = rt.active_vm.cells.len().to_u32()
+                let init_val: Slot = if decl.kind == REPL_KIND_VAR { SLOT_UNDEF } else { SLOT_UNINIT }
+                rt.active_vm.cells.push(init_val)
+                ncid
+            }
+            let nid: u32 = str_intern(mut rt.active_vm.strs, decl.name)
+            if at >= 0i64 {
+                let idx: u64 = at.to_u64()
+                let prev: ReplBinding = rt.active_vm.repl.bindings[idx].clone()
+                rt.active_vm.repl.added.push(ReplAddedEntry {
+                    name: decl.name.clone()
+                    kind: decl.kind
+                    cell_idx: cid
+                    has_prev: true
+                    prev_kind: prev.kind
+                    prev_cell_idx: prev.cell_idx
+                    prev_cell_id: prev.cell_id
+                })
+                rt.active_vm.repl.bindings[idx] = ReplBinding {
+                    name: decl.name
+                    name_id: nid
+                    kind: decl.kind
+                    cell_idx: cid
+                    cell_id: cell_id.clone()
+                }
+            } else {
+                rt.active_vm.repl.added.push(ReplAddedEntry {
+                    name: decl.name.clone()
+                    kind: decl.kind
+                    cell_idx: cid
+                    has_prev: false
+                    prev_kind: 0u8
+                    prev_cell_idx: 0u32
+                    prev_cell_id: ""
+                })
+                rt.active_vm.repl.bindings.push(ReplBinding {
+                    name: decl.name
+                    name_id: nid
+                    kind: decl.kind
+                    cell_idx: cid
+                    cell_id: cell_id.clone()
+                })
+            }
+            seeds.push((decl.slot, cid))
+        }
+        di += 1u64
+    }
+
+    // Commit source record and merge compiled prototypes into the persistent VM program.
+    rt.active_vm.repl.next_source = counter + 1u64
+    rt.active_vm.repl.sources.push(ReplSource {
+        id: cell_id.clone()
+        code: source.clone()
+        hash: snap_fnv_str(source)
+        typescript: ts_on
+        labels_enabled: labels_on
+        outer: saved_outer
+    })
+    let entry_proto: u32 = vm_merge_module_program(mut rt.active_vm, move comp.program, cell_id, source)
+
+    // Isolate per-cell limits, logs, warnings, and temporary bindings.
+    repl_sync_limits(mut rt.active_vm, rt.limits)
+    rt.active_vm.logs.clear()
+    rt.active_vm.log_bytes = 0u64
+    rt.active_vm.dropped_logs = 0u64
+    rt.active_vm.warnings.clear()
+    rt.active_vm.metadata_json = ""
+    rt_reset_call_budget(mut rt.active_vm)
+    rt.active_vm.last_limit_steps = 0u64
+    rt.active_vm.resumable = true
+    rt.active_vm.batch_calls = batch_calls
+    repl_install_cell_bindings(mut rt.active_vm, cell_bindings)
+    rt.active_vm.repl.in_flight = true
+
+    vm_run_cell(mut rt.active_vm, entry_proto, seeds)
+    rt_repl_settle_or_suspend(mut rt)
+}

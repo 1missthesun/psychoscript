@@ -26,6 +26,7 @@ pub struct Runtime {
     priv has_active_vm: bool
     priv active_vm: Vm
     priv is_session: bool
+    priv is_repl: bool
     priv last_heap_bytes: u64
     priv closed: bool
     priv session_failed: bool
@@ -54,6 +55,7 @@ pub fn rt_new() -> Runtime needs { std.sys.Clock } {
         has_active_vm: false
         active_vm: vm_new(diag_limits_default(), diag_translate_default())
         is_session: false
+        is_repl: false
         last_heap_bytes: 0u64
         closed: false
         session_failed: false
@@ -290,7 +292,7 @@ pub fn rt_resume_call(mut rt: Runtime, call_id: u64, is_err: bool, err_kind: str
     if rt.session_failed {
         return rt_fail_session(mut rt)
     }
-    if !rt.has_active_vm {
+    if !rt.has_active_vm || (rt.is_repl && !rt.active_vm.repl.in_flight) {
         return rt_fail(mut rt, "No run is suspended on a host call.")
     }
     // The clocks restart before the call settles: the wait for the answer is host time, and
@@ -302,6 +304,9 @@ pub fn rt_resume_call(mut rt: Runtime, call_id: u64, is_err: bool, err_kind: str
     }
     vm_resume_loop(mut rt.active_vm)
     prom_drain_jobs(mut rt.active_vm)
+    if rt.is_repl {
+        return rt_repl_settle_or_suspend(mut rt)
+    }
     if rt.active_vm.has_fatal || rt.active_vm.has_exception || rt.active_vm.program_rejected {
         if rt.is_session {
             return rt_session_killed(mut rt)
@@ -351,7 +356,11 @@ pub fn rt_snapshot_from_bytes(mut rt: Runtime, bytes: [u8]) -> Option<str> needs
     vm.labels.cfg = lbl_config_clone(rt.label_cfg)
     lbl_table_recompute_picked(mut vm.labels.table, vm.labels.cfg)
     rt_rebind_hosts(mut vm, rt.host_fns.clone(), rt.host_nss.clone())
-    rt.is_session = !val_is_undef(vm.session_exports)
+    if vm.repl.enabled {
+        repl_add_runtime_host_globals(mut vm.repl, rt.host_fns, rt.host_nss)
+    }
+    rt.is_repl = vm.repl.enabled
+    rt.is_session = !vm.repl.enabled && !val_is_undef(vm.session_exports)
     rt.session_failed = false
     rt.session_fatal = diag_new(DIAG_EXECUTION_FAILURE, "")
     // The clocks restart here: the time the run was parked in snapshot bytes is host time, not
@@ -666,6 +675,16 @@ priv fn rt_active_restore_program(mut vm: Vm, move kept: ProgramData, jobs: u64,
 priv fn rt_outcome_thrown(mut vm: Vm) -> Slot {
     if vm.has_exception { return vm.exception }
     if !val_is_undef(vm.program_result) { return vm.program_result }
+    if vm.repl.enabled {
+        let pid: u32 = vm_program_promises_pid(vm)
+        if pid != VM_NO_PROMISE {
+            let payload: u64 = prom_payload(vm, pid)
+            if payload < vm.heap.promises.len() && vm.heap.promises[payload].state == PROM_REJECTED {
+                return vm.heap.promises[payload].result
+            }
+        }
+        return SLOT_UNDEF
+    }
     rt_newest_rejection(vm)
 }
 
@@ -703,13 +722,14 @@ priv fn rt_promise_reason(vm: Vm, id: u32) -> Slot {
 }
 /// Releases the active VM and returns the runtime to its idle state.
 priv fn rt_drop_run(mut rt: Runtime) needs { std.sys.Clock } {
-    if !rt.has_active_vm && !rt.is_session && !rt.session_failed {
+    if !rt.has_active_vm && !rt.is_session && !rt.is_repl && !rt.session_failed {
         return
     }
     let lim: VmLimits = vm_limits_copy(rt.limits)
     rt.active_vm = vm_new(lim, rt.translate)
     rt.has_active_vm = false
     rt.is_session = false
+    rt.is_repl = false
     rt.session_failed = false
     rt.session_fatal = diag_new(DIAG_EXECUTION_FAILURE, "")
 }

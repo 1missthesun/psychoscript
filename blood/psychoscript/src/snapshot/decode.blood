@@ -574,7 +574,7 @@ priv fn snap_bad_payload() -> str {
     "Corrupted snapshot payload."
 }
 
-priv fn snap_restore_state(mut vm: Vm, payload: str) -> Option<str> {
+priv fn snap_restore_state(mut vm: Vm, payload: str, version: u32) -> Option<str> {
     let r: SnapReader = snap_r_new(payload)
     let cap: u64 = r.cap
     if !snap_r_obj_open(mut r) {
@@ -627,7 +627,7 @@ priv fn snap_restore_state(mut vm: Vm, payload: str) -> Option<str> {
     if !snap_r_key(mut r, "user_strs") {
         return .Some(snap_bad_payload())
     }
-    snap_restore_strs(mut vm, mut r)
+    snap_restore_strs(mut vm, mut r, version == SNAP_VERSION_REPL)
     if !r.ok {
         return .Some(snap_bad_payload())
     }
@@ -641,11 +641,44 @@ priv fn snap_restore_state(mut vm: Vm, payload: str) -> Option<str> {
         return .Some("Snapshot source hash mismatch.")
     }
     let max_src: u64 = vm.limits.max_source_bytes
-    let comp: CompileResult = comp_compile(source, module_name, max_src, mut vm.strs)
-    if !comp.ok {
-        return .Some("Snapshot source no longer compiles.")
+    let repl_sources: Vec<ReplSource> = []
+    if version == SNAP_VERSION_REPL {
+        if !snap_r_key(mut r, "repl_sources") {
+            return .Some(snap_bad_payload())
+        }
+        let rs_res: Result<Vec<ReplSource>, str> = snap_r_repl_sources(mut r)
+        repl_sources = match rs_res {
+            .Ok(v) => v,
+            .Err(msg) => return .Some(msg),
+        }
+        vm.program = bc_program_new("", "<repl>")
+        vm.code_flat.clear()
+        vm.proto_code_off.clear()
+        vm.ic.clear()
+        vm.templates_cache.clear()
+        vm.extra_mod_names.clear()
+        vm.extra_mod_sources.clear()
+        vm.extra_mod_line_starts.clear()
+        let rsi: u64 = 0u64
+        while rsi < repl_sources.len() {
+            let rs: ReplSource = repl_sources[rsi].clone()
+            if snap_fnv_str(rs.code) != rs.hash {
+                return .Some("Snapshot source hash mismatch.")
+            }
+            let cc: CellCompileResult = comp_compile_cell(rs.code, rs.id, max_src, rs.labels_enabled, rs.typescript, rs.outer, mut vm.strs)
+            if !cc.ok {
+                return .Some("Snapshot source no longer compiles.")
+            }
+            let _: u32 = vm_merge_module_program(mut vm, move cc.program, rs.id, rs.code)
+            rsi += 1u64
+        }
+    } else {
+        let comp: CompileResult = comp_compile(source, module_name, max_src, mut vm.strs)
+        if !comp.ok {
+            return .Some("Snapshot source no longer compiles.")
+        }
+        vm_load_program(mut vm, move comp.program)
     }
-    vm_load_program(mut vm, move comp.program)
     if !snap_r_key(mut r, "user_bigints") {
         return .Some(snap_bad_payload())
     }
@@ -769,6 +802,15 @@ priv fn snap_restore_state(mut vm: Vm, payload: str) -> Option<str> {
     if lbl_err is .Some(lmsg) {
         return .Some(lmsg)
     }
+    if version == SNAP_VERSION_REPL {
+        if !snap_r_key(mut r, "repl") {
+            return .Some(snap_bad_payload())
+        }
+        let repl_err: Option<str> = snap_r_repl(mut r, mut vm, move repl_sources)
+        if repl_err is .Some(rmsg) {
+            return .Some(rmsg)
+        }
+    }
     if !snap_r_obj_close(mut r) {
         return .Some(snap_bad_payload())
     }
@@ -807,6 +849,12 @@ priv fn snap_restore_state(mut vm: Vm, payload: str) -> Option<str> {
     let bad_lbl: Option<str> = snap_validate_labels(vm, has_labels_sec)
     if bad_lbl is .Some(lmsg) {
         return .Some(lmsg)
+    }
+    if vm.repl.enabled {
+        let bad_repl: Option<str> = snap_validate_repl(vm)
+        if bad_repl is .Some(rmsg) {
+            return .Some(rmsg)
+        }
     }
     snap_rebuild_free_objs(mut vm)
     .None
@@ -1026,7 +1074,7 @@ priv fn snap_r_console(mut r: SnapReader) -> ConsoleState {
 ///
 /// Returns `false` when `id` is past `cap`. The payload controls the id, so the cap is what stops a
 /// `"id": 1099511627776` from asking the gap fill for a terabyte of blank entries.
-priv fn snap_restore_one_str(mut tbl: StrTable, id: u64, cap: u64, alive: bool, ascii: bool, move text: str, move units: Vec<u16>) -> bool {
+priv fn snap_restore_one_str(mut tbl: StrTable, id: u64, cap: u64, alive: bool, ascii: bool, interned: bool, move text: str, move units: Vec<u16>) -> bool {
     if id < tbl.entries.len() {
         return true
     }
@@ -1052,7 +1100,9 @@ priv fn snap_restore_one_str(mut tbl: StrTable, id: u64, cap: u64, alive: bool, 
             alive: true
             interned: false
         })
-        snap_intern_add(mut tbl, key_copy, id.to_u32())
+        if interned {
+            snap_intern_add(mut tbl, key_copy, id.to_u32())
+        }
         return true
     }
     let lone: bool = str_units_have_lone_surrogate(units)
@@ -1067,7 +1117,7 @@ priv fn snap_restore_one_str(mut tbl: StrTable, id: u64, cap: u64, alive: bool, 
         alive: true
         interned: false
     })
-    if !lone {
+    if !lone && interned {
         snap_intern_add(mut tbl, key_copy, id.to_u32())
     }
     true
@@ -1093,7 +1143,7 @@ priv fn snap_intern_add(mut tbl: StrTable, text: str, id: u32) {
     }
 }
 
-priv fn snap_restore_strs(mut vm: Vm, mut r: SnapReader) {
+priv fn snap_restore_strs(mut vm: Vm, mut r: SnapReader, has_intern_flag: bool) {
     if !snap_r_arr_open(mut r) {
         return
     }
@@ -1127,10 +1177,17 @@ priv fn snap_restore_strs(mut vm: Vm, mut r: SnapReader) {
             units = snap_r_u16s(mut r)
             text = str_utf16_to_utf8_lossy(units)
         }
+        let interned: bool = true
+        if has_intern_flag && alive {
+            if !snap_r_key(mut r, "int") {
+                return
+            }
+            interned = snap_r_bool(mut r)
+        }
         if !snap_r_obj_close(mut r) {
             return
         }
-        if !snap_restore_one_str(mut vm.strs, id, r.cap, alive, ascii, text, units) {
+        if !snap_restore_one_str(mut vm.strs, id, r.cap, alive, ascii, interned, text, units) {
             r.ok = false
             return
         }
@@ -2992,6 +3049,12 @@ priv fn snap_validate_restored(vm: Vm) -> Option<str> {
         if !snap_saved_ok(vm, vm.coroutines[ci].saved) {
             return .Some(snap_bad_slot())
         }
+        if !vm.coroutines[ci].done {
+            let spid: u64 = vm.coroutines[ci].saved.proto_id.to_u64()
+            if vm.coroutines[ci].saved.locals.len() != vm.program.protos[spid].nlocals.to_u64() {
+                return .Some(snap_bad_slot())
+            }
+        }
         let cpid: i32 = vm.coroutines[ci].promise_id
         if cpid >= 0i32 && !snap_obj_is_kind(vm, cpid.to_u32(), KIND_PROMISE) {
             return .Some(snap_bad_slot())
@@ -3537,4 +3600,297 @@ priv fn snap_place_boxed(mut heap: Heap, idx: u64, cap: u64, v: Slot) -> bool {
     }
     heap.boxed_prims.push(v)
     true
+}
+
+priv fn snap_r_repl_sources(mut r: SnapReader) -> Result<Vec<ReplSource>, str> {
+    let out: Vec<ReplSource> = []
+    if !snap_r_arr_open(mut r) { return .Err(snap_bad_payload()) }
+    while snap_r_arr_more(mut r) {
+        if out.len() >= r.cap { return .Err(snap_bad_payload()) }
+        if !snap_r_obj_open(mut r) { return .Err(snap_bad_payload()) }
+        if !snap_r_key(mut r, "id") { return .Err(snap_bad_payload()) }
+        let id: str = snap_r_str(mut r)
+        if !snap_r_key(mut r, "code") { return .Err(snap_bad_payload()) }
+        let code: str = snap_r_str(mut r)
+        if !snap_r_key(mut r, "hash") { return .Err(snap_bad_payload()) }
+        let hash: u64 = snap_r_uint(mut r)
+        if !snap_r_key(mut r, "ts") { return .Err(snap_bad_payload()) }
+        let ts: bool = snap_r_bool(mut r)
+        if !snap_r_key(mut r, "lbl") { return .Err(snap_bad_payload()) }
+        let lbl: bool = snap_r_bool(mut r)
+        if !snap_r_key(mut r, "outer") { return .Err(snap_bad_payload()) }
+        if !snap_r_arr_open(mut r) { return .Err(snap_bad_payload()) }
+        let outer: Vec<ReplOuterEntry> = []
+        while snap_r_arr_more(mut r) {
+            if outer.len() >= r.cap { return .Err(snap_bad_payload()) }
+            if !snap_r_arr_open(mut r) { return .Err(snap_bad_payload()) }
+            let oname: str = snap_r_str(mut r)
+            snap_r_comma(mut r)
+            let okind_u: u64 = snap_r_uint(mut r)
+            if !snap_r_close_arr(mut r) || okind_u > REPL_KIND_CLASS.to_u64() {
+                return .Err(snap_bad_payload())
+            }
+            outer.push(ReplOuterEntry { name: oname, kind: okind_u.to_u8() })
+        }
+        if !snap_r_obj_close(mut r) || !r.ok { return .Err(snap_bad_payload()) }
+        out.push(ReplSource {
+            id: id
+            code: code
+            hash: hash
+            typescript: ts
+            labels_enabled: lbl
+            outer: outer
+        })
+    }
+    if !r.ok { return .Err(snap_bad_payload()) }
+    .Ok(out)
+}
+
+priv fn snap_r_repl(mut r: SnapReader, mut vm: Vm, move sources: Vec<ReplSource>) -> Option<str> {
+    if !snap_r_obj_open(mut r) { return .Some(snap_bad_payload()) }
+    if !snap_r_key(mut r, "next_source") { return .Some(snap_bad_payload()) }
+    let next_source: u64 = snap_r_uint(mut r)
+    if next_source == 0u64 || next_source <= sources.len() || next_source > REPL_MAX_NEXT_SOURCE {
+        return .Some(snap_bad_payload())
+    }
+    if !snap_r_key(mut r, "host_globals") { return .Some(snap_bad_payload()) }
+    let host_globals: Vec<str> = snap_r_strs(mut r)
+
+    if !snap_r_key(mut r, "bindings") || !snap_r_arr_open(mut r) { return .Some(snap_bad_payload()) }
+    let bindings: Vec<ReplBinding> = []
+    while snap_r_arr_more(mut r) {
+        if bindings.len() >= r.cap || !snap_r_obj_open(mut r) { return .Some(snap_bad_payload()) }
+        if !snap_r_key(mut r, "name") { return .Some(snap_bad_payload()) }
+        let name: str = snap_r_str(mut r)
+        if !snap_r_key(mut r, "kind") { return .Some(snap_bad_payload()) }
+        let ku: u64 = snap_r_uint(mut r)
+        if !snap_r_key(mut r, "cell") { return .Some(snap_bad_payload()) }
+        let cu: u64 = snap_r_uint(mut r)
+        if !snap_r_key(mut r, "cell_id") { return .Some(snap_bad_payload()) }
+        let cell_id: str = snap_r_str(mut r)
+        if !snap_r_obj_close(mut r) || ku > REPL_KIND_CLASS.to_u64() || cu > SNAP_MAX_ARENA_IDX {
+            return .Some(snap_bad_payload())
+        }
+        let nid: u32 = str_intern(mut vm.strs, name)
+        bindings.push(ReplBinding {
+            name: name
+            name_id: nid
+            kind: ku.to_u8()
+            cell_idx: cu.to_u32()
+            cell_id: cell_id
+        })
+    }
+
+    if !snap_r_key(mut r, "orphans") || !snap_r_arr_open(mut r) { return .Some(snap_bad_payload()) }
+    let orphans: Vec<ReplOrphan> = []
+    while snap_r_arr_more(mut r) {
+        if orphans.len() >= r.cap || !snap_r_obj_open(mut r) { return .Some(snap_bad_payload()) }
+        if !snap_r_key(mut r, "name") { return .Some(snap_bad_payload()) }
+        let name: str = snap_r_str(mut r)
+        if !snap_r_key(mut r, "kind") { return .Some(snap_bad_payload()) }
+        let ku: u64 = snap_r_uint(mut r)
+        if !snap_r_key(mut r, "cell") { return .Some(snap_bad_payload()) }
+        let cu: u64 = snap_r_uint(mut r)
+        if !snap_r_obj_close(mut r) || ku > REPL_KIND_CLASS.to_u64() || cu > SNAP_MAX_ARENA_IDX {
+            return .Some(snap_bad_payload())
+        }
+        orphans.push(ReplOrphan { name: name, kind: ku.to_u8(), cell_idx: cu.to_u32() })
+    }
+
+    if !snap_r_key(mut r, "in_flight") { return .Some(snap_bad_payload()) }
+    let in_flight: bool = snap_r_bool(mut r)
+    if !snap_r_key(mut r, "active_coro") { return .Some(snap_bad_payload()) }
+    let ac_i: i64 = snap_r_int(mut r)
+    if ac_i < -1i64 || ac_i > SNAP_MAX_ARENA_IDX.to_i64() {
+        return .Some(snap_bad_payload())
+    }
+
+    if !snap_r_key(mut r, "added") || !snap_r_arr_open(mut r) { return .Some(snap_bad_payload()) }
+    let added: Vec<ReplAddedEntry> = []
+    while snap_r_arr_more(mut r) {
+        if added.len() >= r.cap || !snap_r_obj_open(mut r) { return .Some(snap_bad_payload()) }
+        if !snap_r_key(mut r, "name") { return .Some(snap_bad_payload()) }
+        let name: str = snap_r_str(mut r)
+        if !snap_r_key(mut r, "kind") { return .Some(snap_bad_payload()) }
+        let ku: u64 = snap_r_uint(mut r)
+        if !snap_r_key(mut r, "cell") { return .Some(snap_bad_payload()) }
+        let cu: u64 = snap_r_uint(mut r)
+        if !snap_r_key(mut r, "has_prev") { return .Some(snap_bad_payload()) }
+        let has_prev: bool = snap_r_bool(mut r)
+        if !snap_r_key(mut r, "prev_kind") { return .Some(snap_bad_payload()) }
+        let pku: u64 = snap_r_uint(mut r)
+        if !snap_r_key(mut r, "prev_cell") { return .Some(snap_bad_payload()) }
+        let pcu: u64 = snap_r_uint(mut r)
+        if !snap_r_key(mut r, "prev_cell_id") { return .Some(snap_bad_payload()) }
+        let prev_cell_id: str = snap_r_str(mut r)
+        if !snap_r_obj_close(mut r) || ku > REPL_KIND_CLASS.to_u64() || pku > REPL_KIND_CLASS.to_u64()
+            || cu > SNAP_MAX_ARENA_IDX || pcu > SNAP_MAX_ARENA_IDX {
+            return .Some(snap_bad_payload())
+        }
+        added.push(ReplAddedEntry {
+            name: name
+            kind: ku.to_u8()
+            cell_idx: cu.to_u32()
+            has_prev: has_prev
+            prev_kind: pku.to_u8()
+            prev_cell_idx: pcu.to_u32()
+            prev_cell_id: prev_cell_id
+        })
+    }
+
+    if !snap_r_key(mut r, "rekinded") || !snap_r_arr_open(mut r) { return .Some(snap_bad_payload()) }
+    let rekinded: Vec<ReplRekindedEntry> = []
+    while snap_r_arr_more(mut r) {
+        if rekinded.len() >= r.cap || !snap_r_obj_open(mut r) { return .Some(snap_bad_payload()) }
+        if !snap_r_key(mut r, "name") { return .Some(snap_bad_payload()) }
+        let name: str = snap_r_str(mut r)
+        if !snap_r_key(mut r, "cell") { return .Some(snap_bad_payload()) }
+        let cu: u64 = snap_r_uint(mut r)
+        if !snap_r_key(mut r, "prev_kind") { return .Some(snap_bad_payload()) }
+        let pku: u64 = snap_r_uint(mut r)
+        if !snap_r_key(mut r, "prev_val") { return .Some(snap_bad_payload()) }
+        let prev_val: Slot = snap_r_slot(mut r)
+        if !snap_r_obj_close(mut r) || pku > REPL_KIND_CLASS.to_u64() || cu > SNAP_MAX_ARENA_IDX {
+            return .Some(snap_bad_payload())
+        }
+        rekinded.push(ReplRekindedEntry {
+            name: name
+            cell_idx: cu.to_u32()
+            prev_kind: pku.to_u8()
+            prev_val: prev_val
+        })
+    }
+
+    if !snap_r_key(mut r, "saved_globals") || !snap_r_arr_open(mut r) { return .Some(snap_bad_payload()) }
+    let saved_globals: Vec<ReplSavedGlobal> = []
+    while snap_r_arr_more(mut r) {
+        if saved_globals.len() >= r.cap || !snap_r_obj_open(mut r) { return .Some(snap_bad_payload()) }
+        if !snap_r_key(mut r, "name") { return .Some(snap_bad_payload()) }
+        let name: str = snap_r_str(mut r)
+        if !snap_r_key(mut r, "had_prev") { return .Some(snap_bad_payload()) }
+        let had_prev: bool = snap_r_bool(mut r)
+        if !snap_r_key(mut r, "prev_val") { return .Some(snap_bad_payload()) }
+        let prev_val: Slot = snap_r_slot(mut r)
+        if !snap_r_obj_close(mut r) { return .Some(snap_bad_payload()) }
+        let nid: u32 = str_intern(mut vm.strs, name)
+        saved_globals.push(ReplSavedGlobal {
+            name: name
+            name_id: nid
+            had_prev: had_prev
+            prev_val: prev_val
+        })
+    }
+
+    if !snap_r_obj_close(mut r) || !r.ok { return .Some(snap_bad_payload()) }
+    vm.repl = ReplState {
+        enabled: true
+        next_source: next_source
+        host_globals: host_globals
+        sources: sources
+        bindings: bindings
+        orphans: orphans
+        in_flight: in_flight
+        active_coro: ac_i.to_i32()
+        added: added
+        rekinded: rekinded
+        saved_globals: saved_globals
+    }
+    .None
+}
+
+priv fn snap_validate_repl(vm: Vm) -> Option<str> {
+    let cn: u64 = vm.cells.len()
+    let seen_bindings: Map<u32, bool> = Map.new<u32, bool>()
+    let i: u64 = 0u64
+    while i < vm.repl.bindings.len() {
+        let e: ReplBinding = vm.repl.bindings[i].clone()
+        if !repl_kind_valid(e.kind) || e.cell_idx.to_u64() >= cn {
+            return .Some(snap_bad_slot())
+        }
+        if seen_bindings.lookup(e.name_id) is .Some(_) {
+            return .Some(snap_bad_payload())
+        }
+        seen_bindings.insert(e.name_id, true)
+        let cv: Slot = vm.cells[e.cell_idx.to_u64()]
+        if val_is_uninit(cv) && (!vm.repl.in_flight || repl_kind_is_hoisted(e.kind)) {
+            return .Some(snap_bad_slot())
+        }
+        i += 1u64
+    }
+    let seen_orphans: Map<str, u8> = Map.new<str, u8>()
+    i = 0u64
+    while i < vm.repl.orphans.len() {
+        let o: ReplOrphan = vm.repl.orphans[i].clone()
+        if !repl_kind_valid(o.kind) || o.cell_idx.to_u64() >= cn {
+            return .Some(snap_bad_slot())
+        }
+        let bit: u8 = (1u32 << o.kind.to_u32()).to_u8()
+        let prev_mask: u8 = seen_orphans.lookup_str(o.name) ?? 0u8
+        if (prev_mask & bit) != 0u8 {
+            return .Some(snap_bad_payload())
+        }
+        seen_orphans.insert(o.name, prev_mask | bit)
+        i += 1u64
+    }
+    let prog_coros: u64 = 0u64
+    i = 0u64
+    while i < vm.coroutines.len() {
+        if vm.coroutines[i].is_program {
+            prog_coros += 1u64
+        }
+        i += 1u64
+    }
+    if vm.repl.in_flight {
+        if vm.repl.active_coro < 0i32 || vm.repl.active_coro.to_u64() >= vm.coroutines.len() {
+            return .Some(snap_bad_slot())
+        }
+        let ac: u64 = vm.repl.active_coro.to_u64()
+        if !vm.coroutines[ac].is_program || prog_coros != 1u64 {
+            return .Some(snap_bad_slot())
+        }
+        let awaiting_body: bool = !vm.program_done && !vm.coroutines[ac].done
+        let awaiting_ret: bool = vm.program_done && rt_promise_status(vm, vm.program_result) == RT_PROM_PENDING
+        if !awaiting_body && !awaiting_ret {
+            return .Some(snap_bad_slot())
+        }
+    } else {
+        if vm.repl.active_coro != -1i32 || prog_coros != 0u64 || !vm.program_done {
+            return .Some(snap_bad_slot())
+        }
+        if vm.pending_calls.len() > 0u64 || vm.repl.added.len() > 0u64
+            || vm.repl.rekinded.len() > 0u64 || vm.repl.saved_globals.len() > 0u64 {
+            return .Some(snap_bad_slot())
+        }
+    }
+    i = 0u64
+    while i < vm.repl.added.len() {
+        let a: ReplAddedEntry = vm.repl.added[i].clone()
+        if !repl_kind_valid(a.kind) || a.cell_idx.to_u64() >= cn {
+            return .Some(snap_bad_slot())
+        }
+        if a.has_prev && (!repl_kind_valid(a.prev_kind) || a.prev_cell_idx.to_u64() >= cn) {
+            return .Some(snap_bad_slot())
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < vm.repl.rekinded.len() {
+        let rk: ReplRekindedEntry = vm.repl.rekinded[i].clone()
+        if !repl_kind_valid(rk.prev_kind) || rk.cell_idx.to_u64() >= cn || !snap_slot_ok(vm, rk.prev_val) {
+            return .Some(snap_bad_slot())
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < vm.repl.saved_globals.len() {
+        let sg: ReplSavedGlobal = vm.repl.saved_globals[i].clone()
+        if repl_has_str(vm.repl.host_globals, sg.name) {
+            return .Some(snap_bad_payload())
+        }
+        if sg.had_prev && (val_is_uninit(sg.prev_val) || !snap_slot_ok(vm, sg.prev_val)) {
+            return .Some(snap_bad_slot())
+        }
+        i += 1u64
+    }
+    .None
 }

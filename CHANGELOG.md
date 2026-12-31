@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Blood: added persistent REPL sessions (`rt_repl_start`, `rt_repl_add_host_global`, `rt_repl_eval_resumable`,
+  `rt_repl_eval_resumable_batch`, `rt_repl_cancel`, `rt_repl_bindings_json`, `rt_is_repl`, `rt_repl_is_busy`) alongside
+  existing `rt_session_start`/`rt_session_call`, with persistent top-level `var`/`let`/`const`/`function`/`class` cells,
+  redeclaration rules, host-global and per-cell binding shadowing guards, isolated per-cell logs/limits, rollback of
+  uninitialized declarations and orphan TDZ adoption, and `PSB1` v2 snapshot round-trips (idle and mid-cell suspended).
+
 - Blood: a fatal limit (`timeout_ms`, `slice_ms`, `max_steps`, `max_heap_bytes`) hit during `rt_resume_call` (or while
   converting a session's return value to JSON) now marks the session permanently failed, matching `rt_session_call`.
   Later `rt_session_call`, `rt_resume_call`, and `rt_snapshot_to_bytes` calls now fail instead of continuing on the

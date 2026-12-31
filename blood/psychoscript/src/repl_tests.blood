@@ -1,0 +1,415 @@
+namespace ps
+
+priv fn trp_new() -> Runtime needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.r#test.Asserts, std.sys.Clock } {
+    let rt: Runtime = rt_new()
+    rt_register_host_fn(mut rt, "job", 1u32, HOST_FLAG_ASYNC | HOST_FLAG_DURABLE, HOST_MIN_INDIRECT_FP, 0u64)
+    let started: OutcomeData = rt_repl_start(mut rt)
+    assert started.ok
+    assert rt_is_repl(rt)
+    assert !rt_repl_is_busy(rt)
+    rt
+}
+
+priv fn trp_ok(mut rt: Runtime, src: str) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.r#test.Asserts, std.sys.Clock } {
+    let out: OutcomeData = rt_repl_eval_resumable_batch(mut rt, src, "")
+    assert out.ok
+    assert !rt_repl_is_busy(rt)
+    out.value_json.clone()
+}
+
+priv fn trp_ok_with(mut rt: Runtime, src: str, bindings: str) -> str needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.r#test.Asserts, std.sys.Clock } {
+    let out: OutcomeData = rt_repl_eval_resumable_batch(mut rt, src, bindings)
+    assert out.ok
+    assert !rt_repl_is_busy(rt)
+    out.value_json.clone()
+}
+
+priv fn trp_err(mut rt: Runtime, src: str) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.r#test.Asserts, std.sys.Clock } {
+    let out: OutcomeData = rt_repl_eval_resumable_batch(mut rt, src, "")
+    assert !out.ok
+    assert !rt_repl_is_busy(rt)
+    out
+}
+
+priv fn trp_snap(rt: Runtime) -> Vec<u8> needs { std.r#test.Asserts } {
+    match rt_snapshot_to_bytes(rt) {
+        .Ok(b) => b,
+        .Err(_) => {
+            assert false
+            []
+        },
+    }
+}
+
+priv fn trp_restore(bytes: [u8]) -> Runtime needs { std.r#test.Asserts, std.sys.Clock } {
+    let rt: Runtime = rt_new()
+    rt_register_host_fn(mut rt, "job", 1u32, HOST_FLAG_ASYNC | HOST_FLAG_DURABLE, HOST_MIN_INDIRECT_FP, 0u64)
+    let err: Option<str> = rt_snapshot_from_bytes(mut rt, bytes)
+    assert err is .None
+    assert rt_is_repl(rt)
+    rt
+}
+
+test "repl: top-level declarations persist across cells, including destructuring and block var" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, TrtSuspendOs, std.sys.Clock.Live } {
+        let rt: Runtime = trp_new()
+        let empty: OutcomeData = trp_err(mut rt, "   \n\t  ")
+        assert empty.error.kind == DIAG_PARSE_ERROR
+        assert empty.error.message.contains("Code cannot be empty")
+
+        assert trp_ok(mut rt, "let [a] = [1]; const { b } = { b: 2 }; { var c = 3; let hidden = 99 } function f(x) { return a + b + c + x } class C { constructor(v) { this.v = v } get() { return this.v } }") == "null"
+        assert trp_ok(mut rt, "f(4)") == "10"
+        assert trp_ok(mut rt, "return new C(42).get()") == "42"
+        assert trp_ok(mut rt, "typeof hidden") == "\"undefined\""
+        // Bare var without initializer keeps its previous value.
+        assert trp_ok(mut rt, "var c; c") == "3"
+        let bj: str = rt_repl_bindings_json(rt)
+        assert bj.contains("\"name\":\"a\",\"kind\":\"let\"")
+        assert bj.contains("\"name\":\"b\",\"kind\":\"const\"")
+        assert bj.contains("\"name\":\"c\",\"kind\":\"var\"")
+        assert bj.contains("\"name\":\"f\",\"kind\":\"function\"")
+        assert bj.contains("\"name\":\"C\",\"kind\":\"class\"")
+        assert !bj.contains("hidden")
+    }
+}
+
+test "repl: redeclarations isolate let/const/class, share var/function, and reject same-cell duplicates" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, TrtSuspendOs, std.sys.Clock.Live } {
+        let rt: Runtime = trp_new()
+        assert trp_ok(mut rt, "let n = 5; const readN = () => n; n = 7; readN()") == "7"
+        // Self-referential redeclaration hits TDZ on the new cell and rolls back to 7.
+        let tdz: OutcomeData = trp_err(mut rt, "let n = n + 1")
+        assert tdz.error.message.contains("before initialization")
+        assert trp_ok(mut rt, "[n, readN()]") == "[7,7]"
+
+        // Fresh cell for let/const/class; prior closures keep theirs.
+        assert trp_ok(mut rt, "let n = 100; [n, readN()]") == "[100,7]"
+        assert trp_ok(mut rt, "const k = 1; const readK = () => k") == "null"
+        let ce: OutcomeData = trp_err(mut rt, "k = 2")
+        assert ce.error.message.contains("constant")
+        assert trp_ok(mut rt, "const k = 2; [k, readK()]") == "[2,1]"
+        assert trp_ok(mut rt, "class Box { v() { return 1 } } const makeOld = () => new Box().v()") == "null"
+        assert trp_ok(mut rt, "class Box { v() { return 2 } } [new Box().v(), makeOld()]") == "[2,1]"
+
+        // Cross-kind const -> var allocates a fresh cell.
+        assert trp_ok(mut rt, "var k = 9; [k, readK()]") == "[9,1]"
+
+        // var <-> function share the same live cell and re-kind.
+        assert trp_ok(mut rt, "var h = 1; const readH = () => typeof h === 'function' ? h() : h") == "null"
+        assert trp_ok(mut rt, "function h() { return 55 } readH()") == "55"
+        assert rt_repl_bindings_json(rt).contains("\"name\":\"h\",\"kind\":\"function\"")
+        assert trp_ok(mut rt, "var h = 77; readH()") == "77"
+        assert rt_repl_bindings_json(rt).contains("\"name\":\"h\",\"kind\":\"var\"")
+
+        // Same-cell duplicates are ParseErrors.
+        assert trp_err(mut rt, "let d = 1; let d = 2").error.kind == DIAG_PARSE_ERROR
+        assert trp_err(mut rt, "let z = 1; const z = 2").error.kind == DIAG_PARSE_ERROR
+        assert trp_err(mut rt, "const w = 1; var w = 2").error.kind == DIAG_PARSE_ERROR
+        assert trp_err(mut rt, "class D {} class D {}").error.kind == DIAG_PARSE_ERROR
+        assert trp_err(mut rt, "let g = 1; function g() {}").error.kind == DIAG_PARSE_ERROR
+        // Same-cell var + function shares a slot and succeeds.
+        assert trp_ok(mut rt, "var vf; function vf() { return 12 } vf()") == "12"
+
+        // Forward-reference closure sees a binding declared by a later cell.
+        assert trp_ok(mut rt, "const getLater = () => later; const typeLater = () => typeof later") == "null"
+        assert trp_ok(mut rt, "typeLater()") == "\"undefined\""
+        assert trp_ok(mut rt, "let later = 33; [getLater(), typeLater()]") == "[33,\"number\"]"
+        assert trp_ok(mut rt, "later = 44; getLater()") == "44"
+    }
+}
+
+test "repl: host globals and per-cell bindings cannot be shadowed at top level, and inputs do not leak" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, TrtSuspendOs, std.sys.Clock.Live } {
+        let rt: Runtime = trp_new()
+        // Simulate a host JS prelude cell followed by locking its globals.
+        assert trp_ok(mut rt, "const tools = { ping: () => 'pong' }; var keep = 1") == "null"
+        rt_repl_add_host_global(mut rt, "tools")
+
+        let e1: OutcomeData = trp_err(mut rt, "const job = 1")
+        assert e1.error.kind == DIAG_PARSE_ERROR && e1.error.message.contains("host global")
+        let e2: OutcomeData = trp_err(mut rt, "function keep() {} let tools = 2")
+        assert e2.error.kind == DIAG_PARSE_ERROR && e2.error.message.contains("host global")
+        // Rejected cell must not partially re-kind `keep`.
+        assert rt_repl_bindings_json(rt).contains("\"name\":\"keep\",\"kind\":\"var\"")
+        assert trp_ok(mut rt, "keep") == "1"
+        // Local shadowing inside a function or block is allowed.
+        assert trp_ok(mut rt, "function local(tools) { const job = 3; return tools + job } [local(4), tools.ping()]") == "[7,\"pong\"]"
+
+        // Per-cell bindings are scoped to one cell and do not leak.
+        assert trp_ok_with(mut rt, "inputs.msg", "{\"inputs\":{\"msg\":\"hi\"}}") == "\"hi\""
+        assert trp_ok(mut rt, "typeof inputs") == "\"undefined\""
+
+        // Host global wins over a per-cell binding of the same name.
+        assert trp_ok_with(mut rt, "tools.ping()", "{\"tools\":{\"ping\":1}}") == "\"pong\""
+
+        // Per-cell binding temporarily shadows an existing REPL binding without overwriting it.
+        assert trp_ok(mut rt, "let inputs = [1, 2]; const readInputs = () => inputs") == "null"
+        assert trp_ok_with(mut rt, "[inputs.x, readInputs()]", "{\"inputs\":{\"x\":9}}") == "[9,[1,2]]"
+        let e3: OutcomeData = rt_repl_eval_resumable_batch(mut rt, "const inputs = 99", "{\"inputs\":{\"x\":9}}")
+        assert !e3.ok && e3.error.kind == DIAG_PARSE_ERROR && e3.error.message.contains("cell binding")
+        assert trp_ok(mut rt, "inputs") == "[1,2]"
+    }
+}
+
+test "repl: throw keeps partial mutations, rolls back uninitialized decls, and adopts orphan TDZ cells" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, TrtSuspendOs, std.sys.Clock.Live } {
+        let rt: Runtime = trp_new()
+        assert trp_ok(mut rt, "let count = 0; const old = 8; const cv = 11; function fnk() { return 1 }") == "null"
+
+        let failed: OutcomeData = trp_err(mut rt, """
+count = 5;
+let ready = 4;
+function readMissing() { return missing }
+function readLater() { return later }
+throw new Error("boom");
+let missing = 1;
+const later = 2;
+const old = 99;
+var hoisted = 6;
+""")
+        assert failed.error.message.contains("boom")
+        assert trp_ok(mut rt, "[count, ready, old, typeof missing, typeof hoisted]") == "[5,4,8,\"undefined\",\"undefined\"]"
+        assert rt_repl_bindings_json(rt).contains("\"name\":\"hoisted\",\"kind\":\"var\"")
+        assert !rt_repl_bindings_json(rt).contains("\"name\":\"missing\"")
+        // Reading the orphan before adoption throws TDZ.
+        assert trp_err(mut rt, "readMissing()").error.message.contains("before initialization")
+        // Adopting the orphan links the earlier closure to the new binding.
+        assert trp_ok(mut rt, "let missing = 9; readMissing()") == "9"
+        // Cross-kind orphan adoption (const -> var).
+        assert trp_ok(mut rt, "var later; const before = readLater(); later = 42; [before === undefined, readLater()]") == "[true,42]"
+
+        // Failed cross-kind const -> var before assignment restores the prior const.
+        let _: OutcomeData = trp_err(mut rt, "throw new Error('stop'); var cv = 22")
+        assert trp_ok(mut rt, "cv") == "11"
+        assert trp_err(mut rt, "cv = 33").error.message.contains("constant")
+
+        // Failed function -> var with unchanged value restores kind to function.
+        let _: OutcomeData = trp_err(mut rt, "throw new Error('stop'); var fnk = 5")
+        assert rt_repl_bindings_json(rt).contains("\"name\":\"fnk\",\"kind\":\"function\"")
+        assert trp_ok(mut rt, "fnk()") == "1"
+    }
+}
+
+test "repl: async suspend/resume, batch Promise.all, busy guard, cancel, and dangling host call" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, TrtSuspendOs, std.sys.Clock.Live } {
+        let rt: Runtime = trp_new()
+        let s1: OutcomeData = rt_repl_eval_resumable_batch(mut rt, "const [x, y] = await Promise.all([job(1), job(2)]); x + y + inputs.bonus", "{\"inputs\":{\"bonus\":10}}")
+        assert s1.ok && rt_repl_is_busy(rt)
+        // Starting another cell while busy is refused.
+        let busy: OutcomeData = rt_repl_eval_resumable_batch(mut rt, "1", "")
+        assert !busy.ok && busy.error.message.contains("already suspended")
+        assert rt_pending_calls_json(rt).contains("\"call_id\":1")
+        assert rt_pending_calls_json(rt).contains("\"call_id\":2")
+
+        let r1: OutcomeData = rt_resume_call(mut rt, 2u64, false, "", "20")
+        assert r1.ok && rt_repl_is_busy(rt)
+        let r2: OutcomeData = rt_resume_call(mut rt, 1u64, false, "", "3")
+        assert r2.ok && !rt_repl_is_busy(rt)
+        assert r2.value_json == "33"
+        assert trp_ok(mut rt, "[x, y, typeof inputs]") == "[3,20,\"undefined\"]"
+
+        // Cancel a suspended cell: partial mutation stays, uninitialized decl rolls back,
+        // per-cell binding is removed, and dangling host promise rejects with cancel message.
+        assert trp_ok(mut rt, "let n = 0") == "null"
+        let s2: OutcomeData = rt_repl_eval_resumable_batch(mut rt, "n = 1; const p = job(9); await p; let never = 2", "{\"inputs\":{\"k\":1}}")
+        assert s2.ok && rt_repl_is_busy(rt)
+        let cancelled: OutcomeData = rt_repl_cancel(mut rt)
+        assert !cancelled.ok && !rt_repl_is_busy(rt)
+        assert rt_pending_calls_json(rt) == "[]"
+        assert trp_ok(mut rt, "[n, typeof never, typeof inputs]") == "[1,\"undefined\",\"undefined\"]"
+        let caught: str = trp_ok(mut rt, "try { await p; return 'no' } catch (e) { return e.message }")
+        assert caught.contains("cancelled when the previous cell ended")
+
+        // Unawaited host call is also cancelled when a cell returns early.
+        assert trp_ok(mut rt, "const dangling = job(10); return 'done'") == "\"done\""
+        assert rt_pending_calls_json(rt) == "[]"
+        let caught2: str = trp_ok(mut rt, "try { await dangling; return 'no' } catch (e) { return e.message }")
+        assert caught2.contains("cancelled when the previous cell ended")
+    }
+}
+
+test "repl: isolated per-cell logs, warnings, and limits keep the REPL alive after timeout/step cap" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, TrtSuspendOs, std.sys.Clock.Live } {
+        let rt: Runtime = trp_new()
+        let o1: OutcomeData = rt_repl_eval_resumable_batch(mut rt, "console.log('one'); let saved = 42; saved", "")
+        assert o1.ok && o1.logs.len() == 1u64 && o1.logs[0u64] == "one"
+        let o2: OutcomeData = rt_repl_eval_resumable_batch(mut rt, "console.log('two'); saved + 1", "")
+        assert o2.ok && o2.logs.len() == 1u64 && o2.logs[0u64] == "two" && o2.value_json == "43"
+
+        // Step cap kills only the offending cell, rolls back uninitialized decls, and keeps `saved`.
+        let step_lim: VmLimits = diag_limits_default()
+        step_lim.has_max_steps = true
+        step_lim.max_steps = 5000u64
+        assert rt_set_limits(mut rt, step_lim) is .None
+        let hit: OutcomeData = trp_err(mut rt, "while (true) {} let after = 1")
+        assert hit.error.kind == DIAG_STEP_EXCEEDED
+
+        // Restore default limits and confirm session is still healthy.
+        assert rt_set_limits(mut rt, diag_limits_default()) is .None
+        assert trp_ok(mut rt, "[saved, typeof after]") == "[42,\"undefined\"]"
+
+        // Unhandled rejection warning is reported only on the cell that left it un-awaited.
+        let w1: OutcomeData = rt_repl_eval_resumable_batch(mut rt, "Promise.reject(new Error('lost')); 1", "")
+        assert w1.ok && w1.warnings.len() == 1u64
+        let w2: OutcomeData = rt_repl_eval_resumable_batch(mut rt, "2", "")
+        assert w2.ok && w2.warnings.len() == 0u64
+    }
+}
+
+test "repl: PSB1 v2 snapshot round-trips empty, idle, TypeScript, and mid-cell suspended sessions" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, TrtSuspendOs, std.sys.Clock.Live } {
+        // Empty REPL snapshot uses PSB1 v2.
+        let empty_rt: Runtime = trp_new()
+        let empty_bytes: Vec<u8> = trp_snap(empty_rt)
+        assert empty_bytes[0u64] == 0x50u8 && empty_bytes[1u64] == 0x53u8 && empty_bytes[2u64] == 0x42u8 && empty_bytes[3u64] == 0x31u8
+        assert snap_u32_le(empty_bytes.view_of(), 4u64) == 2u32
+        let empty_rt2: Runtime = trp_restore(empty_bytes.view_of())
+        assert trp_ok(mut empty_rt2, "const a = 7; a") == "7"
+
+        // Unsupported version 3 is rejected.
+        let bad: Vec<u8> = empty_bytes.clone()
+        bad[4u64] = 3u8
+        let bad_rt: Runtime = rt_new()
+        assert rt_snapshot_from_bytes(mut bad_rt, bad.view_of()) is .Some(_)
+
+        // Idle snapshot with closures, redeclarations, shared identity, shadowed builtin,
+        // forward ref, protected host global, and a TypeScript cell.
+        let rt: Runtime = trp_new()
+        assert trp_ok(mut rt, "const tools = { v: 1 }; const shared = { k: 1 }; const alias = shared") == "null"
+        rt_repl_add_host_global(mut rt, "tools")
+        assert trp_ok(mut rt, "const x = 10; const readOld = () => x; const readFwd = () => fwd") == "null"
+        assert trp_ok(mut rt, "const x = 20; const Map = 123") == "null"
+        rt_set_typescript(mut rt, true)
+        assert trp_ok(mut rt, "const add = (a: number, b: number): number => a + b; add(2, 3)") == "5"
+
+        let snap1: Vec<u8> = trp_snap(rt)
+        let rt2: Runtime = trp_restore(snap1.view_of())
+        assert trp_ok(mut rt2, "[x, readOld(), shared === alias, Map, add(10, 20)]") == "[20,10,true,123,30]"
+        assert trp_err(mut rt2, "x = 99").error.message.contains("constant")
+        assert trp_err(mut rt2, "const tools = 2").error.message.contains("host global")
+        assert trp_ok(mut rt2, "const fwd = 77; readFwd()") == "77"
+
+        // Mid-cell suspended snapshot: branch A succeeds, branch B throws and rolls back.
+        let s: OutcomeData = rt_repl_eval_resumable_batch(mut rt2, "const got = await job(1); const x = got + inputs.d; x", "{\"inputs\":{\"d\":5}}")
+        assert s.ok && rt_repl_is_busy(rt2)
+        let mid: Vec<u8> = trp_snap(rt2)
+
+        let branch_a: Runtime = trp_restore(mid.view_of())
+        assert rt_repl_is_busy(branch_a)
+        let ra: OutcomeData = rt_resume_call(mut branch_a, 1u64, false, "", "100")
+        assert ra.ok && !rt_repl_is_busy(branch_a) && ra.value_json == "105"
+        assert trp_ok(mut branch_a, "[got, x, readOld(), typeof inputs]") == "[100,105,10,\"undefined\"]"
+
+        let branch_b: Runtime = trp_restore(mid.view_of())
+        assert rt_repl_is_busy(branch_b)
+        let rb: OutcomeData = rt_resume_call(mut branch_b, 1u64, true, "ToolError", "\"fail\"")
+        assert !rb.ok && !rt_repl_is_busy(branch_b)
+        assert trp_ok(mut branch_b, "[typeof got, x, readOld(), typeof inputs]") == "[\"undefined\",20,10,\"undefined\"]"
+
+        // Plugin session stays separate from REPL.
+        let plug: Runtime = rt_new()
+        assert rt_session_start(mut plug, "return { ok() { return 1 } }").ok
+        assert !rt_is_repl(plug)
+        assert !rt_repl_is_busy(plug)
+        assert rt_session_call(mut plug, "ok", "[]").value_json == "1"
+    }
+}
+
+test "repl: returning a pending promise suspends, and unresolved/rejected promises stay isolated" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, TrtSuspendOs, std.sys.Clock.Live } {
+        let rt: Runtime = trp_new()
+        // Direct `return job(1)` suspends instead of failing JSON.stringify and cancelling.
+        let s1: OutcomeData = rt_repl_eval_resumable_batch(mut rt, "return job(1)", "")
+        assert s1.ok && rt_repl_is_busy(rt)
+        // Snapshot while suspended on a returned pending promise also round-trips.
+        let mid: Vec<u8> = trp_snap(rt)
+        let rt_mid: Runtime = trp_restore(mid.view_of())
+        assert rt_repl_is_busy(rt_mid)
+        let rm: OutcomeData = rt_resume_call(mut rt_mid, 1u64, false, "", "88")
+        assert rm.ok && !rt_repl_is_busy(rt_mid) && rm.value_json == "88"
+
+        // Resuming when idle is refused.
+        let idle_res: OutcomeData = rt_resume_call(mut rt_mid, 1u64, false, "", "0")
+        assert !idle_res.ok
+
+        // Unresolved returned promise with no pending host call reports unresolved-promise error.
+        let unres: OutcomeData = trp_err(mut rt_mid, "return new Promise(() => {})")
+        assert unres.error.message.contains("unresolved promise")
+
+        // Failed/cancelled cells do not leak unhandled-rejection warnings into the next cell.
+        let rej1: OutcomeData = trp_err(mut rt_mid, "return Promise.reject(new Error('boom'))")
+        assert rej1.error.message.contains("boom")
+        let after1: OutcomeData = rt_repl_eval_resumable_batch(mut rt_mid, "1", "")
+        assert after1.ok && after1.warnings.len() == 0u64
+
+        let _: OutcomeData = trp_err(mut rt_mid, "Promise.reject(new Error('a')); throw new Error('b')")
+        let after2: OutcomeData = rt_repl_eval_resumable_batch(mut rt_mid, "2", "")
+        assert after2.ok && after2.warnings.len() == 0u64
+
+        // `return Promise.reject(undefined)` must not report an earlier cell's cancelled promise.
+        assert trp_ok(mut rt_mid, "const p = job(2); return 'ok'") == "\"ok\""
+        let rej_u: OutcomeData = trp_err(mut rt_mid, "return Promise.reject(undefined)")
+        assert rej_u.error.message.contains("without a reason")
+
+        // Parked child coroutine from an ended cell is detached and cannot run in a later cell.
+        assert trp_ok(mut rt_mid, "let r, n = 0; (async () => { await new Promise(x => r = x); n = 1 })(); 0") == "0"
+        assert trp_ok(mut rt_mid, "r(); await Promise.resolve(); n") == "0"
+    }
+}
+
+test "repl: cleanup finishes fatal generators, releases return values, refreshes heap meter, and preserves StrId interning" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, TrtSuspendOs, std.sys.Clock.Live } {
+        let rt: Runtime = trp_new()
+        // Two generators aborted by max_steps must not stay stuck in GEN_EXECUTING or break snapshots.
+        assert trp_ok(mut rt, "function* spin() { yield 1; while (true) {} } const g1 = spin(), g2 = spin()") == "null"
+        let step_lim: VmLimits = diag_limits_default()
+        step_lim.has_max_steps = true
+        step_lim.max_steps = 5000u64
+        assert rt_set_limits(mut rt, step_lim) is .None
+        assert trp_err(mut rt, "for (const x of g1) {}").error.kind == DIAG_STEP_EXCEEDED
+        assert trp_err(mut rt, "for (const x of g2) {}").error.kind == DIAG_STEP_EXCEEDED
+        assert rt_set_limits(mut rt, diag_limits_default()) is .None
+        assert trp_ok(mut rt, "g1.next().done") == "true"
+
+        // StrId interning: non-interned concat and non-ASCII literal before an interned property key.
+        assert trp_ok(mut rt, "const a = 'fo', b = 'o', s = a + b, w = 'café'") == "null"
+        assert trp_ok(mut rt, "const obj = { foo: 42, café: 99 }; const get = () => [obj.foo, obj.café]") == "null"
+        let snap: Vec<u8> = trp_snap(rt)
+
+        // Restore into a runtime with an extra host fn: it must be protected as a host global.
+        let rt2: Runtime = rt_new()
+        rt_register_host_fn(mut rt2, "job", 1u32, HOST_FLAG_ASYNC | HOST_FLAG_DURABLE, HOST_MIN_INDIRECT_FP, 0u64)
+        rt_register_host_fn(mut rt2, "extra", 0u32, 0u32, HOST_MIN_INDIRECT_FP, 0u64)
+        assert rt_snapshot_from_bytes(mut rt2, snap.view_of()) is .None
+        assert trp_ok(mut rt2, "[obj.foo, obj.café, get()]") == "[42,99,[42,99]]"
+        assert trp_err(mut rt2, "const extra = 1").error.message.contains("host global")
+
+        // Raising max_heap_bytes between cells updates the heap meter; completed return values are not leaked.
+        let low: VmLimits = diag_limits_default()
+        low.has_max_heap_bytes = true
+        low.max_heap_bytes = 2_000_000u64
+        assert rt_set_limits(mut rt2, low) is .None
+        assert trp_ok(mut rt2, "1") == "1"
+        let high: VmLimits = diag_limits_default()
+        high.has_max_heap_bytes = true
+        high.max_heap_bytes = 16_000_000u64
+        assert rt_set_limits(mut rt2, high) is .None
+        let k: u64 = 0u64
+        while k < 4u64 {
+            let out: OutcomeData = rt_repl_eval_resumable_batch(mut rt2, "new Array(20000).fill(1)", "")
+            assert out.ok
+            k += 1u64
+        }
+
+        // Binding-parse failure on max_objects clears has_fatal so snapshot and later cells succeed.
+        let obj_lim: VmLimits = diag_limits_default()
+        obj_lim.has_max_objects = true
+        obj_lim.max_objects = 2u64
+        assert rt_set_limits(mut rt2, obj_lim) is .None
+        let bad_cb: OutcomeData = rt_repl_eval_resumable_batch(mut rt2, "1", "{\"a\":{\"b\":{\"c\":{\"d\":1}}}}")
+        assert !bad_cb.ok
+        assert rt_set_limits(mut rt2, diag_limits_default()) is .None
+        assert rt_snapshot_to_bytes(rt2) is .Ok(_)
+        assert trp_ok_with(mut rt2, "a", "{\"a\":7}") == "7"
+    }
+}

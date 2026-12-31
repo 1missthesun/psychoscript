@@ -66,10 +66,10 @@ Internal splits inside `psychoscript/src/` are plain subfolders sharing the flat
 A snapshot is a 16-byte little-endian header followed by a UTF-8 JSON payload:
 
 ```text
-"PSB1" | version: u32 (1) | checksum: u64 (FNV-1a of payload) | payload (UTF-8 JSON)
+"PSB1" | version: u32 (1, or 2 for REPL sessions) | checksum: u64 (FNV-1a of payload) | payload (UTF-8 JSON)
 ```
 
-Compiled bytecode never crosses the wire. The payload stores source text, module name, and a source FNV-1a checksum alongside the arena-indexed VM state, and restore recompiles the source after re-placing strings at their original IDs and checking the built-in heap watermark.
+Compiled bytecode never crosses the wire. The payload stores source text, module name, and a source FNV-1a checksum alongside the arena-indexed VM state, and restore recompiles the source after re-placing strings at their original IDs and checking the built-in heap watermark. Version 2 is emitted only for persistent REPL sessions (`rt_repl_*`) and adds each live user string's interned flag, `repl_sources` (recompiled and merged in order to keep prototype IDs identical), and `repl` binding/rollback metadata; non-REPL snapshots stay on version 1.
 
 ## Host Callback Return Codes (`host.blood`)
 

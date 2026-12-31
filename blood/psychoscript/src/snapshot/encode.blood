@@ -240,6 +240,10 @@ priv fn snap_write_state(mut b: std.bytes.Bytes, vm: Vm) {
     b.push_u64(vm.strs.base_count.to_u64())
     b.push_str(",\"user_strs\":")
     snap_w_user_strs(mut b, vm)
+    if vm.repl.enabled {
+        b.push_str(",\"repl_sources\":")
+        snap_w_repl_sources(mut b, vm.repl.sources)
+    }
     b.push_str(",\"user_bigints\":")
     snap_w_bigints(mut b, vm)
     b.push_str(",\"user_accessors\":")
@@ -299,6 +303,10 @@ priv fn snap_write_state(mut b: std.bytes.Bytes, vm: Vm) {
     if vm.labels.live {
         b.push_str(",\"labels\":")
         snap_w_labels(mut b, vm.labels)
+    }
+    if vm.repl.enabled {
+        b.push_str(",\"repl\":")
+        snap_w_repl(mut b, vm.repl)
     }
     b.push_byte(0x7du8)
 }
@@ -401,6 +409,10 @@ priv fn snap_w_user_strs(mut b: std.bytes.Bytes, vm: Vm) {
         } else if vm.strs.entries[i].alive {
             b.push_str(",\"u16\":")
             snap_w_u16s(mut b, vm.strs.entries[i].utf16)
+        }
+        if vm.repl.enabled && vm.strs.entries[i].alive {
+            b.push_str(",\"int\":")
+            snap_w_bool(mut b, vm.strs.entries[i].interned)
         }
         b.push_byte(0x7du8)
         i += 1u64
@@ -1075,3 +1087,135 @@ priv fn snap_w_pending_calls(mut b: std.bytes.Bytes, vm: Vm) {
     b.push_byte(0x5du8)
 }
 
+priv fn snap_w_repl_sources(mut b: std.bytes.Bytes, sources: Vec<ReplSource>) {
+    b.push_byte(0x5bu8)
+    let i: u64 = 0u64
+    let n: u64 = sources.len()
+    while i < n {
+        if i > 0u64 { b.push_byte(0x2cu8) }
+        let s: ReplSource = sources[i].clone()
+        b.push_str("{\"id\":")
+        snap_w_escaped(mut b, s.id)
+        b.push_str(",\"code\":")
+        snap_w_escaped(mut b, s.code)
+        b.push_str(",\"hash\":")
+        b.push_u64(s.hash)
+        b.push_str(",\"ts\":")
+        snap_w_bool(mut b, s.typescript)
+        b.push_str(",\"lbl\":")
+        snap_w_bool(mut b, s.labels_enabled)
+        b.push_str(",\"outer\":[")
+        let j: u64 = 0u64
+        let m: u64 = s.outer.len()
+        while j < m {
+            if j > 0u64 { b.push_byte(0x2cu8) }
+            b.push_byte(0x5bu8)
+            snap_w_escaped(mut b, s.outer[j].name)
+            b.push_byte(0x2cu8)
+            b.push_u64(s.outer[j].kind.to_u64())
+            b.push_byte(0x5du8)
+            j += 1u64
+        }
+        b.push_str("]}")
+        i += 1u64
+    }
+    b.push_byte(0x5du8)
+}
+
+priv fn snap_w_repl(mut b: std.bytes.Bytes, st: ReplState) {
+    b.push_str("{\"next_source\":")
+    b.push_u64(st.next_source)
+    b.push_str(",\"host_globals\":")
+    snap_w_strs(mut b, st.host_globals)
+    b.push_str(",\"bindings\":[")
+    let i: u64 = 0u64
+    while i < st.bindings.len() {
+        if i > 0u64 { b.push_byte(0x2cu8) }
+        let e: ReplBinding = st.bindings[i].clone()
+        b.push_str("{\"name\":")
+        snap_w_escaped(mut b, e.name)
+        b.push_str(",\"kind\":")
+        b.push_u64(e.kind.to_u64())
+        b.push_str(",\"cell\":")
+        b.push_u64(e.cell_idx.to_u64())
+        b.push_str(",\"cell_id\":")
+        snap_w_escaped(mut b, e.cell_id)
+        b.push_byte(0x7du8)
+        i += 1u64
+    }
+    b.push_str("],\"orphans\":[")
+    i = 0u64
+    while i < st.orphans.len() {
+        if i > 0u64 { b.push_byte(0x2cu8) }
+        let o: ReplOrphan = st.orphans[i].clone()
+        b.push_str("{\"name\":")
+        snap_w_escaped(mut b, o.name)
+        b.push_str(",\"kind\":")
+        b.push_u64(o.kind.to_u64())
+        b.push_str(",\"cell\":")
+        b.push_u64(o.cell_idx.to_u64())
+        b.push_byte(0x7du8)
+        i += 1u64
+    }
+    b.push_str("],\"in_flight\":")
+    snap_w_bool(mut b, st.in_flight)
+    b.push_str(",\"active_coro\":")
+    if st.active_coro < 0i32 {
+        b.push_str("-1")
+    } else {
+        b.push_u64(st.active_coro.to_u64())
+    }
+    b.push_str(",\"added\":[")
+    i = 0u64
+    while i < st.added.len() {
+        if i > 0u64 { b.push_byte(0x2cu8) }
+        let a: ReplAddedEntry = st.added[i].clone()
+        b.push_str("{\"name\":")
+        snap_w_escaped(mut b, a.name)
+        b.push_str(",\"kind\":")
+        b.push_u64(a.kind.to_u64())
+        b.push_str(",\"cell\":")
+        b.push_u64(a.cell_idx.to_u64())
+        b.push_str(",\"has_prev\":")
+        snap_w_bool(mut b, a.has_prev)
+        b.push_str(",\"prev_kind\":")
+        b.push_u64(a.prev_kind.to_u64())
+        b.push_str(",\"prev_cell\":")
+        b.push_u64(a.prev_cell_idx.to_u64())
+        b.push_str(",\"prev_cell_id\":")
+        snap_w_escaped(mut b, a.prev_cell_id)
+        b.push_byte(0x7du8)
+        i += 1u64
+    }
+    b.push_str("],\"rekinded\":[")
+    i = 0u64
+    while i < st.rekinded.len() {
+        if i > 0u64 { b.push_byte(0x2cu8) }
+        let rk: ReplRekindedEntry = st.rekinded[i].clone()
+        b.push_str("{\"name\":")
+        snap_w_escaped(mut b, rk.name)
+        b.push_str(",\"cell\":")
+        b.push_u64(rk.cell_idx.to_u64())
+        b.push_str(",\"prev_kind\":")
+        b.push_u64(rk.prev_kind.to_u64())
+        b.push_str(",\"prev_val\":")
+        b.push_u64(rk.prev_val.raw)
+        b.push_byte(0x7du8)
+        i += 1u64
+    }
+    b.push_str("],\"saved_globals\":[")
+    i = 0u64
+    while i < st.saved_globals.len() {
+        if i > 0u64 { b.push_byte(0x2cu8) }
+        let sg: ReplSavedGlobal = st.saved_globals[i].clone()
+        b.push_str("{\"name\":")
+        snap_w_escaped(mut b, sg.name)
+        b.push_str(",\"had_prev\":")
+        snap_w_bool(mut b, sg.had_prev)
+        b.push_str(",\"prev_val\":")
+        b.push_u64(sg.prev_val.raw)
+        b.push_byte(0x7du8)
+        i += 1u64
+    }
+    b.push_str("]}")
+}
