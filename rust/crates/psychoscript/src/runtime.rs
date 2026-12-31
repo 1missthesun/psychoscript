@@ -187,6 +187,8 @@ pub struct CompileOptions {
     pub(crate) typescript: bool,
     pub(crate) line_offset: u32,
     pub(crate) positions: Option<std::sync::Arc<crate::PositionMap>>,
+    pub(crate) lowered: bool,
+    pub(crate) written_source: Option<std::sync::Arc<str>>,
 }
 
 impl CompileOptions {
@@ -196,6 +198,8 @@ impl CompileOptions {
             typescript: false,
             line_offset: 0,
             positions: None,
+            lowered: false,
+            written_source: None,
         }
     }
 
@@ -223,9 +227,20 @@ impl CompileOptions {
 
     /// How a lowered source's positions map to the source as written, so every position the run reports (a
     /// diagnostic's location, a `stack` line, a host call's location) is a line and column of the source as written.
-    /// Kept on the compiled program or module, and in its snapshots and module bytes.
+    /// Kept on the compiled program or module, and in its snapshots and module bytes. Pass
+    /// [`written_source`](Self::written_source) alongside this so parse-error excerpts show the written text rather
+    /// than being omitted.
     pub fn positions(mut self, map: crate::PositionMap) -> Self {
+        self.lowered = map.has_rewrites();
         self.positions = (!map.is_empty()).then(|| std::sync::Arc::new(map));
+        self
+    }
+
+    /// The source as written, when `code` is lowered: a parse error's code frame is taken from it at the reported
+    /// position instead of from the lowered `code`. Kept only while compiling; compiled programs, modules, and
+    /// snapshots never carry it.
+    pub fn written_source(mut self, source: impl Into<std::sync::Arc<str>>) -> Self {
+        self.written_source = Some(source.into());
         self
     }
 }
@@ -838,9 +853,7 @@ impl Runtime {
         std::panic::catch_unwind(AssertUnwindSafe(|| {
             crate::run::compile_program(
                 code,
-                options.typescript,
-                options.line_offset,
-                options.positions.clone(),
+                options,
                 self.setup.limits.source_limit(),
                 self.setup.compile_stack_bytes,
             )
@@ -867,9 +880,7 @@ impl Runtime {
         crate::run::compile_module_guarded(
             source,
             name,
-            options.typescript,
-            options.line_offset,
-            options.positions.clone(),
+            options,
             self.setup.limits.source_limit(),
             self.setup.compile_stack_bytes,
         )

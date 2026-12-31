@@ -296,27 +296,25 @@ impl std::fmt::Debug for CompiledModule {
 /// `stack_budget` bytes of native stack in place.
 pub fn compile_program(
     code: &str,
-    typescript: bool,
-    line_offset: u32,
-    positions: Option<Arc<crate::PositionMap>>,
+    options: &crate::CompileOptions,
     max_source_bytes: usize,
     stack_budget: usize,
 ) -> Result<Compiled, Diagnostic> {
     let mut atoms = Strings::fresh();
     let program = compile_with_budget(
         code,
-        typescript,
+        options.typescript,
         &mut atoms,
         max_source_bytes,
         stack_budget,
         false,
     )
-    .map_err(|e| compile_diagnostic(code, None, line_offset, positions.as_deref(), e))?;
+    .map_err(|e| compile_diagnostic(code, None, options, e))?;
     Ok(Compiled(Arc::new(CompiledProgram {
-        source: SourceCode::new(code, line_offset, positions),
+        source: SourceCode::new(code, options.line_offset, options.positions.clone()),
         program,
         atoms,
-        typescript,
+        typescript: options.typescript,
     })))
 }
 
@@ -331,59 +329,49 @@ pub fn compile_module(
     positions: Option<Arc<crate::PositionMap>>,
     max_source_bytes: usize,
 ) -> Result<CompiledModule, Diagnostic> {
-    compile_module_in(
-        code,
-        name,
+    let lowered = positions
+        .as_deref()
+        .is_some_and(crate::PositionMap::has_rewrites);
+    let options = crate::CompileOptions {
         typescript,
         line_offset,
         positions,
-        max_source_bytes,
-        RUN_STACK_BUDGET,
-    )
+        lowered,
+        written_source: None,
+    };
+    compile_module_in(code, name, &options, max_source_bytes, RUN_STACK_BUDGET)
 }
 
 /// [`compile_module`] with the native stack it may use compiling in place before it moves to a helper thread.
 pub(crate) fn compile_module_in(
     code: &str,
     name: &str,
-    typescript: bool,
-    line_offset: u32,
-    positions: Option<Arc<crate::PositionMap>>,
+    options: &crate::CompileOptions,
     max_source_bytes: usize,
     stack_budget: usize,
 ) -> Result<CompiledModule, Diagnostic> {
     compile_module_with_budget(
         code,
         name,
-        typescript,
-        line_offset,
-        positions.clone(),
+        options.typescript,
+        options.line_offset,
+        options.positions.clone(),
         max_source_bytes,
         stack_budget,
     )
-    .map_err(|e| compile_diagnostic(code, Some(name), line_offset, positions.as_deref(), e))
+    .map_err(|e| compile_diagnostic(code, Some(name), options, e))
 }
 
 /// [`compile_module_in`] with a panic in the compiler turned into a diagnostic instead of unwinding into the host.
 pub(crate) fn compile_module_guarded(
     code: &str,
     name: &str,
-    typescript: bool,
-    line_offset: u32,
-    positions: Option<Arc<crate::PositionMap>>,
+    options: &crate::CompileOptions,
     max_source_bytes: usize,
     stack_budget: usize,
 ) -> Result<CompiledModule, Diagnostic> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        compile_module_in(
-            code,
-            name,
-            typescript,
-            line_offset,
-            positions,
-            max_source_bytes,
-            stack_budget,
-        )
+        compile_module_in(code, name, options, max_source_bytes, stack_budget)
     }))
     .unwrap_or_else(|_| Err(internal_diagnostic()))
 }
@@ -435,15 +423,15 @@ pub(crate) fn compile_module_program(
 fn compile_diagnostic(
     code: &str,
     name: Option<&str>,
-    line_offset: u32,
-    positions: Option<&crate::PositionMap>,
+    options: &crate::CompileOptions,
     e: CompileError,
 ) -> Diagnostic {
+    let positions = options.positions.as_deref();
     let location = e
         .offset
-        .map(|o| line_col_with_offset(code, o, line_offset, positions));
+        .map(|o| line_col_with_offset(code, o, options.line_offset, positions));
     let excerpt = match (&e.kind, e.offset) {
-        (DiagnosticKind::ParseError, Some(o)) => code_frame(code, o, line_offset),
+        (DiagnosticKind::ParseError, Some(o)) => code_frame(code, o, options),
         _ => String::new(),
     };
     let message = format!(
@@ -685,7 +673,12 @@ pub fn start(
             ) {
                 Ok(p) => (SourceCode::plain(code), p, atoms, options.typescript),
                 Err(e) => {
-                    return Err(Box::new(failed(compile_diagnostic(code, None, 0, None, e))));
+                    return Err(Box::new(failed(compile_diagnostic(
+                        code,
+                        None,
+                        &crate::CompileOptions::new(),
+                        e,
+                    ))));
                 }
             }
         }
@@ -1350,20 +1343,65 @@ pub(crate) fn line_col(code: &str, offset: u32) -> (u32, u32) {
 
 /// The source around a parse error at byte `offset`, as Babel shows it: the line before, the error's line and a caret
 /// under its column, numbered as `line_col_with_offset` numbers them. A long line shows the 120 UTF-16 units around the
-/// column, and the line before only when it starts at its start.
-fn code_frame(code: &str, offset: u32, line_offset: u32) -> String {
-    const WIDTH: usize = 120;
-    let (raw, col) = line_col(code, offset);
-    let line = raw.saturating_sub(line_offset).max(1);
-    let text_of = |n: u32| -> Vec<u16> {
-        let text = code.split('\n').nth(n as usize - 1).unwrap_or("");
+/// column, and the line before only when it starts at its start. A lowered source shows the written source when it was
+/// given, and omits the excerpt when `positions` is present without `written_source` so lowered code never leaks.
+fn code_frame(code: &str, offset: u32, options: &crate::CompileOptions) -> String {
+    let positions = options.positions.as_deref();
+    let (line, col) = line_col_with_offset(code, offset, options.line_offset, positions);
+    if let Some(source) = options.written_source.as_deref() {
+        return render_written_frame(source, line, col);
+    }
+    if options.lowered || positions.is_some() {
+        return String::new();
+    }
+    let (raw_line, _) = line_col(code, offset);
+    render_source_frame(code, raw_line, line, col)
+}
+
+fn frame_line_units(source: &str, n: u32) -> Option<Vec<u16>> {
+    let idx = (n as usize).checked_sub(1)?;
+    let text = source.split('\n').nth(idx)?;
+    Some(
         text.strip_suffix('\r')
             .unwrap_or(text)
             .encode_utf16()
-            .collect()
+            .collect(),
+    )
+}
+
+/// Renders a code frame from caller-supplied `written_source`, omitting it if `line` or `col` falls outside the text.
+fn render_written_frame(source: &str, line: u32, col: u32) -> String {
+    if source.is_empty() || line == 0 || col == 0 {
+        return String::new();
+    }
+    let Some(text) = frame_line_units(source, line) else {
+        return String::new();
     };
-    let text = text_of(raw);
     let column = col as usize - 1;
+    if column > text.len() {
+        return String::new();
+    }
+    format_frame(source, &text, line, line, column)
+}
+
+/// Renders a code frame directly from the compiled source `source` at `text_line`, numbered `shown_line`.
+fn render_source_frame(source: &str, text_line: u32, shown_line: u32, col: u32) -> String {
+    if text_line == 0 || col == 0 {
+        return String::new();
+    }
+    let text = frame_line_units(source, text_line).unwrap_or_default();
+    format_frame(source, &text, text_line, shown_line, col as usize - 1)
+}
+
+/// Formats the 120-unit window, optional previous line, and caret for `text` at 0-based UTF-16 `column`.
+fn format_frame(
+    source: &str,
+    text: &[u16],
+    text_line: u32,
+    shown_line: u32,
+    column: usize,
+) -> String {
+    const WIDTH: usize = 120;
     let (start, end) = match text.len() > WIDTH {
         true => {
             let from = column.saturating_sub(WIDTH / 2).min(text.len() - WIDTH);
@@ -1390,24 +1428,24 @@ fn code_frame(code: &str, offset: u32, line_offset: u32) -> String {
         .iter()
         .map(|&u| if u == u16::from(b'\t') { '\t' } else { ' ' })
         .collect();
-    let width = line.to_string().len();
-    let previous = match line > 1 && start == 0 {
+    let width = shown_line.to_string().len();
+    let previous = match shown_line > 1 && text_line > 1 && start == 0 {
         true => {
-            let mut before = text_of(raw - 1);
+            let mut before = frame_line_units(source, text_line - 1).unwrap_or_default();
             if before.len() > WIDTH {
                 before.truncate(WIDTH - usize::from(is_high_surrogate(before[WIDTH - 1])));
                 before.push(ELLIPSIS);
             }
             format!(
                 "  {:>width$} | {}\n",
-                line - 1,
+                shown_line - 1,
                 String::from_utf16_lossy(&before)
             )
         }
         false => String::new(),
     };
     format!(
-        "\n\n{previous}> {line:>width$} | {}\n  {:width$} | {padding}^",
+        "\n\n{previous}> {shown_line:>width$} | {}\n  {:width$} | {padding}^",
         String::from_utf16_lossy(&shown),
         ""
     )

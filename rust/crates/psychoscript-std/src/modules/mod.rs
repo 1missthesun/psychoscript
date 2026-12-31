@@ -268,6 +268,8 @@ pub struct PreparedEntry {
     pub(crate) line_offset: u32,
     /// The edits lowering made, so a position is reported at the column written.
     pub(crate) positions: psychoscript::PositionMap,
+    /// The source as written, so a parse error's excerpt shows it rather than the lowered code.
+    pub(crate) written_source: std::sync::Arc<str>,
     pub typescript: bool,
     /// Whether the entry has top-level await, directly or through an import.
     pub has_tla: bool,
@@ -307,7 +309,8 @@ impl PreparedEntry {
             &CompileOptions::new()
                 .typescript(self.typescript)
                 .line_offset(self.line_offset)
-                .positions(self.positions.clone()),
+                .positions(self.positions.clone())
+                .written_source(self.written_source.clone()),
         )
     }
 
@@ -480,14 +483,12 @@ impl Modules {
             lower::LowerKind::Module { has_tla },
             |_| has_tla,
         )?;
-        let module = config.compile_lowered(
-            &lowered.code,
-            code.len(),
-            name,
-            typescript,
-            lowered.prologue_lines,
-            &lowered.positions,
-        )?;
+        let options = CompileOptions::new()
+            .typescript(typescript)
+            .line_offset(lowered.prologue_lines)
+            .positions(lowered.positions.clone())
+            .written_source(code);
+        let module = config.compile_lowered(&lowered.code, code.len(), name, &options)?;
         Ok(PrecompiledModule {
             id: name.to_owned(),
             bytes: module.to_bytes(),
@@ -557,6 +558,7 @@ impl Modules {
             code: entry.code,
             line_offset: entry.prologue_lines,
             positions: entry.positions,
+            written_source: std::sync::Arc::<str>::from(code),
             typescript,
             has_tla,
             static_imports: entry.static_imports,
@@ -582,14 +584,12 @@ impl Modules {
         }
         let config =
             CompileConfig::for_modules(self.inner.limits, self.inner.compile_stack_bytes, None);
-        config.compile_lowered(
-            &entry.code,
-            code.len(),
-            name,
-            typescript,
-            entry.line_offset,
-            &entry.positions,
-        )
+        let options = CompileOptions::new()
+            .typescript(typescript)
+            .line_offset(entry.line_offset)
+            .positions(entry.positions.clone())
+            .written_source(entry.written_source.clone());
+        config.compile_lowered(&entry.code, code.len(), name, &options)
     }
 
     /// Prepares and compiles an entry program.
