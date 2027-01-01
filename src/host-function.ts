@@ -217,9 +217,9 @@ const observeNamespace = (
   seen: Set<object>,
 ): Namespace =>
   new Namespace(
-    (at) => ns.keys(at),
-    (at) => {
-      const found = ns.resolve(at)
+    (at, runId) => ns.keys(at, runId),
+    (at, runId) => {
+      const found = ns.resolve(at, runId)
       if (found instanceof HostFailure) return found
       return observeValue(found, hooks, [...path, ...at], seen) as Fn | DurableFn
     },
@@ -779,13 +779,14 @@ export const durableFn = <Data extends Json>(options: {
   )
 
 /**
- * A lazy object of host functions, for catalogs too large to build as objects. `keys(path)` lists the names under a
- * path, for `Object.keys` and `for...in`; `resolve(path)` gives the function a call reaches, or a failure (see
- * `missing`) the call throws. Any path can be read, so `ns.a.b` is a path whether or not anything is there.
+ * A lazy object of host functions, for catalogs too large to build as objects. `keys(path, runId)` lists the names
+ * under a path, for `Object.keys` and `for...in`; `resolve(path, runId)` gives the function a call reaches, or a
+ * failure (see `missing`) the call throws. Both receive the calling run's (or concurrent session cell's) `runId`. Any
+ * path can be read, so `ns.a.b` is a path whether or not anything is there.
  */
 export const namespace = (options: {
-  readonly keys: (path: ReadonlyArray<string>) => ReadonlyArray<string>
-  readonly resolve: (path: ReadonlyArray<string>) => Fn | DurableFn | HostFailure
+  readonly keys: (path: ReadonlyArray<string>, runId: string) => ReadonlyArray<string>
+  readonly resolve: (path: ReadonlyArray<string>, runId: string) => Fn | DurableFn | HostFailure
 }): Namespace => new Namespace(options.keys, options.resolve)
 
 /** A failure with its own diagnostic `kind` and `suggestions`, to throw from a host function. */
