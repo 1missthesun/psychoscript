@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Blood: counted `OBJ_BUILTIN`-pinned user objects above `heap.builtin_watermark` in `gc_measure_bytes` (only permanent
+  built-ins below the watermark are zero-cost, closing the temporary-pin blind spot across `array`, `collections`,
+  `core`, `typed`, and `iter`); added post-fill `vm_heap_point_slot` checks (re-charging after mid-fill measurements)
+  to `Array.prototype.{slice,concat,flat,flatMap,toReversed,toSpliced,with,map,filter,toSorted}` and `Array.fromAsync`;
+  added length/reserve/meter checks to `flat`, `flatMap`, `fromAsync`, and `ops_dense_set_len`; and fixed an unpin leak
+  on labeled-branch failure in `Array.prototype.filter`.
+
 - Blood: charged the heap meter (and checked `vm_budget_point` with `temp_roots`) in the plain-object `Object.assign`
   fast path; changed `bi_arr_bytes` to `HEAP_ELEMENT_BYTES` (16 bytes) and preserved pending pre-fill charges across
   `bi_arr_charge` and `Array.from` so `max_heap_bytes` cannot be skipped after an empty-array measurement; charged

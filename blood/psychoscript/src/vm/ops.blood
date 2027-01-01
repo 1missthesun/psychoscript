@@ -317,6 +317,13 @@ priv fn ops_dense_set_len(mut vm: Vm, id: u32, want: u64) -> bool {
         vm.heap.arrays[store].truncate(want)
         return true
     }
+    if vm.limits.has_max_heap_bytes {
+        if want > vm.limits.max_heap_bytes / HEAP_ELEMENT_BYTES {
+            vm_set_heap_fatal(mut vm)
+            return false
+        }
+        let _: bool = gc_meter_charge(mut vm.meter, (want - n) * HEAP_ELEMENT_BYTES)
+    }
     let i: u64 = n
     while i < want {
         vm.heap.arrays[store].push(SLOT_UNINIT)

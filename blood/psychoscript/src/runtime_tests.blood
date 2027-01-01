@@ -1246,3 +1246,52 @@ let b = null;
         assert !g3.ok && g3.error.kind == ps.DIAG_MEMORY_LIMIT_EXCEEDED
     }
 }
+
+test "runtime: temporarily pinned user objects and Array builders enforce max_heap_bytes" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let lim: VmLimits = diag_limits_default()
+        lim.has_max_heap_bytes = true
+        lim.max_heap_bytes = 4_194_304u64
+
+        // 1. Recursive Array.from holding a large array as `thisArg` must still count it toward
+        //    max_heap_bytes (OBJ_BUILTIN above builtin_watermark is a temporary pin, not a builtin).
+        let rt1: Runtime = rt_new()
+        assert rt_set_limits(mut rt1, lim) is .None
+        assert rt_session_start(mut rt1, """
+const keep = [];
+function f(d) {
+    if (!d) return;
+    const a = Array.from({ length: 150000 });
+    keep.push(a);
+    Array.from([1], () => f(d - 1), a);
+}
+({ grow: function () { f(4); return 1; } })
+""").ok
+        let g1: OutcomeData = rt_session_call(mut rt1, "grow", "[]")
+        assert !g1.ok && g1.error.kind == ps.DIAG_MEMORY_LIMIT_EXCEEDED
+
+        // 2. Array builders that pin `out` must count `out` and check `max_heap_bytes` on return.
+        let cases: Vec<str> = [
+            "const a = Array.from({ length: 100000 }); const b = Array.from({ length: 6 }, () => a); b.push([1]); let x = null; ({ grow: () => { x = b.flat(); return 1; } })",
+            "const a = Array.from({ length: 100000 }); let x = null; ({ grow: () => { x = [1, 2, 3].flatMap(() => a); return 1; } })",
+            "const a = Array.from({ length: 150000 }); let x = null; ({ grow: () => { x = a.concat([1]); return 1; } })",
+            "const a = Array.from({ length: 150000 }); let x = null; ({ grow: () => { x = a.filter(() => true); return 1; } })",
+            "const a = Array.from({ length: 150000 }); let x = null; ({ grow: () => { x = a.slice(); return 1; } })",
+            "const a = Array.from({ length: 150000 }); let x = null; ({ grow: () => { x = a.toReversed(); return 1; } })",
+            "const a = Array.from({ length: 150000 }); let x = null; ({ grow: () => { x = a.toSpliced(0, 0); return 1; } })",
+            "const a = Array.from({ length: 150000 }); let x = null; ({ grow: () => { x = a.with(0, 1); return 1; } })",
+            "const a = Array.from({ length: 150000 }); let x = null; ({ grow: () => { x = a.toSorted(); return 1; } })",
+            "const a = Array.from({ length: 150000 }); let x = null; ({ grow: async () => { x = await Array.fromAsync(a); return 1; } })",
+            "const keep = []; ({ grow: () => { for (let i = 0; i < 400; i++) keep.push(Object.assign([], { length: 1000 })); return 1; } })",
+        ]
+        let ci: u64 = 0u64
+        while ci < cases.len() {
+            let rt: Runtime = rt_new()
+            assert rt_set_limits(mut rt, lim) is .None
+            assert rt_session_start(mut rt, cases[ci]).ok
+            let g: OutcomeData = rt_session_call(mut rt, "grow", "[]")
+            assert !g.ok && g.error.kind == ps.DIAG_MEMORY_LIMIT_EXCEEDED
+            ci += 1u64
+        }
+    }
+}
