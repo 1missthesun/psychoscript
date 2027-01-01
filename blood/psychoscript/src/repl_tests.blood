@@ -488,7 +488,7 @@ test "repl: binding-parse preserves heap-limit kind, resume checks heap limit, a
         assert trp_ok(mut rt2, "const keep = 'b'.repeat(1000000)") == "null"
         let lim: VmLimits = diag_limits_default()
         lim.has_max_heap_bytes = true
-        lim.max_heap_bytes = rt2.last_heap_bytes + 50_000u64
+        lim.max_heap_bytes = rt_heap_bytes(rt2) + 50_000u64
         assert rt_set_limits(mut rt2, lim) is .None
         let s: OutcomeData = rt_repl_eval_resumable_batch(mut rt2, "await job(1); const bump = 'c'.repeat(100000); bump.length", "")
         assert s.ok && rt_repl_is_busy(rt2)

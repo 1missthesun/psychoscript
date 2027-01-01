@@ -444,15 +444,18 @@ priv fn host_resume_call(mut vm: Vm, call_id: u64, is_err: bool, err_kind: str, 
     let at: i64 = host_find_pending(vm, call_id)
     if at < 0i64 { return .Some("No pending host call has that id.") }
     let parsed: Option<Slot> = if is_err || val_json.len() == 0u64 { .None } else { bi_json_parse_str(mut vm, val_json) }
+    if vm.has_fatal { return .None }
     if !is_err && val_json.len() > 0u64 {
         if parsed is .None { return .Some("The resumed value is not valid JSON.") }
     }
     let pos: u64 = at.to_u64()
-    vm.pending_calls[pos].settled = true
-    vm.suspended = false
     let pid: u32 = vm.pending_calls[pos].promise_id
+    vm.pending_calls[pos].settled = true
+    host_drop_settled_pending(mut vm)
+    vm.suspended = false
     if is_err {
         let text: str = host_err_message(mut vm, val_json)
+        if vm.has_fatal { return .None }
         let msg: str = if text.len() == 0u64 { "Host failure" } else { text }
         let kind: str = if err_kind.len() == 0u64 { "HostFailure" } else { err_kind }
         let err: Slot = host_make_failure(mut vm, kind, msg)
@@ -463,6 +466,25 @@ priv fn host_resume_call(mut vm: Vm, call_id: u64, is_err: bool, err_kind: str, 
     }
     prom_drain_jobs(mut vm)
     .None
+}
+
+/// Removes settled entries from `vm.pending_calls` (preserving order) so long-lived sessions do
+/// not retain old `args_json` payloads or scan settled entries linearly.
+priv fn host_drop_settled_pending(mut vm: Vm) {
+    let n: u64 = vm.pending_calls.len()
+    if n == 1u64 && vm.pending_calls[0u64].settled {
+        vm.pending_calls.clear()
+        return
+    }
+    let kept: Vec<PendingHostCall> = Vec.with_capacity<PendingHostCall>(n)
+    let i: u64 = 0u64
+    while i < n {
+        if !vm.pending_calls[i].settled {
+            kept.push(vm.pending_calls[i].clone())
+        }
+        i += 1u64
+    }
+    vm.pending_calls = kept
 }
 
 /// Appends pending call `i` as `{"call_id":N,"path":"...","args":[...]}` to `out`.

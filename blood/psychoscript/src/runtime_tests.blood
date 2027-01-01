@@ -937,3 +937,192 @@ return {
         assert trt_result(mut rt3, "status", "[]") == "\"alive\""
     }
 }
+
+test "runtime: short session calls skip eager heap marks and collect garbage without unbounded arena growth" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = rt_new()
+        let lim: VmLimits = diag_limits_default()
+        lim.has_max_heap_bytes = true
+        lim.max_heap_bytes = 67_108_864u64
+        assert rt_set_limits(mut rt, lim) is .None
+        let started: OutcomeData = rt_session_start(mut rt, """
+let n = 0;
+({ tick: function (ev) { n += Object.keys(ev).length; return { ok: true, n: n } } })
+""")
+        assert started.ok
+        assert rt.heap_bytes_dirty
+        let measures_before: u64 = rt.active_vm.meter.measures
+
+        // 2,000 short calls allocating ~6 objects/strings each (~12k total) under a 64 MiB cap:
+        // previously ran >= 4,000 full-heap marks and 0 collections (arena grew monotonically).
+        let i: u64 = 0u64
+        while i < 2000u64 {
+            let out: OutcomeData = rt_session_call(mut rt, "tick", "[{\"type\":\"ev\",\"a\":1,\"b\":\"hi\",\"c\":true}]")
+            assert out.ok
+            i += 1u64
+        }
+        let measures_delta: u64 = rt.active_vm.meter.measures - measures_before
+        assert measures_delta < 20u64
+        assert rt.active_vm.gc.collections >= 1u64
+        assert rt.active_vm.heap.objs.len() < 10_000u64
+
+        // rt_heap_bytes still returns the exact reachable heap lazily, and rt_gc_collect clears dirty.
+        let lazy_bytes: u64 = rt_heap_bytes(rt)
+        assert lazy_bytes > 0u64
+        let after_gc: u64 = rt_gc_collect(mut rt)
+        assert !rt.heap_bytes_dirty
+        assert after_gc <= lazy_bytes
+        assert rt_heap_bytes(rt) == after_gc
+    }
+}
+
+test "runtime: GC reclaims dead closure cells, superseded REPL cells, async-wrapper coroutines, and settled pending calls" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, TrtSuspendOs, std.sys.Clock.Live } {
+        // 1. Long-lived session allocating captured 100 KB strings in async closures & returning
+        //    pending promises (thenable adoption) stays well under a 2 MiB max_heap_bytes cap.
+        let rt: Runtime = rt_new()
+        let lim: VmLimits = diag_limits_default()
+        lim.has_max_heap_bytes = true
+        lim.max_heap_bytes = 2_097_152u64
+        assert rt_set_limits(mut rt, lim) is .None
+        let started: OutcomeData = rt_session_start(mut rt, """
+let kept = { tag: 42 };
+const readKept = () => kept.tag;
+async function inner(x) { return x.length; }
+async function handle(ev) {
+    const big = 'z'.repeat(100000);
+    const fn = () => big.length + ev.n;
+    const v = fn();
+    if (v < 0) return 0;
+    return inner(big);
+}
+({ handle: handle, readKept: readKept })
+""")
+        assert started.ok
+        let i: u64 = 0u64
+        while i < 80u64 {
+            let out: OutcomeData = rt_session_call(mut rt, "handle", "[{\"n\":1}]")
+            assert out.ok && out.value_json == "100000"
+            i += 1u64
+        }
+        let after: u64 = rt_gc_collect(mut rt)
+        assert after < 300_000u64
+        assert rt.active_vm.cells.len() < 30u64
+        assert rt.active_vm.coroutines.len() < 30u64
+        assert rt_session_call(mut rt, "readKept", "[]").value_json == "42"
+        // Snapshot after cell recycling still validates cleanly (no dangling Slots in vm.cells).
+        let snap: Vec<u8> = match rt_snapshot_to_bytes(rt) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; [] },
+        }
+        let rt_back: Runtime = rt_new()
+        assert rt_snapshot_from_bytes(mut rt_back, snap.view_of()) is .None
+        assert rt_session_call(mut rt_back, "readKept", "[]").value_json == "42"
+
+        // 2. Superseded REPL `const` bindings are reclaimed while captured old bindings stay alive.
+        let repl: Runtime = rt_new()
+        let rlim: VmLimits = diag_limits_default()
+        rlim.has_max_heap_bytes = true
+        rlim.max_heap_bytes = 2_097_152u64
+        assert rt_set_limits(mut repl, rlim) is .None
+        assert rt_repl_start(mut repl).ok
+        assert rt_repl_eval_resumable_batch(mut repl, "const pin = 'p'.repeat(1000); const readPin = () => pin.length", "").ok
+        let j: u64 = 0u64
+        while j < 40u64 {
+            let o: OutcomeData = rt_repl_eval_resumable_batch(mut repl, "const text = 'm'.repeat(150000); text.length", "")
+            assert o.ok && o.value_json == "150000"
+            j += 1u64
+        }
+        assert rt_repl_eval_resumable_batch(mut repl, "const pin = 'new'; [pin, readPin()]", "").value_json == "[\"new\",1000]"
+
+        // 3. Settled pending_calls are dropped immediately and fatal limits in rt_session_call /
+        //    rt_resume_call JSON parsing are reported with their real kind (not "invalid JSON").
+        let rts: Runtime = rt_new()
+        rt_register_host_fn(mut rts, "job", 1u32, HOST_FLAG_ASYNC | HOST_FLAG_DURABLE, HOST_MIN_INDIRECT_FP, 0u64)
+        assert rt_session_start(mut rts, "({ ask: async function (x) { return await job(x); } })").ok
+        rts.active_vm.resumable = true
+        let s1: OutcomeData = rt_session_call(mut rts, "ask", "[1]")
+        assert s1.ok && rts.active_vm.pending_calls.len() == 1u64
+        let r1: OutcomeData = rt_resume_call(mut rts, 1u64, false, "", "99")
+        assert r1.ok && r1.value_json == "99" && rts.active_vm.pending_calls.len() == 0u64
+
+        // Fatal limit during rt_session_call arg parse -> DIAG_OBJECT_LIMIT_EXCEEDED (not bad JSON).
+        let rtf: Runtime = rt_new()
+        assert rt_session_start(mut rtf, "({ f: function (x) { return x; } })").ok
+        rtf.active_vm.limits.has_max_objects = true
+        rtf.active_vm.limits.max_objects = 2u64
+        let bad_arg: OutcomeData = rt_session_call(mut rtf, "f", "[{\"a\":{\"b\":{\"c\":1}}}]")
+        assert !bad_arg.ok && bad_arg.error.kind == ps.DIAG_OBJECT_LIMIT_EXCEEDED
+
+        // Fatal limit during rt_resume_call value parse -> DIAG_OBJECT_LIMIT_EXCEEDED (not bad JSON).
+        let rtr: Runtime = rt_new()
+        rt_register_host_fn(mut rtr, "job", 1u32, HOST_FLAG_ASYNC | HOST_FLAG_DURABLE, HOST_MIN_INDIRECT_FP, 0u64)
+        assert rt_repl_start(mut rtr).ok
+        let sr: OutcomeData = rt_repl_eval_resumable_batch(mut rtr, "await job(1)", "")
+        assert sr.ok && rt_repl_is_busy(rtr)
+        rtr.active_vm.limits.has_max_objects = true
+        rtr.active_vm.limits.max_objects = 2u64
+        let bad_res: OutcomeData = rt_resume_call(mut rtr, 1u64, false, "", "{\"a\":{\"b\":{\"c\":1}}}")
+        assert !bad_res.ok && bad_res.error.kind == ps.DIAG_OBJECT_LIMIT_EXCEEDED
+        assert !rt_repl_is_busy(rtr)
+    }
+}
+
+test "runtime: GC preserves thenable resolvers, drained session promises, and derived ctor this cells" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        // 1. Pending async promise owned only by a thenable's saved `resolve` survives idle GC.
+        let rt1: Runtime = rt_new()
+        assert rt_session_start(mut rt1, """
+let saved, got = "lost";
+const thenable = { then(r) { saved = r; } };
+async function inner() { return thenable; }
+async function outer() { got = await inner(); }
+({
+    start: async () => { outer(); return 1; },
+    finish: async () => { saved(5); for (let i = 0; i < 10; i++) await null; return got; }
+})
+""").ok
+        assert rt_session_call(mut rt1, "start", "[]").value_json == "1"
+        let _ = rt_gc_collect(mut rt1)
+        assert rt_session_call(mut rt1, "finish", "[]").value_json == "5"
+
+        // 2. Session call returning an async wrapper keeps its promise rooted when a generator
+        //    overwrites `program_result` and a background task triggers GC during the drain.
+        let rt2: Runtime = rt_new()
+        let lim2: VmLimits = diag_limits_default()
+        lim2.has_max_heap_bytes = true
+        lim2.max_heap_bytes = 67_108_864u64
+        assert rt_set_limits(mut rt2, lim2) is .None
+        assert rt_session_start(mut rt2, """
+function* g() { yield 1; }
+async function inner() { await null; g().next(); return 7; }
+async function bg() { for (let i = 0; i < 20; i++) await null; let a; for (let i = 0; i < 20000; i++) a = { i: i }; return a; }
+({ handle: async function () { bg(); return inner(); } })
+""").ok
+        let h2: OutcomeData = rt_session_call(mut rt2, "handle", "[]")
+        assert h2.ok && h2.value_json == "7"
+
+        // 3. Derived constructor using `arguments` and capturing a param keeps `this_cell` distinct
+        //    when `max_objects` forces GC inside `vm_push_closure_frame`.
+        let cap: u64 = 30u64
+        while cap <= 45u64 {
+            let rt3: Runtime = rt_new()
+            let lim3: VmLimits = diag_limits_default()
+            lim3.has_max_objects = true
+            lim3.max_objects = cap
+            assert rt_set_limits(mut rt3, lim3) is .None
+            let o3: OutcomeData = rt_eval(mut rt3, """
+class B {}
+class D extends B { constructor(n) { super(); void arguments.length; this.get = () => n; } }
+for (let i = 0; i < 80; i++) { const v = new D(i).get(); if (v !== i) throw new Error("bad " + i); }
+return "ok";
+""")
+            if o3.ok {
+                assert o3.value_json == "\"ok\""
+            } else {
+                assert o3.error.kind == ps.DIAG_OBJECT_LIMIT_EXCEEDED
+            }
+            cap += 1u64
+        }
+    }
+}

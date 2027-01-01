@@ -711,6 +711,7 @@ priv fn snap_restore_state(mut vm: Vm, payload: str, version: u32) -> Option<str
         return .Some(snap_bad_payload())
     }
     vm.cells = snap_r_slots(mut r)
+    vm.cell_free.clear()
     if !snap_r_key(mut r, "globals") {
         return .Some(snap_bad_payload())
     }

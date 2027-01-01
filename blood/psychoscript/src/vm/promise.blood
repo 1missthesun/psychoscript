@@ -1547,6 +1547,7 @@ priv fn prom_run_comb(mut vm: Vm, kind: u8, aux: u32, index: u32, is_reject: boo
     if kind == REACT_COMB_ALL {
         if is_reject {
             vm.heap.combinators[at].done = true
+            vm.heap.combinators[at].results = Vec.new<Slot>()
             prom_reject(mut vm, out, value)
             return
         }
@@ -1566,6 +1567,7 @@ priv fn prom_run_comb(mut vm: Vm, kind: u8, aux: u32, index: u32, is_reject: boo
     if kind == REACT_COMB_ANY {
         if !is_reject {
             vm.heap.combinators[at].done = true
+            vm.heap.combinators[at].results = Vec.new<Slot>()
             prom_resolve(mut vm, out, value)
             return
         }
@@ -1577,6 +1579,7 @@ priv fn prom_run_comb(mut vm: Vm, kind: u8, aux: u32, index: u32, is_reject: boo
         if vm.heap.combinators[now].remaining == 0u32 {
             vm.heap.combinators[now].done = true
             let agg: Slot = prom_aggregate_error(mut vm, aux)
+            vm.heap.combinators[now].results = Vec.new<Slot>()
             prom_reject(mut vm, out, agg)
         }
     }
@@ -1592,6 +1595,7 @@ priv fn prom_comb_done_one(mut vm: Vm, aux: u32, out: u32) needs { ps.Host, ps.S
     if vm.heap.combinators[at].remaining != 0u32 { return }
     vm.heap.combinators[at].done = true
     let arr: Slot = prom_results_array(mut vm, aux)
+    vm.heap.combinators[at].results = Vec.new<Slot>()
     prom_resolve(mut vm, out, arr)
 }
 
