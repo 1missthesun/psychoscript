@@ -2297,6 +2297,142 @@ fn compiled_module_bytes_round_trip_preserves_line_offset() {
 }
 
 #[test]
+fn position_mapped_parse_errors_omit_a_rewritten_lowered_excerpt() {
+    let rt = Runtime::make();
+
+    // Written: `const y = a(1); let x; let x;` (second `x` at column 28).
+    // Lowered: `const y = (0,__ps_0.a)(1); let x; let x;` (second `x` at column 39).
+    let lowered = "const y = (0,__ps_0.a)(1); let x; let x;";
+    let call = lowered.find("(0,__ps_0.a)").unwrap() as u32;
+    let map = psychoscript::PositionMap::new(lowered, [(call..call + 12, "a")], std::iter::empty());
+    let error = rt
+        .compile_module_with(lowered, "entry.js", &CompileOptions::new().positions(map))
+        .expect_err("the duplicate declaration is a parse error");
+    assert_eq!(error.kind, DiagnosticKind::ParseError);
+    assert_eq!(error.location, Some((1, 28)));
+    let message = error.message_lossy();
+    assert!(message.contains("at entry.js:1:28"), "message: {message}");
+    assert!(!message.contains("__ps_0"), "message: {message}");
+    assert!(
+        !message.contains("> 1 |"),
+        "a rewritten line must not show the lowered excerpt: {message}"
+    );
+
+    // With a wrapper line offset, the mapped location still omits the lowered excerpt.
+    let lowered = "\nconst y = (0,__ps_0.a)(1); let x; let x;";
+    let call = lowered.find("(0,__ps_0.a)").unwrap() as u32;
+    let map = psychoscript::PositionMap::new(lowered, [(call..call + 12, "a")], std::iter::empty());
+    let error = rt
+        .compile_module_with(
+            lowered,
+            "entry.js",
+            &CompileOptions::new().line_offset(1).positions(map),
+        )
+        .expect_err("the duplicate declaration is a parse error");
+    assert_eq!(error.location, Some((1, 28)));
+    let message = error.message_lossy();
+    assert!(message.contains("at entry.js:1:28"), "message: {message}");
+    assert!(!message.contains("__ps_0"), "message: {message}");
+    assert!(!message.contains("> 1 |"), "message: {message}");
+
+    // Equal-width and equal-tail multiline replacements shift no columns (`map.is_empty()`), yet the lowered text
+    // still differs from what was written and must not leak when `written_source` is omitted.
+    let equal_width = "let x; let x; __ps_0();";
+    let start = equal_width.find("__ps_0").unwrap() as u32;
+    let eq_map = psychoscript::PositionMap::new(
+        equal_width,
+        [(start..start + 6, "foobar")],
+        std::iter::empty(),
+    );
+    assert!(eq_map.is_empty());
+    let error = rt
+        .compile_module_with(
+            equal_width,
+            "entry.js",
+            &CompileOptions::new().positions(eq_map),
+        )
+        .expect_err("the duplicate declaration is a parse error");
+    assert_eq!(error.location, Some((1, 12)));
+    let message = error.message_lossy();
+    assert!(!message.contains("__ps_0"), "message: {message}");
+    assert!(!message.contains("> 1 |"), "message: {message}");
+
+    let multiline = "\nlet x; let x;";
+    let ml_map = psychoscript::PositionMap::new(
+        multiline,
+        [(0..1, "import './m.js'\n")],
+        std::iter::empty(),
+    );
+    assert!(ml_map.is_empty());
+    let error = rt
+        .compile_module_with(
+            multiline,
+            "entry.js",
+            &CompileOptions::new().positions(ml_map),
+        )
+        .expect_err("the duplicate declaration is a parse error");
+    assert_eq!(error.location, Some((2, 12)));
+    assert!(!error.message_lossy().contains("> 2 |"));
+
+    // Even when the error is on a different line from a replacement, omitting the lowered excerpt keeps the
+    // previous context line from leaking lowered identifiers like `__ps_0`.
+    let lowered = "const y = (0,__ps_0.a)(1);\nlet x; let x;";
+    let call = lowered.find("(0,__ps_0.a)").unwrap() as u32;
+    let map = psychoscript::PositionMap::new(lowered, [(call..call + 12, "a")], std::iter::empty());
+    let error = rt
+        .compile_module_with(lowered, "entry.js", &CompileOptions::new().positions(map))
+        .expect_err("the duplicate declaration is a parse error");
+    assert_eq!(error.location, Some((2, 12)));
+    let message = error.message_lossy();
+    assert!(message.contains("at entry.js:2:12"), "message: {message}");
+    assert!(!message.contains("__ps_0"), "message: {message}");
+    assert!(!message.contains("> 2 |"), "message: {message}");
+
+    // With written_source and line_offset > 0, the excerpt renders the written line and caret cleanly.
+    let written = "const y = a(1); let x; let x;";
+    let lowered = "\nconst y = (0,__ps_0.a)(1); let x; let x;";
+    let call = lowered.find("(0,__ps_0.a)").unwrap() as u32;
+    let map = psychoscript::PositionMap::new(lowered, [(call..call + 12, "a")], std::iter::empty());
+    let error = rt
+        .compile_module_with(
+            lowered,
+            "entry.js",
+            &CompileOptions::new()
+                .line_offset(1)
+                .positions(map.clone())
+                .written_source(written),
+        )
+        .expect_err("the duplicate declaration is a parse error");
+    assert_eq!(error.location, Some((1, 28)));
+    let message = error.message_lossy();
+    let caret = format!("  {:width$} | {}^", "", " ".repeat(27), width = 1);
+    assert!(
+        message.ends_with(&format!("at entry.js:1:28\n\n> 1 | {written}\n{caret}")),
+        "message: {message}"
+    );
+
+    // A mismatched/short/empty written_source omits the excerpt instead of rendering a misleading caret.
+    for bad_source in ["", "short"] {
+        let error = rt
+            .compile_module_with(
+                lowered,
+                "entry.js",
+                &CompileOptions::new()
+                    .line_offset(1)
+                    .positions(map.clone())
+                    .written_source(bad_source),
+            )
+            .expect_err("the duplicate declaration is a parse error");
+        assert_eq!(error.location, Some((1, 28)));
+        let message = error.message_lossy();
+        assert!(
+            !message.contains("> 1 |"),
+            "bad_source={bad_source:?}: {message}"
+        );
+    }
+}
+
+#[test]
 fn compiled_module_psbc_with_25k_anchors_decodes_in_n_log_n() {
     let rt = Runtime::make();
     // 50,000 spaces in a comment + `return 1;` so 25,000 disjoint 1-byte anchors + targets all fit.

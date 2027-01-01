@@ -12,13 +12,24 @@ use std::ops::Range;
 /// The replacements a lowered source was made with, and where the code it added stands for, for reporting its
 /// positions in the source as written. Built with [`PositionMap::new`] and handed to the compiler with
 /// [`CompileOptions::positions`](crate::CompileOptions::positions).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct PositionMap {
     /// Replacements that move columns, in source order.
     shifts: Box<[Shift]>,
     /// Added code reported at another position of the lowered text, in order.
     anchors: Box<[Anchor]>,
+    /// Whether lowering changed any text (including equal-width replacements that leave columns unshifted).
+    /// Used only at compile time to avoid showing lowered code in a parse-error excerpt; never serialized.
+    rewritten: bool,
 }
+
+impl PartialEq for PositionMap {
+    fn eq(&self, other: &Self) -> bool {
+        self.shifts == other.shifts && self.anchors == other.anchors
+    }
+}
+
+impl Eq for PositionMap {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Shift {
@@ -64,6 +75,7 @@ impl PositionMap {
             text[last..].encode_utf16().count() as i64
         };
         let mut shifts = Vec::new();
+        let mut rewritten = false;
         let (mut line, mut scanned) = (1u32, 0usize);
         for (range, original) in edits {
             let (start, end) = (range.start as usize, range.end as usize);
@@ -75,6 +87,9 @@ impl PositionMap {
             else {
                 continue;
             };
+            if replaced != original {
+                rewritten = true;
+            }
             line = line.saturating_add(before.matches('\n').count() as u32);
             scanned = end;
             let delta = tail(replaced) - tail(original);
@@ -112,15 +127,22 @@ impl PositionMap {
             .copied()
             .filter(|a| !in_any_anchor(&valid_anchors, a.to))
             .collect();
+        let rewritten = rewritten || !shifts.is_empty() || !anchors.is_empty();
         Self {
             shifts: shifts.into(),
             anchors,
+            rewritten,
         }
     }
 
     /// Whether the map changes no position.
     pub fn is_empty(&self) -> bool {
         self.shifts.is_empty() && self.anchors.is_empty()
+    }
+
+    /// Whether the map came from lowered text (including equal-width edits that leave columns unshifted).
+    pub(crate) fn has_rewrites(&self) -> bool {
+        self.rewritten || !self.is_empty()
     }
 
     /// Heap bytes owned by the shift and anchor slices (for `mem_stats`).
@@ -243,9 +265,11 @@ impl PositionMap {
         {
             return None;
         }
+        let rewritten = !read_shifts.is_empty() || !read_anchors.is_empty();
         let map = Self {
             shifts: read_shifts.into(),
             anchors: read_anchors.into(),
+            rewritten,
         };
         (!map.is_empty()).then_some(map)
     }

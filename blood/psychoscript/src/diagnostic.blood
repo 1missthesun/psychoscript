@@ -8,43 +8,43 @@
 namespace ps
 
 /// The program's text could not be parsed.
-priv const DIAG_PARSE_ERROR: u8 = 0u8
+pub const DIAG_PARSE_ERROR: u8 = 0u8
 
 /// The program used syntax this engine refuses on purpose.
-priv const DIAG_UNSUPPORTED_SYNTAX: u8 = 1u8
+pub const DIAG_UNSUPPORTED_SYNTAX: u8 = 1u8
 
 /// A value crossing the program/host boundary was not representable data.
-priv const DIAG_INVALID_DATA_VALUE: u8 = 2u8
+pub const DIAG_INVALID_DATA_VALUE: u8 = 2u8
 
 /// The run used its whole `timeout_ms` budget.
-priv const DIAG_TIMEOUT_EXCEEDED: u8 = 3u8
+pub const DIAG_TIMEOUT_EXCEEDED: u8 = 3u8
 
 /// One session call used its whole `slice_ms` budget.
-priv const DIAG_SLICE_EXCEEDED: u8 = 4u8
+pub const DIAG_SLICE_EXCEEDED: u8 = 4u8
 
 /// The heap reached `max_heap_bytes`.
-priv const DIAG_MEMORY_LIMIT_EXCEEDED: u8 = 5u8
+pub const DIAG_MEMORY_LIMIT_EXCEEDED: u8 = 5u8
 
 /// The run executed `max_steps` instructions.
-priv const DIAG_STEP_EXCEEDED: u8 = 6u8
+pub const DIAG_STEP_EXCEEDED: u8 = 6u8
 
 /// The program threw, or the engine failed while running it.
-priv const DIAG_EXECUTION_FAILURE: u8 = 7u8
+pub const DIAG_EXECUTION_FAILURE: u8 = 7u8
 
 /// Data was omitted because it did not fit the output budget.
-priv const DIAG_TRUNCATED: u8 = 8u8
+pub const DIAG_TRUNCATED: u8 = 8u8
 
 /// A host function failed; `host_kind` names the host's own category.
-priv const DIAG_HOST: u8 = 9u8
+pub const DIAG_HOST: u8 = 9u8
 
 /// The run held `max_objects` live objects and needed another.
-priv const DIAG_OBJECT_LIMIT_EXCEEDED: u8 = 10u8
+pub const DIAG_OBJECT_LIMIT_EXCEEDED: u8 = 10u8
 
 /// The run held `max_strings` live strings and needed another.
-priv const DIAG_STRING_LIMIT_EXCEEDED: u8 = 11u8
+pub const DIAG_STRING_LIMIT_EXCEEDED: u8 = 11u8
 
 /// The run's result is more JSON than `max_result_bytes`.
-priv const DIAG_RESULT_LIMIT_EXCEEDED: u8 = 12u8
+pub const DIAG_RESULT_LIMIT_EXCEEDED: u8 = 12u8
 
 /// What one object counts toward `max_heap_bytes` in the size model, matching `gc.blood`.
 pub const OBJECT_BYTES: u64 = 64u64
@@ -223,7 +223,7 @@ priv fn diag_parse(msg: str, src: str, offset: u32) -> Diagnostic {
 }
 
 /// The diagnostic's kind as PsychoScript names it, or the host's own kind for `DIAG_HOST`.
-priv fn diag_kind_name(d: Diagnostic) -> str {
+pub fn diag_kind_name(d: Diagnostic) -> str {
     if d.kind == DIAG_PARSE_ERROR { return "ParseError" }
     if d.kind == DIAG_UNSUPPORTED_SYNTAX { return "UnsupportedSyntax" }
     if d.kind == DIAG_INVALID_DATA_VALUE { return "InvalidDataValue" }

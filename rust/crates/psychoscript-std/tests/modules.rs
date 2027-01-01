@@ -5250,6 +5250,155 @@ fn errors_on_lines_with_rewritten_imports_report_the_written_columns() {
     );
 }
 
+/// A semantic parse error in lowered code shows the written source in its code frame: the written line and a caret
+/// under the written column, matching the reported location, never the lowered identifiers.
+#[test]
+fn lowered_parse_errors_show_the_written_line_and_column_in_their_code_frame() {
+    let dir = TempDir::new("lowered-parse-frame");
+    let dep = "export function a(v) { return v }";
+    fn assert_frame(
+        message: &str,
+        name: &str,
+        line: u32,
+        col: u32,
+        text: &str,
+        previous: Option<&str>,
+    ) {
+        let width = line.to_string().len();
+        let previous_frame = match previous {
+            Some(prev) if line > 1 => format!("  {:>width$} | {prev}\n", line - 1),
+            _ => String::new(),
+        };
+        let caret = format!("  {:width$} | {}^", "", " ".repeat(col as usize - 1));
+        let expected =
+            format!("at {name}:{line}:{col}\n\n{previous_frame}> {line} | {text}\n{caret}");
+        assert!(
+            message.ends_with(&expected),
+            "expected ending:\n{expected}\nmessage:\n{message}"
+        );
+        assert!(
+            !message.contains("__ps_"),
+            "lowered identifier leaked:\n{message}"
+        );
+    }
+    for (label, code, line, col, text, previous) in [
+        (
+            "entry",
+            "import {a} from './m.js'\nconst y = a(1); let x; let x;\n",
+            2u32,
+            28u32,
+            "const y = a(1); let x; let x;",
+            Some("import {a} from './m.js'"),
+        ),
+        (
+            "crlf",
+            "import {a} from './m.js'\r\nconst y = a(1); let x; let x;\r\n",
+            2,
+            28,
+            "const y = a(1); let x; let x;",
+            Some("import {a} from './m.js'"),
+        ),
+        (
+            "multi-line import",
+            "import {\n  a,\n} from './m.js'\nconst y = a(1); let x; let x;\n",
+            4,
+            28,
+            "const y = a(1); let x; let x;",
+            Some("} from './m.js'"),
+        ),
+    ] {
+        let bench = module_bench(
+            Modules::new(MemoryLoader::new().with_source("m.js", dep)),
+            dir.path(),
+        );
+        let diagnostic = bench.failed(code);
+        assert_eq!(diagnostic.kind, DiagnosticKind::ParseError, "{label}");
+        assert_eq!(diagnostic.location, Some((line, col)), "{label}");
+        assert_frame(
+            &diagnostic.message_lossy(),
+            "<program>",
+            line,
+            col,
+            text,
+            previous,
+        );
+    }
+
+    // UTF-16 columns after astral characters and accented letters.
+    let unicode_line = "const tag = '🚀café'; const y = a(1); let x; let x;";
+    let unicode_col = unicode_line[..unicode_line.rfind('x').unwrap()]
+        .encode_utf16()
+        .count() as u32
+        + 1;
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new().with_source("m.js", dep)),
+        dir.path(),
+    );
+    let diagnostic = bench.failed(&format!("import {{a}} from './m.js'\n{unicode_line}\n"));
+    assert_eq!(diagnostic.location, Some((2, unicode_col)));
+    assert_frame(
+        &diagnostic.message_lossy(),
+        "<program>",
+        2,
+        unicode_col,
+        unicode_line,
+        Some("import {a} from './m.js'"),
+    );
+
+    // Erasable TypeScript annotations on the line before the duplicate declaration.
+    let bench = module_bench(
+        Modules::new(
+            MemoryLoader::new()
+                .with_ts("m.ts", "export function a(v: number): number { return v }"),
+        ),
+        dir.path(),
+    );
+    let diagnostic = bench.failed_ts(
+        "import {a} from './m.ts'\nconst v: number = 1; const y = a(1); let x; let x;\n",
+    );
+    let ts_line = "const v: number = 1; const y = a(1); let x; let x;";
+    let ts_col = ts_line[..ts_line.rfind('x').unwrap()]
+        .encode_utf16()
+        .count() as u32
+        + 1;
+    assert_eq!(diagnostic.location, Some((2, ts_col)));
+    assert_frame(
+        &diagnostic.message_lossy(),
+        "<program>",
+        2,
+        ts_col,
+        ts_line,
+        Some("import {a} from './m.ts'"),
+    );
+
+    // The same error inside an imported module, lowered on its own line after its own import.
+    let bench = module_bench(
+        Modules::new(MemoryLoader::new().with_source("n.js", dep).with_source(
+            "entry.js",
+            "import {a} from './n.js'\nconst y = a(1); let x; let x;\n",
+        )),
+        dir.path(),
+    );
+    let outcome = bench.modules.run_with(
+        &limited(&bench),
+        "import './entry.js'; return 1;",
+        "main.js",
+        false,
+        &ProgramOptions::new(),
+    );
+    let diagnostic = err_json(outcome);
+    assert_eq!(diagnostic.kind, DiagnosticKind::ParseError);
+    assert_eq!(diagnostic.location, Some((2, 28)));
+    assert_frame(
+        &diagnostic.message_lossy(),
+        "entry.js",
+        2,
+        28,
+        "const y = a(1); let x; let x;",
+        Some("import {a} from './n.js'"),
+    );
+}
+
 /// The position map is kept with a lowered module's bytes: a throw inside a precompiled module that calls its imports
 /// is reported at the column written.
 #[test]

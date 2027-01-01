@@ -336,6 +336,8 @@ priv struct Vm {
     /// Bounded LRU cache of compiled PCRE matchers (transient; never serialized, cleared on GC).
     re_cache: Vec<ReCacheEntry>
     re_cache_bytes: u64
+    /// Persistent REPL session state (inactive unless started with `rt_repl_start`).
+    repl: ReplState
 }
 
 // ---------------------------------------------------------------------------
@@ -598,6 +600,7 @@ priv fn vm_new(limits: VmLimits, translate: TranslateCfg) -> Vm needs { std.sys.
         global_obj: 0xffff_ffffu32
         re_cache: []
         re_cache_bytes: 0u64
+        repl: repl_state_new()
     }
 }
 
@@ -2729,9 +2732,10 @@ priv fn vm_do_return(mut vm: Vm, value: Slot) needs { ps.Host, ps.Secrets, ps.Os
     if is_base {
         vm.program_done = true
         vm.program_result = value
-        if vm.coroutines.len() > 0u64 {
-            vm.coroutines[0u64].done = true
-            let pid: i32 = vm.coroutines[0u64].promise_id
+        let ci: u64 = aux.to_u64()
+        if ci < vm.coroutines.len() {
+            vm.coroutines[ci].done = true
+            let pid: i32 = vm.coroutines[ci].promise_id
             if pid >= 0i32 {
                 prom_fulfill(mut vm, pid.to_u32(), value)
             }
@@ -3718,6 +3722,22 @@ priv fn vm_collect_roots(vm: Vm) -> Vec<Slot> {
         roots.push(mc_vals[i])
         i += 1u64
     }
+    if vm.repl.enabled {
+        i = 0u64
+        n = vm.repl.saved_globals.len()
+        while i < n {
+            if vm.repl.saved_globals[i].had_prev {
+                roots.push(vm.repl.saved_globals[i].prev_val)
+            }
+            i += 1u64
+        }
+        i = 0u64
+        n = vm.repl.rekinded.len()
+        while i < n {
+            roots.push(vm.repl.rekinded[i].prev_val)
+            i += 1u64
+        }
+    }
     roots
 }
 
@@ -4550,6 +4570,101 @@ priv fn vm_run_program(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.Cod
     vm_unwrap_program_result(mut vm)
 }
 
+/// Runs a merged REPL cell prototype as an async program frame with its persistent binding slots
+/// pre-seeded to `vm.cells` indices, then drains queued microtasks without reporting unhandled
+/// rejections until the cell finishes (so a rejection caught after a host-call resume stays quiet).
+priv fn vm_run_cell(mut vm: Vm, entry_proto: u32, seeds: Vec<(u32, u32)>) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if entry_proto.to_u64() >= vm.program.protos.len() {
+        vm.program_done = true
+        return
+    }
+    vm.start_ns = vm_mono_ns()
+    vm.slice_start_ns = vm.start_ns
+    vm.program_done = false
+    vm.program_result = SLOT_UNDEF
+    vm.program_rejected = false
+    vm.has_exception = false
+    vm.has_fatal = false
+    vm.suspended = false
+    if vm.pending_promises >= PROM_MAX_PENDING {
+        vm_gc_force(mut vm)
+    }
+    let program_promise: u32 = prom_new(mut vm)
+    if vm.has_exception || vm.has_fatal {
+        vm.program_done = true
+        vm.program_result = vm.exception
+        return
+    }
+    let program_pid: i32 = if program_promise == VM_NO_PROMISE { -1i32 } else { program_promise.to_i32() }
+    let coro_idx: u32 = vm.coroutines.len().to_u32()
+    vm.coroutines.push(Coroutine {
+        saved: heap_saved_frame_blank()
+        promise_id: program_pid
+        done: false
+        is_program: true
+    })
+    vm.repl.active_coro = coro_idx.to_i32()
+    let none: Vec<Slot> = []
+    let locals: Vec<Slot> = vm_prepare_locals(mut vm, entry_proto, none)
+    let si: u64 = 0u64
+    let sn: u64 = seeds.len()
+    while si < sn {
+        let slot: u64 = seeds[si].0.to_u64()
+        if slot < locals.len() {
+            locals[slot] = val_u32(seeds[si].1)
+        }
+        si += 1u64
+    }
+    let base: u64 = vm.stack.len()
+    let i: u64 = 0u64
+    let nl: u64 = locals.len()
+    while i < nl {
+        vm.stack.push(locals[i])
+        i += 1u64
+    }
+    vm.frames.push(Frame {
+        proto_id: entry_proto
+        pc: 0u32
+        base: base.to_u32()
+        closure_idx: FRAME_NO_CLOSURE
+        hbase: vm.handlers.len().to_u32()
+        this_val: SLOT_UNDEF
+        callee_val: SLOT_UNDEF
+        argc: 0u32
+        args_obj: -1i32
+        kind: FRAME_ASYNC
+        aux_id: coro_idx
+        is_ctor: false
+        ctor_obj: SLOT_UNDEF
+        is_base: true
+        stack_drop: 0u32
+    })
+    vm_resume_loop(mut vm)
+    let rounds: u64 = 0u64
+    while rounds < VM_MAX_DRAIN_ROUNDS {
+        rounds += 1u64
+        if vm.has_fatal { return }
+        if vm.has_exception {
+            vm.program_done = true
+            vm.program_result = vm.exception
+            return
+        }
+        if vm.jobs_head >= vm.jobs.len() { break }
+        prom_drain_jobs(mut vm)
+    }
+    if vm.has_fatal { return }
+    if vm.has_exception {
+        vm.program_done = true
+        vm.program_result = vm.exception
+        return
+    }
+    if !vm_check_heap_limit(mut vm) { return }
+    if !vm.program_done {
+        vm.suspended = true
+    }
+    vm_unwrap_program_result(mut vm)
+}
+
 /// A program body that finished with a promise (an async host call, `return Promise.resolve(42)`)
 /// reports the settled value, and a reasonless program rejection reports the reason its promise
 /// carried.
@@ -4581,6 +4696,7 @@ priv fn vm_unwrap_program_result(mut vm: Vm) {
         if state == PROM_FULFILLED {
             vm.program_result = vm.heap.promises[payload].result
         } else if state == PROM_REJECTED {
+            vm.heap.promises[payload].handled = true
             vm.program_result = vm.heap.promises[payload].result
             vm.program_rejected = true
             return
@@ -5275,10 +5391,25 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAb
                         continue
                     }
                 }
-                // A binding that is missing or still uninitialised is the cold arm's exact
-                // `ReferenceError`, with the same name and the same text.
-                let nm: str = str_get_utf8(vm.strs, name_id)
-                vm_throw_ref(mut vm, "Unknown identifier '${nm}'.")
+                if vm.repl.enabled && found is .None {
+                    if repl_lookup_slot(vm, name_id) is .Some(rv) {
+                        if val_is_uninit(rv) {
+                            vm_throw_tdz(mut vm, name_id)
+                        } else {
+                            // Never cache in glob_cache_idx: a REPL cell may mutate via OP_SET_CELL.
+                            vm.stack.push(rv)
+                            continue
+                        }
+                    } else {
+                        let nm: str = str_get_utf8(vm.strs, name_id)
+                        vm_throw_ref(mut vm, "Unknown identifier '${nm}'.")
+                    }
+                } else {
+                    // A binding that is missing or still uninitialised is the cold arm's exact
+                    // `ReferenceError`, with the same name and the same text.
+                    let nm: str = str_get_utf8(vm.strs, name_id)
+                    vm_throw_ref(mut vm, "Unknown identifier '${nm}'.")
+                }
             }
             29u8 => { // OP_THIS
                 let v: Slot = vm.frames[fi].this_val
@@ -8999,18 +9130,29 @@ priv fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { ps
             name_id = vm.program.globals[idx]
         }
         let found: Option<Slot> = vm.globals.lookup(name_id)
-        let val_g: Slot = if found is .Some(v) {
-            if !val_is_uninit(v) { v } else { SLOT_UNDEF }
-        } else {
-            SLOT_UNDEF
+        let val_g: Slot = SLOT_UNDEF
+        let tdz_hit: bool = false
+        if found is .Some(v) {
+            val_g = if !val_is_uninit(v) { v } else { SLOT_UNDEF }
+        } else if vm.repl.enabled {
+            if repl_lookup_slot(vm, name_id) is .Some(rv) {
+                if val_is_uninit(rv) {
+                    vm_throw_tdz(mut vm, name_id)
+                    tdz_hit = true
+                } else {
+                    val_g = rv
+                }
+            }
         }
-        let t: u32 = ops_typeof(mut vm, val_g)
-        let r: Slot = val_str(t)
-        if val_is_lbl(val_g) {
-            let d: Slot = lbl_derived(mut vm, "typeof", [val_g], r, lbl_set_of(vm, val_g))
-            if !vm.has_exception && !vm.has_fatal { vm.stack.push(d) }
-        } else {
-            vm.stack.push(r)
+        if !tdz_hit {
+            let t: u32 = ops_typeof(mut vm, val_g)
+            let r: Slot = val_str(t)
+            if val_is_lbl(val_g) {
+                let d: Slot = lbl_derived(mut vm, "typeof", [val_g], r, lbl_set_of(vm, val_g))
+                if !vm.has_exception && !vm.has_fatal { vm.stack.push(d) }
+            } else {
+                vm.stack.push(r)
+            }
         }
     } else if op == OP_CALLEE {
         vm.stack.push(vm.frames[fi].callee_val)
