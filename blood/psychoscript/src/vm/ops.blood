@@ -3472,8 +3472,11 @@ priv fn ops_array_spread(mut vm: Vm, arr: Slot, iterable: Slot) -> bool needs { 
                     vm_throw_range(mut vm, "Invalid array length")
                     return false
                 }
-                if vm.limits.has_max_heap_bytes { gc_meter_charge(mut vm.meter, HEAP_ELEMENT_BYTES) }
                 ops_dense_push(mut vm, aid, val)
+                if vm.has_fatal {
+                    vm.stack.truncate(root_mark)
+                    return false
+                }
             }
         }
     }

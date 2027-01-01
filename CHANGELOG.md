@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Blood: rooted live slots across GC-triggering callbacks and default-parameter evaluation in `Map.groupBy`,
+  `Object.groupBy` (and `bi_core_list_from_iterable`), `JSON.parse` revivers (`reviver`, input text, `holder`,
+  snapshot `raw_val`/`source_sid`, and `bi_json_internalize` locals), and `vm_collect_roots` (`frames[i].args_obj` and
+  live coroutine `saved.args_obj`); re-charged `Map.groupBy`/`Object.groupBy` after mid-walk measurements; and removed
+  the duplicate 16-byte charge in `ops_array_spread` (stopping immediately when `ops_dense_push` sets `has_fatal`).
+
 - Blood: completed a full sweep of `heap.arrays` growth sites for `max_heap_bytes` accounting: charged and bounded
   `ops_dense_write` and `ops_dense_push`, non-spread items in `Array.prototype.concat`, `Array(...)` / `Array.of`,
   `Array.prototype.splice` (removed slice), `bi_arr_put`, `Object.defineProperty` array length (16 B/elem + pending

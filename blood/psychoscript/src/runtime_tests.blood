@@ -1328,3 +1328,56 @@ test "runtime: dense index writes, non-spread concat, and remaining array builde
         assert ci == 7u64
     }
 }
+
+test "runtime: Map.groupBy, arguments, JSON.parse reviver, and Object.groupBy stay rooted across GC" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let lim4: VmLimits = diag_limits_default()
+        lim4.has_max_heap_bytes = true
+        lim4.max_heap_bytes = 4_194_304u64
+
+        // 1. Map.groupBy: map, iterator, callback, and current item survive GC inside callback.
+        let rt1: Runtime = rt_new()
+        assert rt_set_limits(mut rt1, lim4) is .None
+        let o1: OutcomeData = rt_eval(mut rt1, "const a = Array.from({ length: 33000 }); return Map.groupBy(a, (_, i) => i === 32900 ? 'k' + i : 'k').get('k').length;")
+        assert o1.ok && o1.value_json == "32999"
+
+        // 2. arguments object survives GC during default-parameter evaluation (before OP_ARGUMENTS).
+        let rt2: Runtime = rt_new()
+        assert rt_set_limits(mut rt2, lim4) is .None
+        let o2: OutcomeData = rt_eval(mut rt2, "let k = 1, a = Array.from({ length: 33000 }); function f(x = 'a' + k) { return arguments.length; } return f.apply(null, a);")
+        assert o2.ok && o2.value_json == "33000"
+
+        // 3. JSON.parse reviver: holder, parsed array, context object, and source strings survive GC.
+        let lim128: VmLimits = diag_limits_default()
+        lim128.has_max_heap_bytes = true
+        lim128.max_heap_bytes = 131_072u64
+        let rt3: Runtime = rt_new()
+        assert rt_set_limits(mut rt3, lim128) is .None
+        let o3: OutcomeData = rt_eval(mut rt3, "return JSON.parse('[' + '1,'.repeat(1100) + '1]', (k, v) => k === '0' ? 'x' + v : v).length;")
+        assert o3.ok && o3.value_json == "1101"
+
+        // 4. Object.groupBy: remaining unvisited generator items survive GC inside callback.
+        let rt4: Runtime = rt_new()
+        assert rt_set_limits(mut rt4, lim4) is .None
+        let o4: OutcomeData = rt_eval(mut rt4, "function* g() { for (let i = 0; i < 33000; i++) yield i; yield { x: 1 }; } const m = Object.groupBy(g(), (_, i) => i === 32900 ? 'k' + i : 'k'); return m.k[m.k.length - 1].x;")
+        assert o4.ok && o4.value_json == "1"
+
+        // 5. Object.groupBy: uninterned lone-surrogate key stays rooted across GC (not recycled/merged).
+        let rt5: Runtime = rt_new()
+        assert rt_set_limits(mut rt5, lim128) is .None
+        let o5: OutcomeData = rt_eval(mut rt5, "return Object.keys(Object.groupBy(Array.from({ length: 1100 }), (_, i) => i === 0 ? String.fromCharCode(0xD800) : i === 1050 ? 'k' + i : 'k')).length;")
+        assert o5.ok && o5.value_json == "3"
+
+        // 6. Object.groupBy: large string group keys are counted during mid-walk heap measurements.
+        let rt6: Runtime = rt_new()
+        assert rt_set_limits(mut rt6, lim4) is .None
+        let o6: OutcomeData = rt_eval(mut rt6, "const p = 'x'.repeat(50000); Object.groupBy(Array.from({ length: 100 }), (_, i) => { const s = '' + i; return p + s; }); return 1;")
+        assert !o6.ok && o6.error.kind == ps.DIAG_MEMORY_LIMIT_EXCEEDED
+
+        // 7. Object.groupBy: keyv stays rooted across ToPropertyKey (toString -> valueOf).
+        let rt7: Runtime = rt_new()
+        assert rt_set_limits(mut rt7, lim128) is .None
+        let o7: OutcomeData = rt_eval(mut rt7, "const ts = () => { let s = ''; for (let j = 0; j < 20; j++) s = 'k' + j; return {}; }; return Object.groupBy(Array.from({ length: 1100 }), (_, i) => { if (i !== 1000) return 'k'; const o = { valueOf: () => 'ok' }; o.toString = ts; return o; }).ok.length;")
+        assert o7.ok && o7.value_json == "1"
+    }
+}

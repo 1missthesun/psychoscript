@@ -934,11 +934,22 @@ priv fn bi_col_map_group_by(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host
     }
     let cb: Slot = bi_col_arg(args, 1u64)
     if !bi_col_check_cb(mut vm, cb, "Map.groupBy") { return SLOT_UNDEF }
+    let measures_before: u64 = vm.meter.measures
     let oid: u32 = heap_alloc_map(mut vm.heap, vm.protos.map_proto.to_i32())
     let mp: u32 = vm.heap.objs[oid.to_u64()].payload
+    let rmark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(val_obj(oid))
+    vm.temp_roots.push(cb)
+    vm.temp_roots.push(items)
     let got: Option<Slot> = iter_get(mut vm, items)
-    if got is .None { return SLOT_UNDEF }
+    if got is .None {
+        vm.temp_roots.truncate(rmark)
+        return SLOT_UNDEF
+    }
     let it: Slot = if got is .Some(v) { v } else { SLOT_UNDEF }
+    vm.temp_roots.push(it)
+    let item_slot: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(SLOT_UNDEF)
     let index: u64 = 0u64
     // One 2-slot argument vector for the whole walk: the callback pair (item, index) only changes
     // in place, so the loop never allocates one per item.
@@ -948,17 +959,20 @@ priv fn bi_col_map_group_by(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host
         let step: Option<(Slot, bool)> = iter_next(mut vm, it, SLOT_UNDEF)
         if step is .None {
             iter_close(mut vm, it)
+            vm.temp_roots.truncate(rmark)
             return SLOT_UNDEF
         }
         let (item, finished): (Slot, bool) = if step is .Some(p) { p } else { (SLOT_UNDEF, true) }
         if finished {
             done = true
         } else {
+            vm.temp_roots[item_slot] = item
             call_args[0] = item
             call_args[1] = val_num(index.to_f64())
             let r: Option<Slot> = vm_call(mut vm, cb, SLOT_UNDEF, call_args)
             if r is .None {
                 iter_close(mut vm, it)
+                vm.temp_roots.truncate(rmark)
                 return SLOT_UNDEF
             }
             let key: Slot = bi_col_canon(if r is .Some(x) { x } else { SLOT_UNDEF })
@@ -966,11 +980,16 @@ priv fn bi_col_map_group_by(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host
             index += 1u64
             if !vm_check_limits(mut vm, 8u64) {
                 iter_close(mut vm, it)
+                vm.temp_roots.truncate(rmark)
                 return SLOT_UNDEF
             }
         }
     }
+    vm.temp_roots.truncate(rmark)
     if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    if vm.limits.has_max_heap_bytes && vm.meter.measures != measures_before {
+        let _: bool = gc_meter_charge(mut vm.meter, index * HEAP_ELEMENT_BYTES)
+    }
     if !vm_heap_point_slot(mut vm, val_obj(oid)) { return SLOT_UNDEF }
     val_obj(oid)
 }

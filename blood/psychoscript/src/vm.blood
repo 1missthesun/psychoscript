@@ -3624,6 +3624,9 @@ priv fn vm_collect_roots(vm: Vm) -> Vec<Slot> {
         roots.push(vm.frames[i].this_val)
         roots.push(vm.frames[i].callee_val)
         roots.push(vm.frames[i].ctor_obj)
+        if vm.frames[i].args_obj >= 0i32 {
+            roots.push(val_obj(vm.frames[i].args_obj.to_u32()))
+        }
         i += 1u64
     }
     i = 0u64
@@ -3659,6 +3662,9 @@ priv fn vm_collect_roots(vm: Vm) -> Vec<Slot> {
         roots.push(vm.coroutines[i].saved.this_val)
         roots.push(vm.coroutines[i].saved.callee_val)
         roots.push(vm.coroutines[i].saved.ctor_obj)
+        if vm.coroutines[i].saved.args_obj >= 0i32 {
+            roots.push(val_obj(vm.coroutines[i].saved.args_obj.to_u32()))
+        }
         i += 1u64
     }
     i = vm.jobs_head
