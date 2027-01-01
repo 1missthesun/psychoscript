@@ -243,6 +243,9 @@ priv struct Vm {
     modules_loaded: Map<str, Slot>
     module_ns_cache: Map<str, Slot>
     module_roots: Vec<Slot>
+    /// Strictly LIFO temporary GC roots held by native helpers across JS re-entry or drains.
+    /// Never holds permanent entries (unlike `module_roots`), so callers may truncate to their mark.
+    temp_roots: Vec<Slot>
     /// One inline-cache slot per property site (sized by `bc_assign_ic_slots`): the own-property
     /// index that site resolved last, or `0xFFFFFFFF` for none.
     ic: Vec<u32>
@@ -545,6 +548,7 @@ priv fn vm_new(limits: VmLimits, translate: TranslateCfg) -> Vm needs { std.sys.
         modules_loaded: Map.new()
         module_ns_cache: Map.new()
         module_roots: []
+        temp_roots: []
         ic: []
         host_fn_slots: []
         host_out: std.bytes.Bytes.zeroed(0u64)
@@ -839,6 +843,7 @@ priv fn vm_load_program(mut vm: Vm, move prog: ProgramData) {
     vm.stack.clear()
     vm.frames.clear()
     vm.handlers.clear()
+    vm.temp_roots.clear()
     vm.cells.clear()
     vm.cell_free.clear()
     vm.jobs.clear()
@@ -3709,6 +3714,18 @@ priv fn vm_collect_roots(vm: Vm) -> Vec<Slot> {
     n = vm.module_roots.len()
     while i < n {
         roots.push(vm.module_roots[i])
+        i += 1u64
+    }
+    for v in vm.modules_loaded.values() {
+        roots.push(v)
+    }
+    for v in vm.module_ns_cache.values() {
+        roots.push(v)
+    }
+    i = 0u64
+    n = vm.temp_roots.len()
+    while i < n {
+        roots.push(vm.temp_roots[i])
         i += 1u64
     }
     i = 0u64

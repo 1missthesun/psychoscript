@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Blood: moved temporary session-drain promise roots off `vm.module_roots` onto a dedicated LIFO `vm.temp_roots` (and
+  traced `vm.modules_loaded` / `vm.module_ns_cache` directly) so async `import()` / `require()` caches survive GC;
+  rooted `pid` and `value` across `prom_resolve` / `prom_read_then` after claiming a promise resolver (and guarded
+  `!is_host` when tracing `PROM_NATIVE_RESOLVER`); and charged the heap meter in the plain-object `Object.keys` /
+  `Object.values` / `Object.entries` fast paths and `for..in` iterator `extra_keys`.
+
 - Blood: stopped running a full-heap mark pass on every session/REPL finish, throw, suspend, and snapshot restore by
   computing `rt_heap_bytes` lazily while the active VM is alive; paced `vm_heap_point_slot` through the heap meter
   without letting non-collecting `vm_check_heap_limit` calls advance the GC baseline; paced `vm_gc_if_needed` on live

@@ -575,6 +575,7 @@ priv fn repl_cleanup_cell(mut vm: Vm, ok: bool, was_fatal: bool) {
     vm.frames.clear()
     vm.stack.clear()
     vm.handlers.clear()
+    vm.temp_roots.clear()
     vm.jobs.clear()
     vm.jobs_head = 0u64
     vm.has_running_job = false

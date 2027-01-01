@@ -727,12 +727,18 @@ priv fn prom_resolver_call(mut vm: Vm, data: i64, this_val: Slot, args: Vec<Slot
         if args.len() > 0u64 { value = args[0u64] }
     }
     let pid: u32 = ((data >> 1i64) & 0xffff_ffffi64).to_u32()
+    // Claim before resolving for re-entrancy, while keeping `pid` and `value` rooted across any
+    // user JS (such as a `then` getter) because claiming stops `gc_trace_kind` from marking `pid`.
     prom_claim_data(mut vm, data)
+    let rmark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(val_obj(pid))
+    vm.temp_roots.push(value)
     if is_reject {
         prom_reject(mut vm, pid, value)
     } else {
         prom_resolve(mut vm, pid, value)
     }
+    vm.temp_roots.truncate(rmark)
     SLOT_UNDEF
 }
 
@@ -859,7 +865,11 @@ priv fn prom_resolve(mut vm: Vm, pid: u32, val: Slot) needs { ps.Host, ps.Secret
             return
         }
         if prom_is_thenable(vm, inner) {
+            let rmark: u64 = vm.temp_roots.len()
+            vm.temp_roots.push(val_obj(pid))
+            vm.temp_roots.push(val)
             let then_fn: Slot = prom_read_then(mut vm, inner)
+            vm.temp_roots.truncate(rmark)
             if vm.has_exception {
                 let err: Slot = vm.exception
                 vm.has_exception = false
@@ -924,7 +934,11 @@ priv fn prom_resolve(mut vm: Vm, pid: u32, val: Slot) needs { ps.Host, ps.Secret
         return
     }
     if prom_is_thenable(vm, val) {
+        let rmark: u64 = vm.temp_roots.len()
+        vm.temp_roots.push(val_obj(pid))
+        vm.temp_roots.push(val)
         let then_fn: Slot = prom_read_then(mut vm, val)
+        vm.temp_roots.truncate(rmark)
         if vm.has_exception {
             let err: Slot = vm.exception
             vm.has_exception = false

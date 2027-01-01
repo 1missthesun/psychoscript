@@ -305,9 +305,6 @@ priv fn gc_meter_needs_measure(m: HeapMeter, heap_len: u64, str_len: u64) -> boo
     grew >= step || m.spent >= gc_meter_slack(m)
 }
 
-/// Store one measurement and reset the charge. Returns true when the measured heap exceeds the
-/// configured limit, which the VM turns into `DIAG_MEMORY_LIMIT_EXCEEDED`; it is never a reason to
-/// collect first, because the measurement already describes what a collection would keep.
 /// Report whether a non-collecting builtin heap-point check (`vm_heap_point_slot`) should pay for
 /// a full reachability walk right now. Uses `meas_units` (updated by measurements) rather than
 /// `heap_len`/`str_len` (updated only after a real collection) so frequent measurements neither
@@ -324,6 +321,8 @@ priv fn gc_meter_needs_point_check(m: HeapMeter, live_objs: u64, live_strs: u64)
     grew >= step
 }
 
+/// Store one post-collection measurement and reset the charge. Returns true when the measured heap
+/// exceeds the configured limit, which the VM turns into `DIAG_MEMORY_LIMIT_EXCEEDED`.
 priv fn gc_meter_record(mut m: HeapMeter, measured: u64, heap_len: u64, str_len: u64) -> bool {
     m.measured = measured
     m.heap_len = heap_len
@@ -782,7 +781,7 @@ priv fn gc_trace_kind(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, mut big_m
     if kind == KIND_NATIVE {
         if p < heap.natives.len() {
             gc_mark_str(mut gc, heap.natives[p].name)
-            if heap.natives[p].native_id == PROM_NATIVE_RESOLVER {
+            if !heap.natives[p].is_host && heap.natives[p].native_id == PROM_NATIVE_RESOLVER {
                 let data: i64 = heap.natives[p].data
                 if (data & 1i64) == 0i64 {
                     let pid: u32 = ((data >> 1i64) & 0xffff_ffffi64).to_u32()

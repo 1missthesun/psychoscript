@@ -1468,6 +1468,10 @@ priv fn bi_core_keys_plain(mut vm: Vm, src: Slot) -> Option<Slot> {
         if (p.flags & PROP_ENUM) != 0u8 { vm.heap.arrays[out].push(val_str(p.key)) }
         i = i + 1u64
     }
+    if vm.limits.has_max_heap_bytes {
+        let count: u64 = vm.heap.arrays[out].len()
+        let _: bool = gc_meter_charge(mut vm.meter, HEAP_OBJECT_BYTES + count * HEAP_ELEMENT_BYTES)
+    }
     .Some(val_obj(arr))
 }
 
@@ -1486,6 +1490,10 @@ priv fn bi_core_values_plain(mut vm: Vm, src: Slot) -> Option<Slot> {
         let p: Prop = vm.heap.objs[oid.to_u64()].props[i]
         if (p.flags & PROP_ENUM) != 0u8 { vm.heap.arrays[out].push(p.val) }
         i = i + 1u64
+    }
+    if vm.limits.has_max_heap_bytes {
+        let count: u64 = vm.heap.arrays[out].len()
+        let _: bool = gc_meter_charge(mut vm.meter, HEAP_OBJECT_BYTES + count * HEAP_ELEMENT_BYTES)
     }
     .Some(val_obj(arr))
 }
@@ -1512,6 +1520,10 @@ priv fn bi_core_entries_plain(mut vm: Vm, src: Slot) -> Option<Slot> {
             vm.heap.arrays[out].push(val_obj(pair))
         }
         i = i + 1u64
+    }
+    if vm.limits.has_max_heap_bytes {
+        let count: u64 = vm.heap.arrays[out].len()
+        let _: bool = gc_meter_charge(mut vm.meter, HEAP_OBJECT_BYTES + count * (HEAP_OBJECT_BYTES + 3u64 * HEAP_ELEMENT_BYTES))
     }
     .Some(val_obj(arr))
 }
@@ -1587,7 +1599,10 @@ priv fn bi_core_object_static(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot need
     if op == BI_OS_KEYS {
         let src: Slot = bi_core_arg(args, 0u64)
         let fast: Option<Slot> = bi_core_keys_plain(mut vm, src)
-        if fast is .Some(out) { return out }
+        if fast is .Some(out) {
+            if vm.limits.has_max_heap_bytes && !vm_heap_point_slot(mut vm, out) { return SLOT_UNDEF }
+            return out
+        }
         if !ops_enumerable_source(mut vm, "Object.keys(...)", src, true) { return SLOT_UNDEF }
         let list: Option<Vec<PropKey>> = bi_core_own_keys_vec(mut vm, src, false, false)
         return bi_core_keys_array(mut vm, list)

@@ -1126,3 +1126,78 @@ return "ok";
         }
     }
 }
+
+test "runtime: async import cache survives session drain GC, then-getter GC keeps promise, and plain Object.* charges heap" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        // 1. Dynamic import() inside an async session drain keeps its cached module/namespace rooted.
+        let rt1: Runtime = rt_new()
+        assert rt_session_start(mut rt1, """
+({
+    load: async function () {
+        await null;
+        const m = await import('node:url');
+        return typeof m.URL;
+    }
+})
+""").ok
+        let m1: OutcomeData = rt_session_call(mut rt1, "load", "[]")
+        assert m1.ok && m1.value_json == "\"function\""
+        assert rt1.active_vm.temp_roots.len() == 0u64
+        let _ = rt_gc_collect(mut rt1)
+        let m2: OutcomeData = rt_session_call(mut rt1, "load", "[]")
+        assert m2.ok && m2.value_json == "\"function\""
+
+        // 2. Claimed promise resolver keeps `pid` rooted when a `then` getter triggers GC after
+        //    idle coroutine recycling (and allocates a new Promise that would reuse a freed id).
+        let rt2: Runtime = rt_new()
+        let lim2: VmLimits = diag_limits_default()
+        lim2.has_max_heap_bytes = true
+        lim2.max_heap_bytes = 67_108_864u64
+        assert rt_set_limits(mut rt2, lim2) is .None
+        assert rt_session_start(mut rt2, """
+let saved, got = "lost", decoy = "pending";
+async function inner() { return { then(r) { saved = r; } }; }
+async function outer() { got = await inner(); }
+({
+    start: async () => { outer(); return 1; },
+    finish: async () => {
+        saved({
+            get then() {
+                let a;
+                for (let i = 0; i < 20000; i++) a = { i: i };
+                const p = new Promise(() => {});
+                p.then((v) => { decoy = "wrong:" + v; });
+                return (r) => r(5);
+            }
+        });
+        for (let i = 0; i < 10; i++) await null;
+        return [got, decoy];
+    }
+})
+""").ok
+        assert rt_session_call(mut rt2, "start", "[]").value_json == "1"
+        let _ = rt_gc_collect(mut rt2)
+        let f2: OutcomeData = rt_session_call(mut rt2, "finish", "[]")
+        assert f2.ok && f2.value_json == "[5,\"pending\"]"
+        assert rt2.active_vm.temp_roots.len() == 0u64
+
+        // 3. Plain-object Object.values / Object.keys / Object.entries fast paths charge the heap
+        //    meter and trip max_heap_bytes inside the loop (before `keep = null` drops them).
+        let lim3: VmLimits = diag_limits_default()
+        lim3.has_max_heap_bytes = true
+        lim3.max_heap_bytes = 2_000_000u64
+        let cases: Vec<str> = [
+            "const o = {}; for (let i = 0; i < 5000; i++) o['k' + i] = 1; let keep = []; for (let i = 0; i < 60; i++) keep.push(Object.values(o)); keep = null; return 'missed';",
+            "const o = {}; for (let i = 0; i < 5000; i++) o['k' + i] = 1; let keep = []; for (let i = 0; i < 60; i++) keep.push(Object.keys(o)); keep = null; return 'missed';",
+            "const o = {}; for (let i = 0; i < 5000; i++) o['k' + i] = 1; let keep = []; for (let i = 0; i < 20; i++) keep.push(Object.entries(o)); keep = null; return 'missed';",
+        ]
+        let ci: u64 = 0u64
+        while ci < cases.len() {
+            let rt3: Runtime = rt_new()
+            assert rt_set_limits(mut rt3, lim3) is .None
+            let o3: OutcomeData = rt_eval(mut rt3, cases[ci])
+            assert !o3.ok && o3.error.kind == ps.DIAG_MEMORY_LIMIT_EXCEEDED
+            ci += 1u64
+        }
+    }
+}

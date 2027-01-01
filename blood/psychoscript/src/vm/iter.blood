@@ -942,7 +942,11 @@ priv fn iter_for_in_keys(mut vm: Vm, obj: Slot) -> Slot needs { ps.Host, ps.Secr
             if nxt < 0i32 { walking = false } else { id = nxt.to_u32() }
         }
     }
+    let extra_n: u64 = out.len()
     vm.heap.iters[p].extra_keys = out
+    if vm.limits.has_max_heap_bytes {
+        let _: bool = gc_meter_charge(mut vm.meter, extra_n * HEAP_ELEMENT_BYTES)
+    }
     vm.stack.truncate(root_mark)
     if !vm_heap_point_slot(mut vm, val_obj(it)) { return SLOT_UNDEF }
     val_obj(it)
