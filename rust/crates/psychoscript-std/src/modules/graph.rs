@@ -146,9 +146,7 @@ impl CompileConfig {
         lowered: &str,
         raw_len: usize,
         name: &str,
-        typescript: bool,
-        line_offset: u32,
-        positions: &psychoscript::PositionMap,
+        options: &CompileOptions,
     ) -> Result<CompiledModule, ModuleError> {
         self.check_lowered_limit(lowered, raw_len, name)?;
         let compiler = match (self.pre_oxc_source_limit, self.known_limits) {
@@ -160,14 +158,7 @@ impl CompileConfig {
             _ => self.base.clone(),
         };
         compiler
-            .compile_module_with(
-                lowered,
-                name,
-                &CompileOptions::new()
-                    .typescript(typescript)
-                    .line_offset(line_offset)
-                    .positions(positions.clone()),
-            )
+            .compile_module_with(lowered, name, options)
             .map_err(|diagnostic| ModuleError::Compile {
                 name: name.to_owned(),
                 diagnostic,
@@ -693,14 +684,12 @@ fn compile_source(
         LowerKind::Module { has_tla },
         is_tla,
     )?;
-    config.compile_lowered(
-        &lowered.code,
-        source.code.len(),
-        id,
-        source.typescript,
-        lowered.prologue_lines,
-        &lowered.positions,
-    )
+    let options = CompileOptions::new()
+        .typescript(source.typescript)
+        .line_offset(lowered.prologue_lines)
+        .positions(lowered.positions.clone())
+        .written_source(source.code.as_str());
+    config.compile_lowered(&lowered.code, source.code.len(), id, &options)
 }
 
 /// Validates a JSON module's text and compiles it into a factory with one default export.
@@ -953,14 +942,7 @@ fn compile_json_module(
     let factory = format!(
         "\"use strict\";return function(__ps_e,__ps_p,__ps_d){{const __ps_v=__ps_p({literal});__ps_d(__ps_e,\"default\",{{enumerable:true,configurable:false,get(){{return __ps_v;}}}});}};"
     );
-    config.compile_lowered(
-        &factory,
-        code.len(),
-        id,
-        false,
-        0,
-        &psychoscript::PositionMap::default(),
-    )
+    config.compile_lowered(&factory, code.len(), id, &CompileOptions::new())
 }
 
 /// Loads one edge: the loader's answer, and for source, its static imports and local top-level await.

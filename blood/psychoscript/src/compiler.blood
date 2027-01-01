@@ -423,6 +423,16 @@ priv struct Comp {
     max_locals: u32
     /// Byte offsets of expression statements unwrapped from TS `as`/`satisfies`/`!` (never directives).
     no_directive_offsets: Vec<u32>
+    /// True when compiling a persistent REPL cell via `comp_compile_cell`.
+    cell_mode: bool
+    /// True only while declaring a REPL cell's own top-level bindings (not nested blocks/functions).
+    in_cell_top: bool
+    /// Index in `fns[0].locals` where the REPL cell's own scope starts (after seeded outer bindings).
+    cell_scope_start: u32
+    /// Top-level persistent declarations discovered in the current REPL cell.
+    cell_decls: Vec<CellSlotBinding>
+    /// Referenced outer REPL bindings seeded into `fns[0].locals` (in slot order).
+    cell_outer: Vec<CellSlotBinding>
 }
 
 // ---------------------------------------------------------------------------
@@ -1432,19 +1442,23 @@ priv fn comp_declare_pat(mut c: Comp, a: AstArena, mut strs: StrTable, pid: u32,
             comp_set_err(mut c, "Unexpected strict mode reserved word", a.pats[pid].pos)
         }
         let nm: u32 = str_intern(mut strs, a.pats[pid].str_val)
+        let is_repl_top: bool = c.in_cell_top && f == 0u32 && (kind == COMP_LK_LET || kind == COMP_LK_CONST)
         if lexical {
-            let scope_from: u32 = comp_scope_start(c)
+            let scope_from: u32 = if is_repl_top { c.cell_scope_start } else { comp_scope_start(c) }
             let di: u32 = comp_find_scope(c, scope_from, nm)
             if di != COMP_NONE {
                 let lk: u8 = c.fns[f].locals[di].kind
-                if lk == COMP_LK_LET || lk == COMP_LK_CONST || lk == COMP_LK_CLASS || lk == COMP_LK_FUNC {
+                if lk == COMP_LK_LET || lk == COMP_LK_CONST || lk == COMP_LK_CLASS || lk == COMP_LK_FUNC || (is_repl_top && lk == COMP_LK_VAR) {
                     comp_set_err(mut c, "Identifier '${a.pats[pid].str_val}' has already been declared", a.pats[pid].pos)
                 }
             }
         }
-        let cell: bool = comp_is_captured(c, key, nm)
+        let cell: bool = is_repl_top || comp_is_captured(c, key, nm)
         let slot: u32 = comp_declare(mut c, nm, kind, lexical, is_const, cell)
-        if lexical && tdz {
+        if is_repl_top {
+            let rk: u8 = if is_const { REPL_KIND_CONST } else { REPL_KIND_LET }
+            comp_record_cell_decl(mut c, a.pats[pid].str_val, rk, slot)
+        } else if lexical && tdz {
             comp_init_uninit(mut c, slot, cell)
         }
         return
@@ -4635,11 +4649,17 @@ priv fn comp_declare_var_pat(mut c: Comp, a: AstArena, mut strs: StrTable, pid: 
             return
         }
         let nm: u32 = str_intern(mut strs, a.pats[pid].str_val)
-        let cell: bool = comp_is_captured(c, key, nm)
-        let known: bool = comp_find_scope(c, 0u32, nm) != COMP_NONE
-        let slot: u32 = comp_declare_at(mut c, nm, COMP_LK_VAR, false, false, cell, 0u32)
+        let is_repl_top: bool = c.cell_mode && f == 0u32
+        let from: u32 = if is_repl_top { c.cell_scope_start } else { 0u32 }
+        let cell: bool = is_repl_top || comp_is_captured(c, key, nm)
+        let known: bool = comp_find_scope(c, from, nm) != COMP_NONE
+        let slot: u32 = comp_declare_at(mut c, nm, COMP_LK_VAR, false, false, cell, from)
         if known == false {
-            comp_init_undef(mut c, slot, cell)
+            if is_repl_top {
+                comp_record_cell_decl(mut c, a.pats[pid].str_val, REPL_KIND_VAR, slot)
+            } else {
+                comp_init_undef(mut c, slot, cell)
+            }
         }
         return
     }
@@ -4784,6 +4804,25 @@ priv fn comp_func_declare(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32
     let f: u32 = c.cur_fn
     let key: u64 = c.fns[f].key
     let nm: u32 = str_intern(mut strs, name)
+    let is_repl_top: bool = c.in_cell_top && f == 0u32
+    if is_repl_top {
+        let di: u32 = comp_find_scope(c, c.cell_scope_start, nm)
+        if di != COMP_NONE {
+            let lk: u8 = c.fns[f].locals[di].kind
+            if lk == COMP_LK_LET || lk == COMP_LK_CONST || lk == COMP_LK_CLASS {
+                comp_set_err(mut c, "Identifier '${name}' has already been declared", a.stmts[sid].pos)
+                return
+            }
+            if lk == COMP_LK_VAR {
+                c.fns[f].locals[di].kind = COMP_LK_FUNC
+                comp_record_cell_decl(mut c, name, REPL_KIND_FUNC, c.fns[f].locals[di].slot)
+            }
+            return
+        }
+        let slot: u32 = comp_declare(mut c, nm, COMP_LK_FUNC, false, false, true)
+        comp_record_cell_decl(mut c, name, REPL_KIND_FUNC, slot)
+        return
+    }
     let cell: bool = comp_is_captured(c, key, nm)
     let existed: bool = comp_find_scope(c, comp_scope_start(c), nm) != COMP_NONE
     let slot: u32 = comp_declare(mut c, nm, COMP_LK_FUNC, false, false, cell)
@@ -4844,9 +4883,19 @@ priv fn comp_block_enter(mut c: Comp, a: AstArena, mut strs: StrTable, start: u3
             let nm: str = a.stmts[sid].str_val.clone()
             if nm.len() > 0u64 {
                 let id: u32 = str_intern(mut strs, nm)
-                let cell: bool = comp_is_captured(c, key, id)
-                let slot: u32 = comp_declare(mut c, id, COMP_LK_CLASS, true, false, cell)
-                comp_init_uninit(mut c, slot, cell)
+                let is_repl_top: bool = c.in_cell_top && f == 0u32
+                if is_repl_top {
+                    let di: u32 = comp_find_scope(c, c.cell_scope_start, id)
+                    if di != COMP_NONE {
+                        comp_set_err(mut c, "Identifier '${nm}' has already been declared", a.stmts[sid].pos)
+                    }
+                    let slot: u32 = comp_declare(mut c, id, COMP_LK_CLASS, true, false, true)
+                    comp_record_cell_decl(mut c, nm, REPL_KIND_CLASS, slot)
+                } else {
+                    let cell: bool = comp_is_captured(c, key, id)
+                    let slot: u32 = comp_declare(mut c, id, COMP_LK_CLASS, true, false, cell)
+                    comp_init_uninit(mut c, slot, cell)
+                }
             }
         }
         j = j + 1u32
@@ -6258,6 +6307,11 @@ priv fn comp_compile_ast_full(arena: AstArena, body_start: u32, body_len: u32, s
         labels_enabled: labels_enabled
         max_locals: max_locals
         no_directive_offsets: no_directive_offsets.clone()
+        cell_mode: false
+        in_cell_top: false
+        cell_scope_start: 0u32
+        cell_decls: []
+        cell_outer: []
     }
     comp_scan_program(mut c, arena, mut strs, body_start, body_len)
     if c.has_err {
@@ -6330,4 +6384,148 @@ priv fn comp_compile_opts(src: str, module_name: str, max_source_bytes: u64, lab
     let bl: u32 = parsed.body_len
     let arena: AstArena = parsed.arena
     comp_compile_ast_full(arena, bs, bl, effective_src, module_name, labels_enabled, sync_module, no_dirs, mut strs)
+}
+
+/// Records (or upgrades `var` -> `function` on) a top-level persistent REPL cell declaration.
+priv fn comp_record_cell_decl(mut c: Comp, name: str, kind: u8, slot: u32) {
+    let i: u64 = 0u64
+    let n: u64 = c.cell_decls.len()
+    while i < n {
+        if c.cell_decls[i].name == name {
+            if c.cell_decls[i].kind == REPL_KIND_VAR && kind == REPL_KIND_FUNC {
+                c.cell_decls[i].kind = REPL_KIND_FUNC
+            }
+            return
+        }
+        i += 1u64
+    }
+    c.cell_decls.push(CellSlotBinding { name: name.clone(), kind: kind, slot: slot })
+}
+
+/// Compiles a REPL cell body with referenced `outer` bindings seeded in scope 0 and the cell's
+/// own top-level declarations placed in a child scope (all `is_cell = true`, no `OP_NEW_CELL`).
+priv fn comp_cell_body(mut c: Comp, a: AstArena, mut strs: StrTable, start: u32, len: u32, outer: Vec<ReplOuterEntry>) {
+    if comp_body_has_use_strict(c, a, start, len) {
+        c.fns[c.cur_fn].strict = true
+    }
+    let oi: u64 = 0u64
+    let on: u64 = outer.len()
+    while oi < on {
+        let e: ReplOuterEntry = outer[oi].clone()
+        let nm: u32 = str_intern(mut strs, e.name)
+        if comp_name_used(c, 0u64, nm) && comp_find_scope(c, 0u32, nm) == COMP_NONE {
+            let lk: u8 = repl_kind_to_comp_lk(e.kind)
+            let lexical: bool = e.kind == REPL_KIND_LET || e.kind == REPL_KIND_CONST || e.kind == REPL_KIND_CLASS
+            let is_const: bool = e.kind == REPL_KIND_CONST
+            let slot: u32 = comp_declare_at(mut c, nm, lk, lexical, is_const, true, 0u32)
+            let last: u64 = c.fns[0u64].locals.len() - 1u64
+            c.fns[0u64].locals[last].initialized = true
+            c.cell_outer.push(CellSlotBinding { name: e.name, kind: e.kind, slot: slot })
+        }
+        oi += 1u64
+    }
+    comp_scope_push(mut c, COMP_SCOPE_BLOCK)
+    c.cell_scope_start = c.fns[0u64].locals.len().to_u32()
+    comp_program_imports(mut c, a, mut strs, start, len)
+    c.in_cell_top = true
+    comp_hoist_vars_list(mut c, a, mut strs, start, len)
+    comp_block_enter(mut c, a, mut strs, start, len)
+    c.in_cell_top = false
+    let keep_last: bool = len > 0u32 && a.stmts[a.id_pool[start + len - 1u32]].kind == STMT_EXPR
+    comp_stmt_list(mut c, a, mut strs, start, len, keep_last)
+    if !keep_last {
+        comp_emit(mut c, OP_UNDEF, 0u32, 0u32, 0u32)
+    }
+    comp_emit(mut c, OP_RETURN, 0u32, 0u32, 0u32)
+    comp_scope_pop(mut c)
+    comp_scope_pop(mut c)
+}
+
+priv fn comp_cell_fail(move program: ProgramData, move err: Diagnostic) -> CellCompileResult {
+    CellCompileResult { ok: false, program: program, error: err, decls: [], outer: [] }
+}
+
+/// Parses and compiles one persistent REPL cell against `outer` session bindings.
+priv fn comp_compile_cell(src: str, module_name: str, max_source_bytes: u64, labels_enabled: bool, typescript: bool, outer: Vec<ReplOuterEntry>, mut strs: StrTable) -> CellCompileResult {
+    let effective_src: str = src.clone()
+    let no_dirs: Vec<u32> = []
+    if typescript {
+        if max_source_bytes > 0u64 && src.len() > max_source_bytes {
+            let program: ProgramData = bc_program_new(src, module_name)
+            return comp_cell_fail(move program, diag_new(DIAG_PARSE_ERROR, "Source size exceeds max_source_bytes limit."))
+        }
+        let stripped: TsStripResult = ts_strip(src)
+        if !stripped.ok {
+            let program: ProgramData = bc_program_new(src, module_name)
+            return comp_cell_fail(move program, stripped.error)
+        }
+        effective_src = stripped.js
+        no_dirs = stripped.no_directive_offsets
+    }
+    let parsed: ParseResult = ps_parse_program(effective_src, max_source_bytes)
+    if parsed.ok == false {
+        let program: ProgramData = bc_program_new(src, module_name)
+        let err: Diagnostic = parsed.error
+        return comp_cell_fail(move program, move err)
+    }
+    let bs: u32 = parsed.body_start
+    let bl: u32 = parsed.body_len
+    let arena: AstArena = parsed.arena
+    let program: ProgramData = bc_program_new(effective_src, module_name)
+    let budget: u64 = effective_src.len() * COMP_INSTS_PER_BYTE + COMP_INSTS_BASE
+    let max_insts: u64 = if budget > COMP_MAX_INSTS { COMP_MAX_INSTS } else { budget }
+    let c: Comp = Comp {
+        prog: program
+        fns: []
+        cur_fn: 0u32
+        cur_proto: 0u32
+        caps: []
+        uses: []
+        caps_set: Map.new<u64, bool>()
+        uses_set: Map.new<u64, bool>()
+        chain_pcs: []
+        hoisted: []
+        pending_labels: []
+        inits: []
+        failed: false
+        error: comp_diag(DIAG_PARSE_ERROR, "")
+        max_insts: max_insts
+        total_insts: 0u64
+        comp_depth: 0u32
+        has_err: false
+        err_msg: ""
+        err_pos: 0u32
+        labels_enabled: labels_enabled
+        max_locals: 0xffff_ffffu32
+        no_directive_offsets: no_dirs
+        cell_mode: true
+        in_cell_top: false
+        cell_scope_start: 0u32
+        cell_decls: []
+        cell_outer: []
+    }
+    comp_scan_program(mut c, arena, mut strs, bs, bl)
+    if c.has_err {
+        let msg: str = c.err_msg.clone()
+        let at: u32 = c.err_pos
+        let err: Diagnostic = diag_parse(msg, effective_src, at)
+        return comp_cell_fail(move c.prog, move err)
+    }
+    let name_id: u32 = str_intern(mut strs, module_name)
+    comp_fn_begin(mut c, 0u64, name_id, true, false, false, CLASS_NONE, true, 0u32, effective_src.len().to_u32())
+    comp_cell_body(mut c, arena, mut strs, bs, bl, outer)
+    comp_fn_end(mut c)
+    if c.has_err {
+        let msg: str = c.err_msg.clone()
+        let at: u32 = c.err_pos
+        let err: Diagnostic = diag_parse(msg, effective_src, at)
+        return comp_cell_fail(move c.prog, move err)
+    }
+    CellCompileResult {
+        ok: true
+        program: c.prog
+        error: comp_diag(DIAG_PARSE_ERROR, "")
+        decls: c.cell_decls
+        outer: c.cell_outer
+    }
 }
