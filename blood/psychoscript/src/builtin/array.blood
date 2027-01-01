@@ -477,8 +477,9 @@ priv fn bi_arr_put(mut vm: Vm, s: Slot, i: u64, v: Slot) -> bool needs { ps.Host
     if bi_arr_is_dense(vm, s) {
         let p: u64 = bi_arr_payload(vm, s)
         let cur: u64 = vm.heap.arrays[p].len()
-        if i > cur {
-            let add: u64 = i - cur
+        if i >= cur {
+            if i >= vm.limits.max_array_length { return false }
+            let add: u64 = (i - cur) + 1u64
             if !bi_arr_reserve_ok(mut vm, i + 1u64) { return false }
             if !bi_arr_charge(mut vm, bi_arr_bytes(add)) { return false }
         }
@@ -750,15 +751,18 @@ priv fn bi_arr_construct(mut vm: Vm, args: Vec<Slot>) -> Slot {
             return SLOT_UNDEF
         }
     }
+    let measures_before: u64 = vm.meter.measures
+    if !bi_arr_reserve_ok(mut vm, n) { return SLOT_UNDEF }
+    if !bi_arr_charge(mut vm, bi_arr_bytes(n)) { return SLOT_UNDEF }
     let out: u32 = bi_arr_new(mut vm)
     let p: u64 = bi_arr_payload(vm, val_obj(out))
-    if !bi_arr_charge(mut vm, bi_arr_bytes(n)) { return SLOT_UNDEF }
+    vm.heap.arrays[p].reserve(n)
     let i: u64 = 0
     while i < n {
         vm.heap.arrays[p].push(args[i])
         i += 1u64
     }
-    val_obj(out)
+    bi_arr_check_out(mut vm, out, measures_before)
 }
 
 /// `Array.isArray(x)`.
@@ -769,15 +773,18 @@ priv fn bi_arr_static_is_array(mut vm: Vm, args: Vec<Slot>) -> Slot {
 /// `Array.of(...items)`.
 priv fn bi_arr_static_of(mut vm: Vm, args: Vec<Slot>) -> Slot {
     let n: u64 = args.len()
+    let measures_before: u64 = vm.meter.measures
+    if !bi_arr_reserve_ok(mut vm, n) { return SLOT_UNDEF }
+    if !bi_arr_charge(mut vm, bi_arr_bytes(n)) { return SLOT_UNDEF }
     let out: u32 = bi_arr_new(mut vm)
     let p: u64 = bi_arr_payload(vm, val_obj(out))
-    if !bi_arr_charge(mut vm, bi_arr_bytes(n)) { return SLOT_UNDEF }
+    vm.heap.arrays[p].reserve(n)
     let i: u64 = 0
     while i < n {
         vm.heap.arrays[p].push(args[i])
         i += 1u64
     }
-    val_obj(out)
+    bi_arr_check_out(mut vm, out, measures_before)
 }
 
 /// `Array.from(items, mapFn, thisArg)` over an iterable, an array or an array-like.
@@ -1466,6 +1473,11 @@ priv fn bi_arr_splice(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs
         bi_arr_drop(mut vm, this_val, keep_recv)
         return SLOT_UNDEF
     }
+    let measures_before: u64 = vm.meter.measures
+    if !bi_arr_reserve_ok(mut vm, del) || !bi_arr_reserve_ok(mut vm, new_len) || !bi_arr_charge(mut vm, bi_arr_bytes(del)) {
+        bi_arr_drop(mut vm, this_val, keep_recv)
+        return SLOT_UNDEF
+    }
     let removed: u32 = bi_arr_new(mut vm)
     bi_arr_pin(mut vm, removed)
     let rp: u64 = bi_arr_payload(vm, val_obj(removed))
@@ -1528,7 +1540,7 @@ priv fn bi_arr_splice(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs
     bi_arr_unpin(mut vm, removed)
     bi_arr_drop(mut vm, this_val, keep_recv)
     if !stored { return SLOT_UNDEF }
-    val_obj(removed)
+    bi_arr_check_out(mut vm, removed, measures_before)
 }
 
 /// The delete count of a `splice`/`toSpliced` call over `avail` elements after the start.
@@ -1911,6 +1923,8 @@ priv fn bi_arr_slice(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs 
 /// Appends `src` to the array at `op`: its elements when it is spread, the value itself otherwise.
 priv fn bi_arr_concat_into(mut vm: Vm, src: Slot, spread: bool, op: u64) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !spread {
+        if !bi_arr_grow_ok(mut vm, vm.heap.arrays[op].len(), 1u64) { return false }
+        if !bi_arr_charge(mut vm, bi_arr_bytes(1u64)) { return false }
         vm.heap.arrays[op].push(src)
         return true
     }
@@ -3007,7 +3021,7 @@ priv fn bi_arr_some(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs {
             }
             let r: Slot = if res is .Some(x) { x } else { SLOT_FALSE }
             let hit_b: bool = if val_is_lbl(r) { lbl_branch(mut vm, r, DEC_BRANCH, "Array.prototype.some") } else { ops_truthy(vm, r) }
-            if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+            if vm.has_exception || vm.has_fatal { ok = false; break }
             if hit_b {
                 answer = SLOT_TRUE
                 break
@@ -3053,7 +3067,7 @@ priv fn bi_arr_every(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs 
             }
             let r: Slot = if res is .Some(x) { x } else { SLOT_FALSE }
             let ok_b: bool = if val_is_lbl(r) { lbl_branch(mut vm, r, DEC_BRANCH, "Array.prototype.every") } else { ops_truthy(vm, r) }
-            if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+            if vm.has_exception || vm.has_fatal { ok = false; break }
             if !ok_b {
                 answer = SLOT_FALSE
                 break
@@ -3117,7 +3131,7 @@ priv fn bi_arr_find(mut vm: Vm, this_val: Slot, args: Vec<Slot>, last: bool, wan
         }
         let r: Slot = if res is .Some(x) { x } else { SLOT_FALSE }
         let fnd_b: bool = if val_is_lbl(r) { lbl_branch(mut vm, r, DEC_BRANCH, "Array.prototype.find") } else { ops_truthy(vm, r) }
-        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+        if vm.has_exception || vm.has_fatal { ok = false; break }
         if fnd_b {
             found = true
             answer = if want_index { val_num(idx.to_f64()) } else { v }

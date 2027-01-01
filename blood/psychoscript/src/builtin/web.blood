@@ -2309,6 +2309,14 @@ priv fn bi_web_clone_value(mut vm: Vm, v: Slot, mut seen: Map<u32, Slot>) -> Opt
         let src: u64 = vm.heap.objs[oi].payload.to_u64()
         let dst: u64 = vm.heap.objs[nid.to_u64()].payload.to_u64()
         let n: u64 = vm.heap.arrays[src].len()
+        if vm.limits.has_max_heap_bytes {
+            if n > vm.limits.max_heap_bytes / HEAP_ELEMENT_BYTES {
+                vm_set_heap_fatal(mut vm)
+                return .None
+            }
+            let _: bool = gc_meter_charge(mut vm.meter, HEAP_OBJECT_BYTES + n * HEAP_ELEMENT_BYTES)
+        }
+        vm.heap.arrays[dst].reserve(n)
         let i: u64 = 0u64
         while i < n {
             let item: Slot = vm.heap.arrays[src][i]
@@ -2477,7 +2485,10 @@ priv fn bi_web_structured_clone(mut vm: Vm, args: Vec<Slot>) -> Slot {
     let seen: Map<u32, Slot> = Map.new<u32, Slot>()
     let cloned: Option<Slot> = bi_web_clone_value(mut vm, args[0u64], mut seen)
     if cloned is .None { return SLOT_UNDEF }
-    if cloned is .Some(v) { return v }
+    if cloned is .Some(v) {
+        if !vm_heap_point_slot(mut vm, v) { return SLOT_UNDEF }
+        return v
+    }
     SLOT_UNDEF
 }
 

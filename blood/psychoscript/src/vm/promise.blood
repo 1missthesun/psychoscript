@@ -1631,6 +1631,9 @@ priv fn prom_results_array(mut vm: Vm, aux: u32) -> Slot {
     // filling a fan-out's 5000 elements. The array could not have been observed yet, so replacing
     // its (empty) element vector keeps it identical to the pushed one.
     vm.heap.arrays[payload] = vm.heap.combinators[at].results.clone()
+    if vm.limits.has_max_heap_bytes {
+        let _: bool = gc_meter_charge(mut vm.meter, vm.heap.arrays[payload].len() * HEAP_ELEMENT_BYTES)
+    }
     val_obj(id)
 }
 

@@ -1638,6 +1638,7 @@ priv fn bi_json_snap_val(mut vm: Vm, u: Vec<u16>, mut pos: u64, depth: u32, mut 
             let v_opt: Option<(Slot, i32)> = bi_json_snap_val(mut vm, u, mut pos, depth + 1u32, mut snaps)
             let (vv, vs): (Slot, i32) = match v_opt { .Some(p) => p, .None => return .None }
             vm.heap.arrays[ap].push(vv)
+            if vm.limits.has_max_heap_bytes { let _: bool = gc_meter_charge(mut vm.meter, HEAP_ELEMENT_BYTES) }
             snaps[sidx.to_u64()].child_snaps.push(vs)
             while pos < u.len() && bi_json_u_ws(u[pos]) { pos += 1u64 }
             if pos >= u.len() { return .None }

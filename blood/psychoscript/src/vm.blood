@@ -1161,6 +1161,9 @@ priv fn vm_args_array(mut vm: Vm, args: Vec<Slot>, from: u64) -> Slot {
     let id: u32 = heap_alloc_array(mut vm.heap, proto)
     let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
     let n: u64 = args.len()
+    if n > from && vm.limits.has_max_heap_bytes {
+        let _: bool = gc_meter_charge(mut vm.meter, (n - from) * HEAP_ELEMENT_BYTES)
+    }
     let i: u64 = from
     while i < n {
         vm.heap.arrays[payload].push(args[i])
@@ -1175,6 +1178,9 @@ priv fn vm_make_arguments(mut vm: Vm, args: Vec<Slot>) -> i32 {
     let id: u32 = heap_alloc_arguments(mut vm.heap, proto)
     let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
     let n: u64 = args.len()
+    if n > 0u64 && vm.limits.has_max_heap_bytes {
+        let _: bool = gc_meter_charge(mut vm.meter, n * HEAP_ELEMENT_BYTES)
+    }
     let i: u64 = 0u64
     while i < n {
         vm.heap.arrays[payload].push(args[i])

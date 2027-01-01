@@ -271,6 +271,14 @@ priv fn ops_dense_write(mut vm: Vm, id: u32, idx: u64, val: Slot) -> bool {
     let n: u64 = vm.heap.arrays[store].len()
     if idx >= n {
         if idx - n > OPS_SPARSE_GAP { return false }
+        let want: u64 = idx + 1u64
+        if vm.limits.has_max_heap_bytes {
+            if want > vm.limits.max_heap_bytes / HEAP_ELEMENT_BYTES {
+                vm_set_heap_fatal(mut vm)
+                return false
+            }
+            let _: bool = gc_meter_charge(mut vm.meter, (want - n) * HEAP_ELEMENT_BYTES)
+        }
         let i: u64 = n
         while i < idx {
             vm.heap.arrays[store].push(SLOT_UNINIT)
@@ -305,6 +313,14 @@ priv fn ops_dense_push(mut vm: Vm, id: u32, val: Slot) needs { ps.Host, ps.Secre
     }
     let store: u64 = ops_elem_store(vm, id)
     if store >= vm.heap.arrays.len() { return }
+    if vm.limits.has_max_heap_bytes {
+        let want: u64 = vm.heap.arrays[store].len() + 1u64
+        if want > vm.limits.max_heap_bytes / HEAP_ELEMENT_BYTES {
+            vm_set_heap_fatal(mut vm)
+            return
+        }
+        let _: bool = gc_meter_charge(mut vm.meter, HEAP_ELEMENT_BYTES)
+    }
     vm.heap.arrays[store].push(val)
 }
 

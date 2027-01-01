@@ -1341,7 +1341,9 @@ priv fn host_arg_resolve(mut vm: Vm, s: Slot, depth: u32, mut seen: Vec<u32>) ->
             let item: Slot = host_arg_elem(vm, id, i)
             let ready: Option<Slot> = host_arg_resolve(mut vm, item, depth + 1u32, mut seen)
             if ready is .None { return .None }
-            if ready is .Some(v) { let _ = ops_dense_write(mut vm, copy, i, v) }
+            if ready is .Some(v) {
+                if !ops_dense_write(mut vm, copy, i, v) && vm.has_fatal { return .None }
+            }
             i = i + 1u64
         }
         seen.truncate(seen.len() - 1u64)

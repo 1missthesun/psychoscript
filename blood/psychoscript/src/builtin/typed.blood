@@ -3703,8 +3703,13 @@ priv fn bi_typed_buf_to_json(mut vm: Vm, this_val: Slot) -> Slot {
     if self_opt is .Some(id) {
         let vopt: Option<TypedViewObj> = bi_typed_view_of(vm, id)
         if vopt is .Some(view) {
+            if vm.limits.has_max_heap_bytes && view.byte_len > vm.limits.max_heap_bytes / HEAP_ELEMENT_BYTES {
+                vm_set_heap_fatal(mut vm)
+                return SLOT_UNDEF
+            }
             let aid: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
             let ai: u64 = vm.heap.objs[aid.to_u64()].payload.to_u64()
+            vm.heap.arrays[ai].reserve(view.byte_len)
             let sid: u64 = view.store_id.to_u64()
             let i: u64 = 0
             while i < view.byte_len {
@@ -3717,6 +3722,10 @@ priv fn bi_typed_buf_to_json(mut vm: Vm, this_val: Slot) -> Slot {
             obj_define_prop(mut vm.heap, oid, tk, false, val_str(tv), PROP_DEFAULT)
             let dk: u32 = str_intern(mut vm.strs, "data")
             obj_define_prop(mut vm.heap, oid, dk, false, val_obj(aid), PROP_DEFAULT)
+            if vm.limits.has_max_heap_bytes {
+                let _: bool = gc_meter_charge(mut vm.meter, 2u64 * HEAP_OBJECT_BYTES + 2u64 * HEAP_PROPERTY_BYTES + view.byte_len * HEAP_ELEMENT_BYTES)
+                if !vm_heap_point_slot(mut vm, val_obj(oid)) { return SLOT_UNDEF }
+            }
             return val_obj(oid)
         }
         return SLOT_UNDEF

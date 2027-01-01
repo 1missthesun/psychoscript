@@ -1295,3 +1295,36 @@ function f(d) {
         }
     }
 }
+
+test "runtime: dense index writes, non-spread concat, and remaining array builders enforce max_heap_bytes" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let lim: VmLimits = diag_limits_default()
+        lim.has_max_heap_bytes = true
+        lim.max_heap_bytes = 4_194_304u64
+        let cases: Vec<str> = [
+            // 1. ops_dense_write via Object.assign([], sparseish) with 1024-element gaps
+            "const s = {}, r = []; for (let k = 1024; k <= 51200; k += 1024) s[k] = 1; ({ grow: () => { for (let i = 0; i < 10; i++) r.push(Object.assign([], s)); return 1; } })",
+            // 2. Non-spread items in Array.prototype.concat via bind.apply
+            "let a = Array.from({ length: 50001 }); a[0] = []; const f = Function.prototype.bind.apply([].concat, a), r = []; a = null; ({ grow: () => { for (let i = 0; i < 10; i++) r.push(f()); return 1; } })",
+            // 3. Array.of via bind.apply
+            "let a = Array.from({ length: 50001 }); a[0] = Array; const f = Function.prototype.bind.apply(Array.of, a), r = []; a = null; ({ grow: () => { for (let i = 0; i < 10; i++) r.push(f()); return 1; } })",
+            // 4. Buffer.prototype.toJSON (300 KB buffer -> 4.8 MB array of numbers)
+            "const b = Buffer.alloc(300000); let x = null; ({ grow: () => { x = b.toJSON(); return 1; } })",
+            // 5. structuredClone of a dense array
+            "const a = Array.from({ length: 150000 }); let x = null; ({ grow: () => { x = structuredClone(a); return 1; } })",
+            // 6. Object.groupBy and Map.groupBy
+            "const a = Array.from({ length: 150000 }); let x = null; ({ grow: () => { x = Object.groupBy(a, () => 'k'); return 1; } })",
+            "const a = Array.from({ length: 150000 }); let x = null; ({ grow: () => { x = Map.groupBy(a, () => 'k'); return 1; } })",
+        ]
+        let ci: u64 = 0u64
+        while ci < cases.len() {
+            let rt: Runtime = rt_new()
+            assert rt_set_limits(mut rt, lim) is .None
+            assert rt_session_start(mut rt, cases[ci]).ok
+            let g: OutcomeData = rt_session_call(mut rt, "grow", "[]")
+            assert !g.ok && g.error.kind == ps.DIAG_MEMORY_LIMIT_EXCEEDED
+            ci += 1u64
+        }
+        assert ci == 7u64
+    }
+}

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Blood: completed a full sweep of `heap.arrays` growth sites for `max_heap_bytes` accounting: charged and bounded
+  `ops_dense_write` and `ops_dense_push`, non-spread items in `Array.prototype.concat`, `Array(...)` / `Array.of`,
+  `Array.prototype.splice` (removed slice), `bi_arr_put`, `Object.defineProperty` array length (16 B/elem + pending
+  re-charge), `Object.getOwnPropertySymbols`, `Object.groupBy`, `Map.groupBy`, `AggregateError`,
+  `Buffer.prototype.toJSON`, `structuredClone` arrays, `JSON.parse` reviver snapshot arrays, rest/`arguments` arrays,
+  and promise combinator result arrays; and fixed `lbl_branch` pin leaks in `Array.prototype.{some,every,find}`.
+
 - Blood: counted `OBJ_BUILTIN`-pinned user objects above `heap.builtin_watermark` in `gc_measure_bytes` (only permanent
   built-ins below the watermark are zero-cost, closing the temporary-pin blind spot across `array`, `collections`,
   `core`, `typed`, and `iter`); added post-fill `vm_heap_point_slot` checks (re-charging after mid-fill measurements)

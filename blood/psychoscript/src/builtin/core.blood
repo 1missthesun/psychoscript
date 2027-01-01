@@ -1803,6 +1803,11 @@ priv fn bi_core_object_static(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot need
                 if k.is_sym { bi_core_array_push(mut vm, arr, val_sym(k.key)) }
                 i = i + 1u64
             }
+            if vm.limits.has_max_heap_bytes {
+                let count: u64 = vm.heap.arrays[bi_core_array_store(vm, arr)].len()
+                let _: bool = gc_meter_charge(mut vm.meter, HEAP_OBJECT_BYTES + count * HEAP_ELEMENT_BYTES)
+                if !vm_heap_point_slot(mut vm, val_obj(arr)) { return SLOT_UNDEF }
+            }
             return val_obj(arr)
         }
         return SLOT_UNDEF
@@ -2326,13 +2331,15 @@ priv fn bi_core_set_array_length(mut vm: Vm, oid: u32, value: Slot) -> bool need
         vm.heap.arrays[idx].truncate(want)
         return true
     }
-    if want > cur {
-        if vm.limits.has_max_heap_bytes && want > vm.limits.max_heap_bytes / 16u64 {
+    if want > cur && vm.limits.has_max_heap_bytes {
+        if want > vm.limits.max_heap_bytes / HEAP_ELEMENT_BYTES {
             vm_set_heap_fatal(mut vm)
             return false
         }
-        if gc_meter_charge(mut vm.meter, (want - cur) * 8u64) {
+        let bytes: u64 = (want - cur) * HEAP_ELEMENT_BYTES
+        if gc_meter_charge(mut vm.meter, bytes) {
             if !vm_check_heap_limit(mut vm) { return false }
+            let _: bool = gc_meter_charge(mut vm.meter, bytes)
         }
     }
     let i: u64 = cur
@@ -2638,9 +2645,15 @@ priv fn bi_core_group_by(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, p
             group_pins.push(keep_arr)
             group_keys.push(k)
             bi_core_array_push(mut vm, arr, item)
+            if vm.limits.has_max_heap_bytes {
+                let _: bool = gc_meter_charge(mut vm.meter, HEAP_OBJECT_BYTES + HEAP_PROPERTY_BYTES + HEAP_ELEMENT_BYTES)
+            }
         } else {
             let at: u64 = found.to_u64()
             bi_core_array_push(mut vm, group_arrs[at], item)
+            if vm.limits.has_max_heap_bytes {
+                let _: bool = gc_meter_charge(mut vm.meter, HEAP_ELEMENT_BYTES)
+            }
         }
         bi_core_drop(mut vm, item, keep_item)
         i = i + 1u64
@@ -2654,6 +2667,7 @@ priv fn bi_core_group_by(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, p
     bi_core_release_groups(mut vm, group_arrs, group_pins)
     bi_core_drop(mut vm, val_obj(out), keep_out)
     bi_core_drop(mut vm, cb, keep_cb)
+    if !vm_heap_point_slot(mut vm, val_obj(out)) { return SLOT_UNDEF }
     val_obj(out)
 }
 
@@ -3976,6 +3990,10 @@ priv fn bi_core_aggregate_error_with_proto(mut vm: Vm, proto: u32, args: Vec<Slo
     obj_define_prop(mut vm.heap, oid, ATOM_ERRORS, false, val_obj(errs), 2u8)
     vm_capture_stack(mut vm, oid)
     bi_core_apply_cause(mut vm, oid, bi_core_arg(args, 2u64))
+    if vm.limits.has_max_heap_bytes {
+        let _: bool = gc_meter_charge(mut vm.meter, HEAP_OBJECT_BYTES + items.len() * HEAP_ELEMENT_BYTES)
+        if !vm_heap_point_slot(mut vm, val_obj(oid)) { return SLOT_UNDEF }
+    }
     val_obj(oid)
 }
 

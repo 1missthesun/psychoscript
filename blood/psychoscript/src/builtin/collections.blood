@@ -971,6 +971,7 @@ priv fn bi_col_map_group_by(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host
         }
     }
     if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    if !vm_heap_point_slot(mut vm, val_obj(oid)) { return SLOT_UNDEF }
     val_obj(oid)
 }
 
@@ -981,12 +982,16 @@ priv fn bi_col_group_add(mut vm: Vm, mp: u32, key: Slot, item: Slot) {
         let aid: u32 = val_as_id(slot)
         let ap: u64 = vm.heap.objs[aid.to_u64()].payload.to_u64()
         vm.heap.arrays[ap].push(item)
+        if vm.limits.has_max_heap_bytes { let _: bool = gc_meter_charge(mut vm.meter, HEAP_ELEMENT_BYTES) }
         return
     }
     let arr: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
     let ap: u64 = vm.heap.objs[arr.to_u64()].payload.to_u64()
     vm.heap.arrays[ap].push(item)
     bi_col_omap_set_fast(mut vm, mp, key, val_obj(arr))
+    if vm.limits.has_max_heap_bytes {
+        let _: bool = gc_meter_charge(mut vm.meter, HEAP_OBJECT_BYTES + HEAP_ENTRY_BYTES + HEAP_ELEMENT_BYTES)
+    }
 }
 
 // ---------------------------------------------------------------------------
