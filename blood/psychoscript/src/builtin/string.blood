@@ -1334,6 +1334,7 @@ priv fn bi_str_split_regex(mut vm: Vm, hay: u32, re_id: u32, limit: u32, arr: u3
         while ci < total {
             let cap: Slot = bi_str_match_elem(vm, m, ci)
             bi_str_array_push(mut vm, arr, cap)
+            if vm.limits.has_max_heap_bytes { let _: bool = gc_meter_charge(mut vm.meter, HEAP_ELEMENT_BYTES) }
             count = count + 1u64
             if count >= lim { return true }
             ci = ci + 1u64
@@ -1797,7 +1798,10 @@ priv fn bi_str_m_match_all_inner(mut vm: Vm, this_id: u32, args: Vec<Slot>) -> S
         let m: Slot = match m_opt { .Some(v) => v, .None => return SLOT_UNDEF }
         if val_is_null(m) { break }
         bi_str_array_push(mut vm, arr, m)
-        if vm.limits.has_max_heap_bytes { gc_meter_charge(mut vm.meter, HEAP_OBJECT_BYTES + 3u64 * HEAP_PROPERTY_BYTES + HEAP_ELEMENT_BYTES) }
+        if vm.limits.has_max_heap_bytes {
+            let caps: u64 = bi_str_match_len(vm, m)
+            let _: bool = gc_meter_charge(mut vm.meter, HEAP_OBJECT_BYTES + 3u64 * HEAP_PROPERTY_BYTES + (1u64 + caps) * HEAP_ELEMENT_BYTES)
+        }
         let mlen: u64 = bi_str_match_text_len(vm, m)
         let mstart: u64 = bi_str_match_start(vm, m, scan)
         let next_s: u64 = if mlen == 0u64 { mstart + 1u64 } else { mstart + mlen }; scan = if next_s <= scan { scan + 1u64 } else { next_s }

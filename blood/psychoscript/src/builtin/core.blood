@@ -1574,23 +1574,43 @@ priv fn bi_core_assign_plain(mut vm: Vm, target: Slot, src: Slot) -> Option<bool
         if (sp.flags & PROP_ENUM) != 0u8 { keys.push(sp.key) }
         s = s + 1u64
     }
+    let rmark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(target)
+    vm.temp_roots.push(src)
     let i: u64 = 0u64
     while i < keys.len() {
+        if !vm_budget_point(mut vm, i) {
+            vm.temp_roots.truncate(rmark)
+            return .Some(false)
+        }
         let k: u32 = keys[i]
         let got: Option<Slot> = bi_core_assign_value(mut vm, src, sid, i, k)
         if !(got is .Some(_)) {
-            if vm.has_exception { return .Some(false) }
+            if vm.has_exception || vm.has_fatal {
+                vm.temp_roots.truncate(rmark)
+                return .Some(false)
+            }
         } else {
             let v: Slot = if got is .Some(x) { x } else { SLOT_UNDEF }
-            if val_is_obj(v) && ops_check_cycle(mut vm, target, v, "Object.assign result") { return .Some(false) }
+            if val_is_obj(v) && ops_check_cycle(mut vm, target, v, "Object.assign result") {
+                vm.temp_roots.truncate(rmark)
+                return .Some(false)
+            }
             let ok: bool = ops_set_prop(mut vm, target, k, false, v)
             if ok == false {
-                vm_throw_type(mut vm, "Cannot assign to a read-only property.")
+                if !vm.has_exception && !vm.has_fatal {
+                    vm_throw_type(mut vm, "Cannot assign to a read-only property.")
+                }
+                vm.temp_roots.truncate(rmark)
                 return .Some(false)
+            }
+            if vm.limits.has_max_heap_bytes {
+                let _: bool = gc_meter_charge(mut vm.meter, HEAP_PROPERTY_BYTES)
             }
         }
         i = i + 1u64
     }
+    vm.temp_roots.truncate(rmark)
     .Some(true)
 }
 
@@ -1692,7 +1712,15 @@ priv fn bi_core_object_static(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot need
         return val_bool(bi_core_same_value(vm, bi_core_arg(args, 0u64), bi_core_arg(args, 1u64)))
     }
     if op == BI_OS_ASSIGN {
-        return bi_core_object_assign(mut vm, args)
+        let rmark: u64 = vm.temp_roots.len()
+        let ai: u64 = 0u64
+        while ai < args.len() {
+            vm.temp_roots.push(args[ai])
+            ai = ai + 1u64
+        }
+        let out: Slot = bi_core_object_assign(mut vm, args)
+        vm.temp_roots.truncate(rmark)
+        return out
     }
     if op == BI_OS_FREEZE {
         return bi_core_integrity(mut vm, 2u64, bi_core_arg(args, 0u64))

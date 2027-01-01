@@ -881,7 +881,12 @@ priv fn prom_resolve(mut vm: Vm, pid: u32, val: Slot) needs { ps.Host, ps.Secret
             if ops_is_callable(vm, plain_then) {
                 let tset: u32 = lbl_set_of(vm, then_fn)
                 let cset: u32 = lbl_union(mut vm, lset, tset)
+                let lmark: u64 = vm.temp_roots.len()
+                vm.temp_roots.push(val_obj(pid))
+                vm.temp_roots.push(val)
+                vm.temp_roots.push(plain_then)
                 let _ = lbl_decide(mut vm, DEC_CALLEE, cset, "then")
+                vm.temp_roots.truncate(lmark)
                 if vm.has_exception {
                     let err: Slot = vm.exception
                     vm.has_exception = false

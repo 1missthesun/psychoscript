@@ -240,8 +240,10 @@ priv fn bi_arr_dispatch(mut vm: Vm, native_id: u32, _data: i64, this_val: Slot, 
 
 // -- slots, indices and element storage ---------------------------------------------------
 
-/// Bytes one element is charged to the heap meter.
-priv fn bi_arr_bytes(n: u64) -> u64 { n * 8u64 }
+/// Bytes `n` array elements are charged to the heap meter (matching `gc_kind_bytes`).
+priv fn bi_arr_bytes(n: u64) -> u64 {
+    if n > std.u64.MAX / HEAP_ELEMENT_BYTES { std.u64.MAX } else { n * HEAP_ELEMENT_BYTES }
+}
 
 /// Charges `bytes` of growth to the heap meter; `.false` once the VM has a fatal limit.
 ///
@@ -249,10 +251,16 @@ priv fn bi_arr_bytes(n: u64) -> u64 { n * 8u64 }
 /// `meter.spent` (never reset by `vm_check_heap_limit`, which is what normally drains it after a
 /// collection) until `vm_gc_if_needed` sees it over the threshold and runs a full collection on
 /// every element of a `filter` walk. So the meter is only touched for a VM that opted in.
+///
+/// Callers charge *before* populating the new elements, so when `vm_check_heap_limit` runs it
+/// measures the heap without `bytes` and zeroes `meter.spent`. Re-charging `bytes` afterward keeps
+/// the pending allocation visible to the post-fill `vm_heap_point_slot` or next GC check.
 priv fn bi_arr_charge(mut vm: Vm, bytes: u64) -> bool {
     if !vm.limits.has_max_heap_bytes { return true }
     if !gc_meter_charge(mut vm.meter, bytes) { return true }
-    vm_check_heap_limit(mut vm)
+    if !vm_check_heap_limit(mut vm) { return false }
+    let _: bool = gc_meter_charge(mut vm.meter, bytes)
+    true
 }
 
 /// Whether a slot holds an array of either storage shape: the answer `Array.isArray` reports.
@@ -771,6 +779,7 @@ priv fn bi_arr_static_from(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host,
     // Without a mapper the preparation has no callee and no element ever reaches a call.
     let fast_cb: VmFastCb = vm_prepare_fast_cb(vm, mapper, this_arg)
     let call_args: Vec<Slot> = if fast_cb.valid { Vec.new<Slot>() } else { Vec.filled<Slot>(2u64, SLOT_UNDEF) }
+    let measures_before: u64 = vm.meter.measures
     let ok: bool = false
     if bi_arr_is_dense(vm, items) && iter_array_iter_intact(vm, items) {
         let len_opt: Option<u64> = bi_arr_len_ok(mut vm, items)
@@ -830,6 +839,12 @@ priv fn bi_arr_static_from(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host,
     bi_arr_drop(mut vm, items, keep_items)
     vm.stack.truncate(out_root)
     if !ok { return SLOT_UNDEF }
+    if vm.limits.has_max_heap_bytes && vm.meter.measures != measures_before {
+        // A pre-fill or mid-fill measurement ran before `out` held all of its elements; make sure
+        // the final size of `out` is visible to `vm_heap_point_slot`.
+        let filled: u64 = vm.heap.arrays[op].len()
+        let _: bool = gc_meter_charge(mut vm.meter, bi_arr_bytes(filled))
+    }
     if !vm_heap_point_slot(mut vm, val_obj(out)) { return SLOT_UNDEF }
     val_obj(out)
 }

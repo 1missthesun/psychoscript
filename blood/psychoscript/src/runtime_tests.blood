@@ -1201,3 +1201,48 @@ async function outer() { got = await inner(); }
         }
     }
 }
+
+test "runtime: plain Object.assign and Array.from enforce max_heap_bytes inside session calls" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        // 1. Plain Object.assign({}, o) in a short session call after a large init must trip
+        //    max_heap_bytes instead of slipping past paced vm_heap_point_slot.
+        let rt1: Runtime = rt_new()
+        let lim1: VmLimits = diag_limits_default()
+        lim1.has_max_heap_bytes = true
+        lim1.max_heap_bytes = 4_194_304u64
+        assert rt_set_limits(mut rt1, lim1) is .None
+        assert rt_session_start(mut rt1, """
+const o = {}, keep = [];
+for (let i = 0; i < 10000; i++) o['k' + i] = 1;
+({ grow: function () { for (let i = 0; i < 40; i++) keep.push(Object.assign({}, o)); return 1; } })
+""").ok
+        let g1: OutcomeData = rt_session_call(mut rt1, "grow", "[]")
+        assert !g1.ok && g1.error.kind == ps.DIAG_MEMORY_LIMIT_EXCEEDED
+        assert rt1.active_vm.temp_roots.len() == 0u64
+
+        // 2. Array.from({ length: N }) where N * 16 >= slack must not let a pre-fill measurement
+        //    of the empty output array zero `meter.spent` and skip the post-fill check.
+        let rt2: Runtime = rt_new()
+        let lim2: VmLimits = diag_limits_default()
+        lim2.has_max_heap_bytes = true
+        lim2.max_heap_bytes = 4_194_304u64
+        assert rt_set_limits(mut rt2, lim2) is .None
+        assert rt_session_start(mut rt2, """
+let a = null, b = null;
+({ grow: function () { a = Array.from({ length: 200000 }); b = Array.from({ length: 200000 }); return 1; } })
+""").ok
+        let g2: OutcomeData = rt_session_call(mut rt2, "grow", "[]")
+        assert !g2.ok && g2.error.kind == ps.DIAG_MEMORY_LIMIT_EXCEEDED
+
+        // 3. Dense Array.from(src) with the same shape also trips max_heap_bytes.
+        let rt3: Runtime = rt_new()
+        assert rt_set_limits(mut rt3, lim2) is .None
+        assert rt_session_start(mut rt3, """
+const src = Array.from({ length: 150000 });
+let b = null;
+({ grow: function () { b = Array.from(src); return 1; } })
+""").ok
+        let g3: OutcomeData = rt_session_call(mut rt3, "grow", "[]")
+        assert !g3.ok && g3.error.kind == ps.DIAG_MEMORY_LIMIT_EXCEEDED
+    }
+}

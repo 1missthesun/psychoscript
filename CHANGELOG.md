@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Blood: charged the heap meter (and checked `vm_budget_point` with `temp_roots`) in the plain-object `Object.assign`
+  fast path; changed `bi_arr_bytes` to `HEAP_ELEMENT_BYTES` (16 bytes) and preserved pending pre-fill charges across
+  `bi_arr_charge` and `Array.from` so `max_heap_bytes` cannot be skipped after an empty-array measurement; charged
+  regex capture elements in `String.prototype.split` and `matchAll`; and kept labeled thenable resolution slots rooted
+  across `lbl_decide`.
+
 - Blood: moved temporary session-drain promise roots off `vm.module_roots` onto a dedicated LIFO `vm.temp_roots` (and
   traced `vm.modules_loaded` / `vm.module_ns_cache` directly) so async `import()` / `require()` caches survive GC;
   rooted `pid` and `value` across `prom_resolve` / `prom_read_then` after claiming a promise resolver (and guarded
