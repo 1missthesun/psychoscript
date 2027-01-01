@@ -59,25 +59,63 @@ priv const SNAP_MAX_CONSOLE_INDENT: u64 = 64u64
 /// than read from a clock, so writing a snapshot never needs `Clock` and the restore can carry the
 /// remaining budget across a process boundary.
 priv fn snap_to_bytes(vm: Vm) -> Result<Vec<u8>, str> {
+    snap_to_bytes_bounded(vm, std.u64.MAX)
+}
+
+@inline
+priv fn snap_sat_add(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
+/// Strictly conservative O(1) lower bound on the serialized byte length of `vm` (header included).
+priv fn snap_lower_bound(vm: Vm) -> u64 {
+    let n: u64 = SNAP_HEADER_BYTES
+    n = snap_sat_add(n, vm.program.source.len())
+    n = snap_sat_add(n, vm.program.module_name.len())
+    n = snap_sat_add(n, vm.metadata_json.len())
+    if vm.repl.enabled {
+        n = snap_sat_add(n, vm.repl.sources_bytes)
+    }
+    let str_base: u64 = vm.strs.base_count.to_u64()
+    if vm.strs.entries.len() > str_base {
+        n = snap_sat_add(n, vm.strs.entries.len() - str_base)
+    }
+    let obj_base: u64 = vm.heap.builtin_watermark.to_u64()
+    if vm.heap.objs.len() > obj_base {
+        n = snap_sat_add(n, vm.heap.objs.len() - obj_base)
+    }
+    snap_sat_add(n, vm.cells.len())
+}
+
+/// Serializes `vm` as a "PSB1" snapshot into a single buffer, aborting as soon as the output
+/// (including the 16-byte header) would exceed `max_bytes`.
+priv fn snap_to_bytes_bounded(vm: Vm, max_bytes: u64) -> Result<Vec<u8>, str> {
     if vm.has_fatal {
         return .Err("Cannot snapshot a fatal runtime.")
     }
     if vm.repl.enabled && vm.extra_mod_names.len() != vm.repl.sources.len() {
         return .Err("Cannot snapshot a REPL session after loading dynamic modules.")
     }
-    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
-    snap_write_state(mut body, vm)
-    let csum: u64 = snap_fnv_bytes(body)
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len() + SNAP_HEADER_BYTES)
+    if snap_lower_bound(vm) > max_bytes {
+        return .Err("Snapshot exceeds maximum size of ${max_bytes} bytes.")
+    }
+    let init_cap: u64 = if max_bytes < 1024u64 { max_bytes } else { 1024u64 }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(init_cap)
     out.push_byte(SNAP_MAGIC_0)
     out.push_byte(SNAP_MAGIC_1)
     out.push_byte(SNAP_MAGIC_2)
     out.push_byte(SNAP_MAGIC_3)
     let ver: u32 = if vm.repl.enabled { SNAP_VERSION_REPL } else { SNAP_VERSION }
     out.push_u32_le(ver)
-    out.push_u64_le(csum)
-    out.push_str(body.to_str() ?? "")
-    .Ok(out.into_vec())
+    // Reserve 8 bytes for the payload checksum and patch them in place once encoding finishes.
+    out.push_u64_le(0u64)
+    if !snap_write_state(mut out, vm, max_bytes) || out.len() > max_bytes {
+        return .Err("Snapshot exceeds maximum size of ${max_bytes} bytes.")
+    }
+    let csum: u64 = snap_fnv_bytes_from(out, SNAP_HEADER_BYTES)
+    let vec: Vec<u8> = out.into_vec()
+    snap_put_u64_le(mut vec, 8u64, csum)
+    .Ok(vec)
 }
 
 /// Restores a VM from bytes `snap_to_bytes` wrote: header and checksum first, then built-ins,
@@ -115,17 +153,30 @@ priv fn snap_fnv_step(h: u64, x: u8) -> u64 {
     (h ^ x.to_u64()) * SNAP_FNV_PRIME
 }
 
-/// The FNV-1a hash of every byte `b` holds.
+/// The FNV-1a hash of `b`'s bytes starting at `start`.
 @overflow(wrap)
-priv fn snap_fnv_bytes(b: std.bytes.Bytes) -> u64 {
+priv fn snap_fnv_bytes_from(b: std.bytes.Bytes, start: u64) -> u64 {
     let h: u64 = SNAP_FNV_OFFSET
     let n: u64 = b.len()
-    let i: u64 = 0u64
+    let i: u64 = start
     while i < n {
         h = snap_fnv_step(h, b.byte(i))
         i += 1u64
     }
     h
+}
+
+/// Writes `x` in little-endian order into `v[at..at + 8]`.
+@overflow(wrap)
+priv fn snap_put_u64_le(mut v: Vec<u8>, at: u64, x: u64) {
+    v[at] = (x & 0xffu64).to_u8()
+    v[at + 1u64] = ((x >> 8u64) & 0xffu64).to_u8()
+    v[at + 2u64] = ((x >> 16u64) & 0xffu64).to_u8()
+    v[at + 3u64] = ((x >> 24u64) & 0xffu64).to_u8()
+    v[at + 4u64] = ((x >> 32u64) & 0xffu64).to_u8()
+    v[at + 5u64] = ((x >> 40u64) & 0xffu64).to_u8()
+    v[at + 6u64] = ((x >> 48u64) & 0xffu64).to_u8()
+    v[at + 7u64] = ((x >> 56u64) & 0xffu64).to_u8()
 }
 
 /// The FNV-1a hash of `s`'s UTF-8 bytes.

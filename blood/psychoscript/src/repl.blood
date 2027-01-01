@@ -97,6 +97,8 @@ priv struct ReplState {
     next_source: u64
     host_globals: Vec<str>
     sources: Vec<ReplSource>
+    /// Monotonic sum of `id.len() + code.len()` across `sources` (O(1) snapshot lower bound).
+    sources_bytes: u64
     bindings: Vec<ReplBinding>
     orphans: Vec<ReplOrphan>
     in_flight: bool
@@ -112,6 +114,7 @@ priv fn repl_state_new() -> ReplState {
         next_source: 1u64
         host_globals: []
         sources: []
+        sources_bytes: 0u64
         bindings: []
         orphans: []
         in_flight: false
@@ -281,47 +284,49 @@ priv fn repl_take_orphan(mut st: ReplState, name: str, kind: u8) -> Option<u32> 
     .Some(cid)
 }
 
+priv fn repl_take_fatal(mut vm: Vm) -> Diagnostic {
+    let d: Diagnostic = vm.fatal.clone()
+    vm.has_fatal = false
+    vm.fatal = diag_new(DIAG_EXECUTION_FAILURE, "")
+    d
+}
+
 /// Parses `cell_bindings_json` into `(name, value)` pairs, skipping protected host globals so
-/// host globals always win over per-cell bindings.
-priv fn repl_parse_cell_bindings(mut vm: Vm, json: str) -> Result<Vec<(str, Slot)>, str> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+/// host globals always win over per-cell bindings. Preserves `vm.fatal` (including its `kind`)
+/// when a limit trips during parsing or hydration.
+priv fn repl_parse_cell_bindings(mut vm: Vm, json: str) -> Result<Vec<(str, Slot)>, Diagnostic> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let out: Vec<(str, Slot)> = []
     if json.len() == 0u64 { return .Ok(out) }
     let text: str = std.text.trim(json)
     if text.len() == 0u64 || text == "null" { return .Ok(out) }
-    if text.byte(0u64) != 0x7bu8 { return .Err("Bindings must be a JSON object.") }
+    if text.byte(0u64) != 0x7bu8 { return .Err(diag_new(DIAG_EXECUTION_FAILURE, "Bindings must be a JSON object.")) }
     let parsed: Option<Slot> = bi_json_parse_str(mut vm, text)
     if vm.has_fatal {
-        let fmsg: str = vm.fatal.message.clone()
-        vm.has_fatal = false
-        vm.fatal = diag_new(DIAG_EXECUTION_FAILURE, "")
-        return .Err(fmsg)
+        return .Err(repl_take_fatal(mut vm))
     }
     let raw_obj: Slot = match parsed {
         .Some(x) => x,
-        .None => return .Err("Bindings are not valid JSON."),
+        .None => return .Err(diag_new(DIAG_EXECUTION_FAILURE, "Bindings are not valid JSON.")),
     }
-    if !val_is_obj(raw_obj) { return .Err("Bindings must be a JSON object.") }
+    if !val_is_obj(raw_obj) { return .Err(diag_new(DIAG_EXECUTION_FAILURE, "Bindings must be a JSON object.")) }
     let obj: Slot = if text.contains("__ps_labeled") {
         let h: Slot = lbl_hydrate_from_host_slot(mut vm, raw_obj, "Bindings", 0u32)
         if vm.has_fatal {
-            let fmsg: str = vm.fatal.message.clone()
-            vm.has_fatal = false
-            vm.fatal = diag_new(DIAG_EXECUTION_FAILURE, "")
-            return .Err(fmsg)
+            return .Err(repl_take_fatal(mut vm))
         }
         if vm.has_exception {
             let emsg: str = rt_show_err_msg(vm, vm.exception)
             vm.has_exception = false
             vm.exception = SLOT_UNDEF
-            return .Err(emsg)
+            return .Err(diag_new(DIAG_EXECUTION_FAILURE, emsg))
         }
         h
     } else {
         raw_obj
     }
-    if !val_is_obj(obj) { return .Err("Bindings must be a JSON object.") }
+    if !val_is_obj(obj) { return .Err(diag_new(DIAG_EXECUTION_FAILURE, "Bindings must be a JSON object.")) }
     let id: u32 = val_as_id(obj)
-    if ops_obj_kind(vm, id) != KIND_ORDINARY { return .Err("Bindings must be a JSON object.") }
+    if ops_obj_kind(vm, id) != KIND_ORDINARY { return .Err(diag_new(DIAG_EXECUTION_FAILURE, "Bindings must be a JSON object.")) }
     let keys: Vec<PropKey> = ops_own_keys_canonical(vm, id, false, false)
     let i: u64 = 0u64
     let n: u64 = keys.len()
@@ -330,16 +335,19 @@ priv fn repl_parse_cell_bindings(mut vm: Vm, json: str) -> Result<Vec<(str, Slot
         let name: str = str_get_utf8(vm.strs, key.key)
         if !repl_has_str(vm.repl.host_globals, name) {
             let got: Option<Slot> = ops_get_prop(mut vm, obj, key.key, false)
-            if vm.has_fatal || vm.has_exception {
-                vm.has_fatal = false
-                vm.fatal = diag_new(DIAG_EXECUTION_FAILURE, "")
+            if vm.has_fatal {
                 vm.has_exception = false
                 vm.exception = SLOT_UNDEF
-                return .Err("A binding could not be read.")
+                return .Err(repl_take_fatal(mut vm))
+            }
+            if vm.has_exception {
+                vm.has_exception = false
+                vm.exception = SLOT_UNDEF
+                return .Err(diag_new(DIAG_EXECUTION_FAILURE, "A binding could not be read."))
             }
             let value: Slot = match got {
                 .Some(x) => x,
-                .None => return .Err("A binding could not be read."),
+                .None => return .Err(diag_new(DIAG_EXECUTION_FAILURE, "A binding could not be read.")),
             }
             out.push((name, value))
         }
@@ -750,10 +758,10 @@ priv fn rt_repl_eval_mode(mut rt: Runtime, source: str, cell_bindings_json: str,
     repl_sync_limits(mut rt.active_vm, rt.limits)
 
     // Parse per-cell bindings first (host globals are filtered out so they win).
-    let parsed_cb: Result<Vec<(str, Slot)>, str> = repl_parse_cell_bindings(mut rt.active_vm, cell_bindings_json)
+    let parsed_cb: Result<Vec<(str, Slot)>, Diagnostic> = repl_parse_cell_bindings(mut rt.active_vm, cell_bindings_json)
     let cell_bindings: Vec<(str, Slot)> = match parsed_cb {
         .Ok(v) => v,
-        .Err(msg) => return rt_fail(mut rt, msg),
+        .Err(d) => return rt_finish_error(mut rt, d),
     }
 
     // Exclude names temporarily shadowed by per-cell bindings from `compile_outer` so direct reads
@@ -909,6 +917,10 @@ priv fn rt_repl_eval_mode(mut rt: Runtime, source: str, cell_bindings_json: str,
 
     // Commit source record and merge compiled prototypes into the persistent VM program.
     rt.active_vm.repl.next_source = counter + 1u64
+    rt.active_vm.repl.sources_bytes = snap_sat_add(
+        rt.active_vm.repl.sources_bytes,
+        snap_sat_add(cell_id.len(), source.len()),
+    )
     rt.active_vm.repl.sources.push(ReplSource {
         id: cell_id.clone()
         code: source.clone()

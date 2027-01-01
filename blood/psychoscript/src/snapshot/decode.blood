@@ -3782,11 +3782,18 @@ priv fn snap_r_repl(mut r: SnapReader, mut vm: Vm, move sources: Vec<ReplSource>
     }
 
     if !snap_r_obj_close(mut r) || !r.ok { return .Some(snap_bad_payload()) }
+    let sources_bytes: u64 = 0u64
+    let sbi: u64 = 0u64
+    while sbi < sources.len() {
+        sources_bytes = snap_sat_add(sources_bytes, snap_sat_add(sources[sbi].id.len(), sources[sbi].code.len()))
+        sbi += 1u64
+    }
     vm.repl = ReplState {
         enabled: true
         next_source: next_source
         host_globals: host_globals
         sources: sources
+        sources_bytes: sources_bytes
         bindings: bindings
         orphans: orphans
         in_flight: in_flight

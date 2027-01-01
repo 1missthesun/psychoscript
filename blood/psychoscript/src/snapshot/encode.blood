@@ -3,6 +3,25 @@ namespace ps
 
 // -- JSON writer: every push goes into one Bytes ------------------------------------------
 
+/// Byte budget for bounded snapshot encoding (counts the 16-byte header already in `b`).
+@derive(Copy)
+priv struct SnapCap {
+    limit: u64
+    over: bool
+}
+
+/// Marks `cap.over` and returns `true` when `b` cannot hold `extra` more bytes within `cap.limit`.
+@inline
+priv fn snap_cap_exceeded(b: std.bytes.Bytes, mut cap: SnapCap, extra: u64) -> bool {
+    if cap.over { return true }
+    let len: u64 = b.len()
+    if len > cap.limit || extra > cap.limit - len {
+        cap.over = true
+        return true
+    }
+    false
+}
+
 priv fn snap_w_bool(mut b: std.bytes.Bytes, x: bool) {
     if x {
         b.push_str("true")
@@ -24,6 +43,13 @@ priv fn snap_w_hex4(mut b: std.bytes.Bytes, v: u16) {
 /// `s` as a quoted JSON string. Control characters, the quote and the backslash are escaped;
 /// UTF-8 text (which a Blood `str` always is) passes through byte for byte.
 priv fn snap_w_escaped(mut b: std.bytes.Bytes, s: str) {
+    let cap: SnapCap = SnapCap { limit: std.u64.MAX, over: false }
+    snap_w_escaped_cap(mut b, mut cap, s)
+}
+
+/// Bounded `snap_w_escaped`: refuses before copying when `s` cannot fit in `cap.limit`.
+priv fn snap_w_escaped_cap(mut b: std.bytes.Bytes, mut cap: SnapCap, s: str) {
+    if snap_cap_exceeded(b, mut cap, snap_sat_add(s.len(), 2u64)) { return }
     b.push_byte(0x22u8)
     let start: u64 = 0u64
     let i: u64 = 0u64
@@ -31,6 +57,7 @@ priv fn snap_w_escaped(mut b: std.bytes.Bytes, s: str) {
         let c: u8 = s.byte(i)
         if c == 0x22u8 || c == 0x5cu8 || c < 0x20u8 {
             if i > start {
+                if snap_cap_exceeded(b, mut cap, i - start) { return }
                 b.push_str_range(s, start, i - start)
             }
             if c == 0x22u8 {
@@ -40,6 +67,7 @@ priv fn snap_w_escaped(mut b: std.bytes.Bytes, s: str) {
             } else {
                 snap_w_hex4(mut b, c.to_u16())
             }
+            if snap_cap_exceeded(b, mut cap, 0u64) { return }
             i += 1u64
             start = i
         } else {
@@ -47,16 +75,22 @@ priv fn snap_w_escaped(mut b: std.bytes.Bytes, s: str) {
         }
     }
     if s.len() > start {
+        if snap_cap_exceeded(b, mut cap, s.len() - start) { return }
         b.push_str_range(s, start, s.len() - start)
     }
     b.push_byte(0x22u8)
+    if snap_cap_exceeded(b, mut cap, 0u64) { return }
 }
 
 /// The bytes of `d` as a lowercase hex string, quoted.
 @overflow(wrap)
-priv fn snap_w_hex(mut b: std.bytes.Bytes, d: Vec<u8>) {
-    b.push_byte(0x22u8)
+priv fn snap_w_hex(mut b: std.bytes.Bytes, mut cap: SnapCap, d: Vec<u8>) {
     let n: u64 = d.len()
+    if n > cap.limit / 2u64 || snap_cap_exceeded(b, mut cap, snap_sat_add(n * 2u64, 2u64)) {
+        cap.over = true
+        return
+    }
+    b.push_byte(0x22u8)
     let i: u64 = 0u64
     while i < n {
         b.push_byte(std.enc.hex_digit_lower((d[i] >> 4u8).to_u64()))
@@ -66,11 +100,13 @@ priv fn snap_w_hex(mut b: std.bytes.Bytes, d: Vec<u8>) {
     b.push_byte(0x22u8)
 }
 
-priv fn snap_w_slots(mut b: std.bytes.Bytes, v: Vec<Slot>) {
-    b.push_byte(0x5bu8)
+priv fn snap_w_slots(mut b: std.bytes.Bytes, mut cap: SnapCap, v: Vec<Slot>) {
     let n: u64 = v.len()
+    if snap_cap_exceeded(b, mut cap, n) { return }
+    b.push_byte(0x5bu8)
     let i: u64 = 0u64
     while i < n {
+        if snap_cap_exceeded(b, mut cap, 0u64) { return }
         if i > 0u64 {
             b.push_byte(0x2cu8)
         }
@@ -80,11 +116,13 @@ priv fn snap_w_slots(mut b: std.bytes.Bytes, v: Vec<Slot>) {
     b.push_byte(0x5du8)
 }
 
-priv fn snap_w_u32s(mut b: std.bytes.Bytes, v: Vec<u32>) {
-    b.push_byte(0x5bu8)
+priv fn snap_w_u32s(mut b: std.bytes.Bytes, mut cap: SnapCap, v: Vec<u32>) {
     let n: u64 = v.len()
+    if snap_cap_exceeded(b, mut cap, n) { return }
+    b.push_byte(0x5bu8)
     let i: u64 = 0u64
     while i < n {
+        if snap_cap_exceeded(b, mut cap, 0u64) { return }
         if i > 0u64 {
             b.push_byte(0x2cu8)
         }
@@ -94,11 +132,13 @@ priv fn snap_w_u32s(mut b: std.bytes.Bytes, v: Vec<u32>) {
     b.push_byte(0x5du8)
 }
 
-priv fn snap_w_u16s(mut b: std.bytes.Bytes, v: Vec<u16>) {
-    b.push_byte(0x5bu8)
+priv fn snap_w_u16s(mut b: std.bytes.Bytes, mut cap: SnapCap, v: Vec<u16>) {
     let n: u64 = v.len()
+    if snap_cap_exceeded(b, mut cap, n) { return }
+    b.push_byte(0x5bu8)
     let i: u64 = 0u64
     while i < n {
+        if snap_cap_exceeded(b, mut cap, 0u64) { return }
         if i > 0u64 {
             b.push_byte(0x2cu8)
         }
@@ -108,25 +148,29 @@ priv fn snap_w_u16s(mut b: std.bytes.Bytes, v: Vec<u16>) {
     b.push_byte(0x5du8)
 }
 
-priv fn snap_w_strs(mut b: std.bytes.Bytes, v: Vec<str>) {
-    b.push_byte(0x5bu8)
+priv fn snap_w_strs(mut b: std.bytes.Bytes, mut cap: SnapCap, v: Vec<str>) {
     let n: u64 = v.len()
+    if snap_cap_exceeded(b, mut cap, n) { return }
+    b.push_byte(0x5bu8)
     let i: u64 = 0u64
     while i < n {
+        if snap_cap_exceeded(b, mut cap, 0u64) { return }
         if i > 0u64 {
             b.push_byte(0x2cu8)
         }
-        snap_w_escaped(mut b, v[i])
+        snap_w_escaped_cap(mut b, mut cap, v[i])
         i += 1u64
     }
     b.push_byte(0x5du8)
 }
 
-priv fn snap_w_handlers(mut b: std.bytes.Bytes, v: Vec<Handler>) {
-    b.push_byte(0x5bu8)
+priv fn snap_w_handlers(mut b: std.bytes.Bytes, mut cap: SnapCap, v: Vec<Handler>) {
     let n: u64 = v.len()
+    if snap_cap_exceeded(b, mut cap, n) { return }
+    b.push_byte(0x5bu8)
     let i: u64 = 0u64
     while i < n {
+        if snap_cap_exceeded(b, mut cap, 0u64) { return }
         if i > 0u64 {
             b.push_byte(0x2cu8)
         }
@@ -145,11 +189,13 @@ priv fn snap_w_handlers(mut b: std.bytes.Bytes, v: Vec<Handler>) {
     b.push_byte(0x5du8)
 }
 
-priv fn snap_w_props(mut b: std.bytes.Bytes, v: Vec<Prop>) {
-    b.push_byte(0x5bu8)
+priv fn snap_w_props(mut b: std.bytes.Bytes, mut cap: SnapCap, v: Vec<Prop>) {
     let n: u64 = v.len()
+    if snap_cap_exceeded(b, mut cap, n) { return }
+    b.push_byte(0x5bu8)
     let i: u64 = 0u64
     while i < n {
+        if snap_cap_exceeded(b, mut cap, 0u64) { return }
         if i > 0u64 {
             b.push_byte(0x2cu8)
         }
@@ -184,20 +230,21 @@ priv fn snap_w_reaction(mut b: std.bytes.Bytes, x: Reaction) {
     b.push_byte(0x5du8)
 }
 
-priv fn snap_w_saved(mut b: std.bytes.Bytes, f: SavedFrame) {
+priv fn snap_w_saved(mut b: std.bytes.Bytes, mut cap: SnapCap, f: SavedFrame) {
+    if snap_cap_exceeded(b, mut cap, 0u64) { return }
     b.push_byte(0x7bu8)
     b.push_str("\"proto_id\":")
     b.push_u64(f.proto_id.to_u64())
     b.push_str(",\"pc\":")
     b.push_u64(f.pc.to_u64())
     b.push_str(",\"locals\":")
-    snap_w_slots(mut b, f.locals)
+    snap_w_slots(mut b, mut cap, f.locals)
     b.push_str(",\"upvals\":")
-    snap_w_u32s(mut b, f.upvals)
+    snap_w_u32s(mut b, mut cap, f.upvals)
     b.push_str(",\"stack\":")
-    snap_w_slots(mut b, f.stack)
+    snap_w_slots(mut b, mut cap, f.stack)
     b.push_str(",\"h\":")
-    snap_w_handlers(mut b, f.handlers)
+    snap_w_handlers(mut b, mut cap, f.handlers)
     b.push_str(",\"this\":")
     b.push_u64(f.this_val.raw)
     b.push_str(",\"callee\":")
@@ -215,12 +262,13 @@ priv fn snap_w_saved(mut b: std.bytes.Bytes, f: SavedFrame) {
 
 // -- capture ------------------------------------------------------------------------------
 
-priv fn snap_write_state(mut b: std.bytes.Bytes, vm: Vm) {
+priv fn snap_write_state(mut b: std.bytes.Bytes, vm: Vm, max_bytes: u64) -> bool {
+    let cap: SnapCap = SnapCap { limit: max_bytes, over: false }
     b.push_byte(0x7bu8)
     b.push_str("\"source\":")
-    snap_w_escaped(mut b, vm.program.source)
+    snap_w_escaped_cap(mut b, mut cap, vm.program.source)
     b.push_str(",\"module_name\":")
-    snap_w_escaped(mut b, vm.program.module_name)
+    snap_w_escaped_cap(mut b, mut cap, vm.program.module_name)
     b.push_str(",\"source_hash\":")
     b.push_u64(snap_fnv_str(vm.program.source))
     b.push_str(",\"steps\":")
@@ -228,42 +276,55 @@ priv fn snap_write_state(mut b: std.bytes.Bytes, vm: Vm) {
     b.push_str(",\"rng_state\":")
     b.push_u64(vm.rng_state)
     b.push_str(",\"metadata_json\":")
-    snap_w_escaped(mut b, vm.metadata_json)
+    snap_w_escaped_cap(mut b, mut cap, vm.metadata_json)
     b.push_str(",\"logs\":")
-    snap_w_strs(mut b, vm.logs)
+    snap_w_strs(mut b, mut cap, vm.logs)
+    if cap.over { return false }
     b.push_str(",\"dropped_logs\":")
     b.push_u64(vm.dropped_logs)
-    snap_w_console(mut b, vm.console)
+    snap_w_console(mut b, mut cap, vm.console)
+    if cap.over { return false }
     b.push_str(",\"builtin_watermark\":")
     b.push_u64(vm.heap.builtin_watermark.to_u64())
     b.push_str(",\"str_base\":")
     b.push_u64(vm.strs.base_count.to_u64())
     b.push_str(",\"user_strs\":")
-    snap_w_user_strs(mut b, vm)
+    snap_w_user_strs(mut b, mut cap, vm)
+    if cap.over { return false }
     if vm.repl.enabled {
         b.push_str(",\"repl_sources\":")
-        snap_w_repl_sources(mut b, vm.repl.sources)
+        snap_w_repl_sources(mut b, mut cap, vm.repl.sources)
+        if cap.over { return false }
     }
     b.push_str(",\"user_bigints\":")
-    snap_w_bigints(mut b, vm)
+    snap_w_bigints(mut b, mut cap, vm)
+    if cap.over { return false }
     b.push_str(",\"user_accessors\":")
-    snap_w_accessors(mut b, vm)
+    snap_w_accessors(mut b, mut cap, vm)
+    if cap.over { return false }
     b.push_str(",\"user_objs\":")
-    snap_w_objs(mut b, vm)
+    snap_w_objs(mut b, mut cap, vm)
+    if cap.over { return false }
     if vm.heap.combinators.len() > 0u64 {
         b.push_str(",\"combinators\":")
-        snap_w_combinators(mut b, vm)
+        snap_w_combinators(mut b, mut cap, vm)
+        if cap.over { return false }
     }
     b.push_str(",\"cells\":")
-    snap_w_slots(mut b, vm.cells)
+    snap_w_slots(mut b, mut cap, vm.cells)
+    if cap.over { return false }
     b.push_str(",\"globals\":")
-    snap_w_globals(mut b, vm)
+    snap_w_globals(mut b, mut cap, vm)
+    if cap.over { return false }
     b.push_str(",\"coroutines\":")
-    snap_w_coroutines(mut b, vm)
+    snap_w_coroutines(mut b, mut cap, vm)
+    if cap.over { return false }
     b.push_str(",\"jobs\":")
-    snap_w_jobs(mut b, vm)
+    snap_w_jobs(mut b, mut cap, vm)
+    if cap.over { return false }
     b.push_str(",\"pending_calls\":")
-    snap_w_pending_calls(mut b, vm)
+    snap_w_pending_calls(mut b, mut cap, vm)
+    if cap.over { return false }
     b.push_str(",\"session_exports\":")
     b.push_u64(vm.session_exports.raw)
     b.push_str(",\"program_done\":")
@@ -302,25 +363,29 @@ priv fn snap_write_state(mut b: std.bytes.Bytes, vm: Vm) {
     }
     if vm.labels.live {
         b.push_str(",\"labels\":")
-        snap_w_labels(mut b, vm.labels)
+        snap_w_labels(mut b, mut cap, vm.labels)
+        if cap.over { return false }
     }
     if vm.repl.enabled {
+        if snap_cap_exceeded(b, mut cap, 0u64) { return false }
         b.push_str(",\"repl\":")
-        snap_w_repl(mut b, vm.repl)
+        snap_w_repl(mut b, mut cap, vm.repl)
     }
     b.push_byte(0x7du8)
+    !cap.over && b.len() <= max_bytes
 }
 
-priv fn snap_w_labels(mut b: std.bytes.Bytes, st: LabelState) {
+priv fn snap_w_labels(mut b: std.bytes.Bytes, mut cap: SnapCap, st: LabelState) {
     b.push_byte(0x7bu8)
     b.push_str("\"sets\":[")
     let n: u64 = st.table.sets.len()
     for i in 0..n {
+        if snap_cap_exceeded(b, mut cap, 0u64) { return }
         if i > 0u64 { b.push_byte(0x2cu8) }
         b.push_byte(0x7bu8)
         if st.table.sets[i].kind == LBL_SET_FLAT {
             b.push_str("\"f\":")
-            snap_w_strs(mut b, st.table.sets[i].labels)
+            snap_w_strs(mut b, mut cap, st.table.sets[i].labels)
         } else {
             b.push_str("\"u\":[")
             b.push_u64(st.table.sets[i].left.to_u64())
@@ -335,28 +400,29 @@ priv fn snap_w_labels(mut b: std.bytes.Bytes, st: LabelState) {
     b.push_byte(0x7du8)
 }
 
-priv fn snap_w_console(mut b: std.bytes.Bytes, c: ConsoleState) {
+priv fn snap_w_console(mut b: std.bytes.Bytes, mut cap: SnapCap, c: ConsoleState) {
     b.push_str(",\"console\":")
     b.push_byte(0x7bu8)
     b.push_str("\"counts\":")
-    snap_w_pairs_u64(mut b, c.counts.keys(), c.counts.values())
+    snap_w_pairs_u64(mut b, mut cap, c.counts.keys(), c.counts.values())
     b.push_str(",\"timers\":")
-    snap_w_pairs_i64(mut b, c.timers.keys(), c.timers.values())
+    snap_w_pairs_i64(mut b, mut cap, c.timers.keys(), c.timers.values())
     b.push_str(",\"indent\":")
     b.push_u64(c.indent.to_u64())
     b.push_byte(0x7du8)
 }
 
-priv fn snap_w_pairs_u64(mut b: std.bytes.Bytes, ks: Vec<str>, vs: Vec<u64>) {
+priv fn snap_w_pairs_u64(mut b: std.bytes.Bytes, mut cap: SnapCap, ks: Vec<str>, vs: Vec<u64>) {
     b.push_byte(0x5bu8)
     let n: u64 = ks.len()
     let i: u64 = 0u64
     while i < n {
+        if snap_cap_exceeded(b, mut cap, 0u64) { return }
         if i > 0u64 {
             b.push_byte(0x2cu8)
         }
         b.push_byte(0x5bu8)
-        snap_w_escaped(mut b, ks[i])
+        snap_w_escaped_cap(mut b, mut cap, ks[i])
         b.push_byte(0x2cu8)
         b.push_u64(vs[i])
         b.push_byte(0x5du8)
@@ -365,16 +431,17 @@ priv fn snap_w_pairs_u64(mut b: std.bytes.Bytes, ks: Vec<str>, vs: Vec<u64>) {
     b.push_byte(0x5du8)
 }
 
-priv fn snap_w_pairs_i64(mut b: std.bytes.Bytes, ks: Vec<str>, vs: Vec<i64>) {
+priv fn snap_w_pairs_i64(mut b: std.bytes.Bytes, mut cap: SnapCap, ks: Vec<str>, vs: Vec<i64>) {
     b.push_byte(0x5bu8)
     let n: u64 = ks.len()
     let i: u64 = 0u64
     while i < n {
+        if snap_cap_exceeded(b, mut cap, 0u64) { return }
         if i > 0u64 {
             b.push_byte(0x2cu8)
         }
         b.push_byte(0x5bu8)
-        snap_w_escaped(mut b, ks[i])
+        snap_w_escaped_cap(mut b, mut cap, ks[i])
         b.push_byte(0x2cu8)
         b.push_i64(vs[i])
         b.push_byte(0x5du8)
@@ -386,12 +453,13 @@ priv fn snap_w_pairs_i64(mut b: std.bytes.Bytes, ks: Vec<str>, vs: Vec<i64>) {
 /// Every string from `base_count` on, with the UTF-16 code units of any non-ASCII entry (which
 /// is also how a lone surrogate keeps its exact spelling). Built-in atoms below the base are
 /// recreated by `str_table_new` and never travel.
-priv fn snap_w_user_strs(mut b: std.bytes.Bytes, vm: Vm) {
+priv fn snap_w_user_strs(mut b: std.bytes.Bytes, mut cap: SnapCap, vm: Vm) {
     b.push_byte(0x5bu8)
     let base: u64 = vm.strs.base_count.to_u64()
     let n: u64 = vm.strs.entries.len()
     let i: u64 = base
     while i < n {
+        if snap_cap_exceeded(b, mut cap, 0u64) { return }
         if i > base {
             b.push_byte(0x2cu8)
         }
@@ -404,11 +472,12 @@ priv fn snap_w_user_strs(mut b: std.bytes.Bytes, vm: Vm) {
         let ascii: bool = vm.strs.entries[i].alive && vm.strs.entries[i].is_ascii
         snap_w_bool(mut b, ascii)
         if ascii {
+            if snap_cap_exceeded(b, mut cap, vm.strs.entries[i].utf8.len()) { return }
             b.push_str(",\"s\":")
-            snap_w_escaped(mut b, str_get_utf8(vm.strs, i.to_u32()))
+            snap_w_escaped_cap(mut b, mut cap, str_get_utf8(vm.strs, i.to_u32()))
         } else if vm.strs.entries[i].alive {
             b.push_str(",\"u16\":")
-            snap_w_u16s(mut b, vm.strs.entries[i].utf16)
+            snap_w_u16s(mut b, mut cap, vm.strs.entries[i].utf16)
         }
         if vm.repl.enabled && vm.strs.entries[i].alive {
             b.push_str(",\"int\":")
@@ -420,11 +489,12 @@ priv fn snap_w_user_strs(mut b: std.bytes.Bytes, vm: Vm) {
     b.push_byte(0x5du8)
 }
 
-priv fn snap_w_bigints(mut b: std.bytes.Bytes, vm: Vm) {
+priv fn snap_w_bigints(mut b: std.bytes.Bytes, mut cap: SnapCap, vm: Vm) {
     b.push_byte(0x5bu8)
     let n: u64 = vm.heap.bigints.len()
     let i: u64 = 0u64
     while i < n {
+        if snap_cap_exceeded(b, mut cap, 0u64) { return }
         if i > 0u64 {
             b.push_byte(0x2cu8)
         }
@@ -432,18 +502,19 @@ priv fn snap_w_bigints(mut b: std.bytes.Bytes, vm: Vm) {
         b.push_str("\"neg\":")
         snap_w_bool(mut b, vm.heap.bigints[i].neg)
         b.push_str(",\"limbs\":")
-        snap_w_u32s(mut b, vm.heap.bigints[i].limbs)
+        snap_w_u32s(mut b, mut cap, vm.heap.bigints[i].limbs)
         b.push_byte(0x7du8)
         i += 1u64
     }
     b.push_byte(0x5du8)
 }
 
-priv fn snap_w_accessors(mut b: std.bytes.Bytes, vm: Vm) {
+priv fn snap_w_accessors(mut b: std.bytes.Bytes, mut cap: SnapCap, vm: Vm) {
     b.push_byte(0x5bu8)
     let n: u64 = vm.heap.accessors.len()
     let i: u64 = 0u64
     while i < n {
+        if snap_cap_exceeded(b, mut cap, 0u64) { return }
         if i > 0u64 {
             b.push_byte(0x2cu8)
         }
@@ -458,7 +529,7 @@ priv fn snap_w_accessors(mut b: std.bytes.Bytes, vm: Vm) {
     b.push_byte(0x5du8)
 }
 
-priv fn snap_w_combinator(mut b: std.bytes.Bytes, vm: Vm, at: u64) {
+priv fn snap_w_combinator(mut b: std.bytes.Bytes, mut cap: SnapCap, vm: Vm, at: u64) {
     b.push_byte(0x7bu8)
     b.push_str("\"kind\":")
     b.push_u64(vm.heap.combinators[at].kind.to_u64())
@@ -468,7 +539,7 @@ priv fn snap_w_combinator(mut b: std.bytes.Bytes, vm: Vm, at: u64) {
         b.push_str(",\"promise\":")
         b.push_u64(vm.heap.combinators[at].promise_id.to_u64())
         b.push_str(",\"results\":")
-        snap_w_slots(mut b, vm.heap.combinators[at].results)
+        snap_w_slots(mut b, mut cap, vm.heap.combinators[at].results)
         b.push_str(",\"rem\":")
         b.push_u64(vm.heap.combinators[at].remaining.to_u64())
         b.push_str(",\"done\":false")
@@ -479,36 +550,38 @@ priv fn snap_w_combinator(mut b: std.bytes.Bytes, vm: Vm, at: u64) {
 /// Writes `vm.heap.combinators` in arena order. `heap_alloc_combinator` stores combinators outside
 /// `vm.heap.objs`, so `snap_w_objs` never visits them; finished slots are emitted blank because the
 /// collector stops rooting them once `done` is set.
-priv fn snap_w_combinators(mut b: std.bytes.Bytes, vm: Vm) {
+priv fn snap_w_combinators(mut b: std.bytes.Bytes, mut cap: SnapCap, vm: Vm) {
     b.push_byte(0x5bu8)
     let n: u64 = vm.heap.combinators.len()
     let i: u64 = 0u64
     while i < n {
+        if snap_cap_exceeded(b, mut cap, 0u64) { return }
         if i > 0u64 {
             b.push_byte(0x2cu8)
         }
-        snap_w_combinator(mut b, vm, i)
+        snap_w_combinator(mut b, mut cap, vm, i)
         i += 1u64
     }
     b.push_byte(0x5du8)
 }
 
-priv fn snap_w_objs(mut b: std.bytes.Bytes, vm: Vm) {
+priv fn snap_w_objs(mut b: std.bytes.Bytes, mut cap: SnapCap, vm: Vm) {
     b.push_byte(0x5bu8)
     let wm: u64 = vm.heap.builtin_watermark.to_u64()
     let n: u64 = vm.heap.objs.len()
     let i: u64 = wm
     while i < n {
+        if snap_cap_exceeded(b, mut cap, 0u64) { return }
         if i > wm {
             b.push_byte(0x2cu8)
         }
-        snap_w_one_obj(mut b, vm, i)
+        snap_w_one_obj(mut b, mut cap, vm, i)
         i += 1u64
     }
     b.push_byte(0x5du8)
 }
 
-priv fn snap_w_one_obj(mut b: std.bytes.Bytes, vm: Vm, id: u64) {
+priv fn snap_w_one_obj(mut b: std.bytes.Bytes, mut cap: SnapCap, vm: Vm, id: u64) {
     let alive: bool = vm.heap.objs[id].alive
     let kind: u8 = vm.heap.objs[id].kind
     let payload: u32 = vm.heap.objs[id].payload
@@ -526,19 +599,20 @@ priv fn snap_w_one_obj(mut b: std.bytes.Bytes, vm: Vm, id: u64) {
     b.push_str(",\"payload\":")
     b.push_u64(payload.to_u64())
     b.push_str(",\"props\":")
-    snap_w_props(mut b, vm.heap.objs[id].props)
+    snap_w_props(mut b, mut cap, vm.heap.objs[id].props)
+    if cap.over { return }
     if alive {
-        snap_w_obj_payload(mut b, vm, kind, payload)
+        snap_w_obj_payload(mut b, mut cap, vm, kind, payload)
     }
     b.push_byte(0x7du8)
 }
 
-priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, vm: Vm, kind: u8, payload: u32) {
+priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, mut cap: SnapCap, vm: Vm, kind: u8, payload: u32) {
     let at: u64 = payload.to_u64()
     if kind == KIND_ARRAY || kind == KIND_ARGUMENTS {
         b.push_str(",\"arr\":")
         if at < vm.heap.arrays.len() {
-            snap_w_slots(mut b, vm.heap.arrays[at])
+            snap_w_slots(mut b, mut cap, vm.heap.arrays[at])
         } else {
             b.push_str("[]")
         }
@@ -553,7 +627,7 @@ priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, vm: Vm, kind: u8, payload: u3
         b.push_str("\"proto_id\":")
         b.push_u64(vm.heap.closures[at].proto_id.to_u64())
         b.push_str(",\"upvals\":")
-        snap_w_u32s(mut b, vm.heap.closures[at].upvals)
+        snap_w_u32s(mut b, mut cap, vm.heap.closures[at].upvals)
         b.push_str(",\"this\":")
         b.push_u64(vm.heap.closures[at].bound_this.raw)
         b.push_str(",\"home\":")
@@ -599,13 +673,13 @@ priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, vm: Vm, kind: u8, payload: u3
         b.push_str(",\"this\":")
         b.push_u64(vm.heap.bounds[at].this_arg.raw)
         b.push_str(",\"args\":")
-        snap_w_slots(mut b, vm.heap.bounds[at].args)
+        snap_w_slots(mut b, mut cap, vm.heap.bounds[at].args)
         b.push_byte(0x7du8)
         return
     }
     if kind == KIND_MAP || kind == KIND_SET || kind == KIND_WEAKMAP || kind == KIND_WEAKSET {
         b.push_str(",\"entries\":")
-        snap_w_omap(mut b, vm, at)
+        snap_w_omap(mut b, mut cap, vm, at)
         return
     }
     if kind == KIND_PROMISE {
@@ -632,6 +706,7 @@ priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, vm: Vm, kind: u8, payload: u3
         let rn: u64 = vm.heap.promises[at].reactions.len()
         let ri: u64 = 0u64
         while ri < rn {
+            if snap_cap_exceeded(b, mut cap, 0u64) { return }
             if wrote_rx > 0u64 {
                 b.push_byte(0x2cu8)
             }
@@ -654,12 +729,13 @@ priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, vm: Vm, kind: u8, payload: u3
         b.push_str(",\"async\":")
         snap_w_bool(mut b, vm.heap.generators[at].is_async)
         b.push_str(",\"sf\":")
-        snap_w_saved(mut b, vm.heap.generators[at].saved)
+        snap_w_saved(mut b, mut cap, vm.heap.generators[at].saved)
         b.push_str(",\"q\":")
         b.push_byte(0x5bu8)
         let qn: u64 = vm.heap.generators[at].queue.len()
         let qi: u64 = 0u64
         while qi < qn {
+            if snap_cap_exceeded(b, mut cap, 0u64) { return }
             if qi > 0u64 {
                 b.push_byte(0x2cu8)
             }
@@ -685,7 +761,7 @@ priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, vm: Vm, kind: u8, payload: u3
         b.push_str(",\"sto\":")
         b.push_byte(0x7bu8)
         b.push_str("\"data\":")
-        snap_w_hex(mut b, vm.heap.storages[at].data)
+        snap_w_hex(mut b, mut cap, vm.heap.storages[at].data)
         b.push_str(",\"detached\":")
         snap_w_bool(mut b, vm.heap.storages[at].detached)
         b.push_str(",\"buffer\":")
@@ -750,7 +826,7 @@ priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, vm: Vm, kind: u8, payload: u3
         b.push_str(",\"stack\":")
         b.push_u64(vm.heap.errors[at].stack_str.to_u64())
         b.push_str(",\"host\":")
-        snap_w_escaped(mut b, vm.heap.errors[at].host_kind)
+        snap_w_escaped_cap(mut b, mut cap, vm.heap.errors[at].host_kind)
         b.push_str(",\"off\":")
         b.push_u64(vm.heap.errors[at].offset.to_u64())
         b.push_str(",\"has_off\":")
@@ -779,7 +855,7 @@ priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, vm: Vm, kind: u8, payload: u3
         b.push_str(",\"limit\":")
         b.push_u64(vm.heap.iters[at].limit)
         b.push_str(",\"keys\":")
-        snap_w_u32s(mut b, vm.heap.iters[at].extra_keys)
+        snap_w_u32s(mut b, mut cap, vm.heap.iters[at].extra_keys)
         b.push_str(",\"inner\":")
         b.push_u64(vm.heap.iters[at].inner_iter.raw)
         b.push_byte(0x7du8)
@@ -792,23 +868,23 @@ priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, vm: Vm, kind: u8, payload: u3
         b.push_str(",\"url\":")
         b.push_byte(0x7bu8)
         b.push_str("\"href\":")
-        snap_w_escaped(mut b, vm.heap.urls[at].href)
+        snap_w_escaped_cap(mut b, mut cap, vm.heap.urls[at].href)
         b.push_str(",\"protocol\":")
-        snap_w_escaped(mut b, vm.heap.urls[at].protocol)
+        snap_w_escaped_cap(mut b, mut cap, vm.heap.urls[at].protocol)
         b.push_str(",\"username\":")
-        snap_w_escaped(mut b, vm.heap.urls[at].username)
+        snap_w_escaped_cap(mut b, mut cap, vm.heap.urls[at].username)
         b.push_str(",\"password\":")
-        snap_w_escaped(mut b, vm.heap.urls[at].password)
+        snap_w_escaped_cap(mut b, mut cap, vm.heap.urls[at].password)
         b.push_str(",\"hostname\":")
-        snap_w_escaped(mut b, vm.heap.urls[at].hostname)
+        snap_w_escaped_cap(mut b, mut cap, vm.heap.urls[at].hostname)
         b.push_str(",\"port\":")
-        snap_w_escaped(mut b, vm.heap.urls[at].port)
+        snap_w_escaped_cap(mut b, mut cap, vm.heap.urls[at].port)
         b.push_str(",\"pathname\":")
-        snap_w_escaped(mut b, vm.heap.urls[at].pathname)
+        snap_w_escaped_cap(mut b, mut cap, vm.heap.urls[at].pathname)
         b.push_str(",\"search\":")
-        snap_w_escaped(mut b, vm.heap.urls[at].search)
+        snap_w_escaped_cap(mut b, mut cap, vm.heap.urls[at].search)
         b.push_str(",\"hash\":")
-        snap_w_escaped(mut b, vm.heap.urls[at].hash)
+        snap_w_escaped_cap(mut b, mut cap, vm.heap.urls[at].hash)
         b.push_str(",\"params\":")
         b.push_i64(vm.heap.urls[at].params_obj.to_i64())
         b.push_byte(0x7du8)
@@ -821,7 +897,7 @@ priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, vm: Vm, kind: u8, payload: u3
         b.push_str(",\"sp\":")
         b.push_byte(0x7bu8)
         b.push_str("\"entries\":")
-        snap_w_kvpairs(mut b, vm.heap.search_params[at].entries)
+        snap_w_kvpairs(mut b, mut cap, vm.heap.search_params[at].entries)
         b.push_str(",\"url\":")
         b.push_i64(vm.heap.search_params[at].url_obj.to_i64())
         b.push_byte(0x7du8)
@@ -834,7 +910,7 @@ priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, vm: Vm, kind: u8, payload: u3
         b.push_str(",\"hd\":")
         b.push_byte(0x7bu8)
         b.push_str("\"entries\":")
-        snap_w_kvpairs(mut b, vm.heap.headers[at].entries)
+        snap_w_kvpairs(mut b, mut cap, vm.heap.headers[at].entries)
         b.push_byte(0x7du8)
         return
     }
@@ -847,7 +923,7 @@ priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, vm: Vm, kind: u8, payload: u3
         b.push_str("\"idx\":")
         b.push_u64(vm.heap.namespaces[at].ns_idx.to_u64())
         b.push_str(",\"path\":")
-        snap_w_strs(mut b, vm.heap.namespaces[at].path)
+        snap_w_strs(mut b, mut cap, vm.heap.namespaces[at].path)
         b.push_byte(0x7du8)
         return
     }
@@ -858,7 +934,7 @@ priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, vm: Vm, kind: u8, payload: u3
         b.push_str(",\"td\":")
         b.push_byte(0x7bu8)
         b.push_str("\"enc\":")
-        snap_w_escaped(mut b, vm.heap.text_decoders[at].encoding)
+        snap_w_escaped_cap(mut b, mut cap, vm.heap.text_decoders[at].encoding)
         b.push_str(",\"fatal\":")
         snap_w_bool(mut b, vm.heap.text_decoders[at].fatal)
         b.push_str(",\"bom\":")
@@ -866,7 +942,7 @@ priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, vm: Vm, kind: u8, payload: u3
         b.push_str(",\"seen\":")
         snap_w_bool(mut b, vm.heap.text_decoders[at].bom_seen)
         b.push_str(",\"pending\":")
-        snap_w_hex(mut b, vm.heap.text_decoders[at].pending)
+        snap_w_hex(mut b, mut cap, vm.heap.text_decoders[at].pending)
         b.push_byte(0x7du8)
         return
     }
@@ -891,6 +967,7 @@ priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, vm: Vm, kind: u8, payload: u3
         b.push_str(",\"p\":[")
         let pn: u64 = vm.heap.labeled[at].parts.len()
         for pi in 0..pn {
+            if snap_cap_exceeded(b, mut cap, 0u64) { return }
             if pi > 0u64 { b.push_byte(0x2cu8) }
             b.push_byte(0x5bu8)
             b.push_u64(vm.heap.labeled[at].parts[pi].start.to_u64())
@@ -901,10 +978,11 @@ priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, vm: Vm, kind: u8, payload: u3
             b.push_byte(0x5du8)
         }
         b.push_str("],\"op\":")
-        snap_w_escaped(mut b, vm.heap.labeled[at].op)
+        snap_w_escaped_cap(mut b, mut cap, vm.heap.labeled[at].op)
         b.push_str(",\"in\":[")
         let inn: u64 = vm.heap.labeled[at].inputs.len()
         for ii in 0..inn {
+            if snap_cap_exceeded(b, mut cap, 0u64) { return }
             if ii > 0u64 { b.push_byte(0x2cu8) }
             b.push_byte(0x5bu8)
             b.push_u64(vm.heap.labeled[at].inputs[ii].val.raw)
@@ -920,18 +998,19 @@ priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, vm: Vm, kind: u8, payload: u3
             return
         }
         b.push_str(",\"comb\":")
-        snap_w_combinator(mut b, vm, at)
+        snap_w_combinator(mut b, mut cap, vm, at)
         return
     }
 }
 
-priv fn snap_w_omap(mut b: std.bytes.Bytes, vm: Vm, at: u64) {
+priv fn snap_w_omap(mut b: std.bytes.Bytes, mut cap: SnapCap, vm: Vm, at: u64) {
     b.push_byte(0x5bu8)
     if at < vm.heap.maps.len() {
         let n: u64 = vm.heap.maps[at].entries.len()
         let i: u64 = 0u64
         let wrote: bool = false
         while i < n {
+            if snap_cap_exceeded(b, mut cap, 0u64) { return }
             if vm.heap.maps[at].entries[i].alive {
                 if wrote {
                     b.push_byte(0x2cu8)
@@ -949,18 +1028,19 @@ priv fn snap_w_omap(mut b: std.bytes.Bytes, vm: Vm, at: u64) {
     b.push_byte(0x5du8)
 }
 
-priv fn snap_w_kvpairs(mut b: std.bytes.Bytes, v: Vec<KeyValPair>) {
+priv fn snap_w_kvpairs(mut b: std.bytes.Bytes, mut cap: SnapCap, v: Vec<KeyValPair>) {
     b.push_byte(0x5bu8)
     let n: u64 = v.len()
     let i: u64 = 0u64
     while i < n {
+        if snap_cap_exceeded(b, mut cap, 0u64) { return }
         if i > 0u64 {
             b.push_byte(0x2cu8)
         }
         b.push_byte(0x5bu8)
-        snap_w_escaped(mut b, v[i].key)
+        snap_w_escaped_cap(mut b, mut cap, v[i].key)
         b.push_byte(0x2cu8)
-        snap_w_escaped(mut b, v[i].val)
+        snap_w_escaped_cap(mut b, mut cap, v[i].val)
         b.push_byte(0x5du8)
         i += 1u64
     }
@@ -981,7 +1061,7 @@ priv fn snap_global_builtin(vm: Vm, raw: Slot) -> bool {
     (vm.heap.objs[id].flags & OBJ_BUILTIN) != 0u8
 }
 
-priv fn snap_w_globals(mut b: std.bytes.Bytes, vm: Vm) {
+priv fn snap_w_globals(mut b: std.bytes.Bytes, mut cap: SnapCap, vm: Vm) {
     b.push_byte(0x5bu8)
     let ks: Vec<u32> = vm.globals.keys()
     let vs: Vec<Slot> = vm.globals.values()
@@ -989,6 +1069,7 @@ priv fn snap_w_globals(mut b: std.bytes.Bytes, vm: Vm) {
     let i: u64 = 0u64
     let wrote: bool = false
     while i < n {
+        if snap_cap_exceeded(b, mut cap, 0u64) { return }
         let raw: Slot = vs[i]
         if !snap_global_builtin(vm, raw) {
             if wrote {
@@ -996,7 +1077,7 @@ priv fn snap_w_globals(mut b: std.bytes.Bytes, vm: Vm) {
             }
             wrote = true
             b.push_byte(0x5bu8)
-            snap_w_escaped(mut b, str_get_utf8(vm.strs, ks[i]))
+            snap_w_escaped_cap(mut b, mut cap, str_get_utf8(vm.strs, ks[i]))
             b.push_byte(0x2cu8)
             b.push_u64(raw.raw)
             b.push_byte(0x5du8)
@@ -1006,17 +1087,18 @@ priv fn snap_w_globals(mut b: std.bytes.Bytes, vm: Vm) {
     b.push_byte(0x5du8)
 }
 
-priv fn snap_w_coroutines(mut b: std.bytes.Bytes, vm: Vm) {
+priv fn snap_w_coroutines(mut b: std.bytes.Bytes, mut cap: SnapCap, vm: Vm) {
     b.push_byte(0x5bu8)
     let n: u64 = vm.coroutines.len()
     let i: u64 = 0u64
     while i < n {
+        if snap_cap_exceeded(b, mut cap, 0u64) { return }
         if i > 0u64 {
             b.push_byte(0x2cu8)
         }
         b.push_byte(0x7bu8)
         b.push_str("\"sf\":")
-        snap_w_saved(mut b, vm.coroutines[i].saved)
+        snap_w_saved(mut b, mut cap, vm.coroutines[i].saved)
         b.push_str(",\"promise\":")
         b.push_i64(vm.coroutines[i].promise_id.to_i64())
         b.push_str(",\"done\":")
@@ -1029,12 +1111,13 @@ priv fn snap_w_coroutines(mut b: std.bytes.Bytes, vm: Vm) {
     b.push_byte(0x5du8)
 }
 
-priv fn snap_w_jobs(mut b: std.bytes.Bytes, vm: Vm) {
+priv fn snap_w_jobs(mut b: std.bytes.Bytes, mut cap: SnapCap, vm: Vm) {
     b.push_byte(0x5bu8)
     let n: u64 = vm.jobs.len()
     let i: u64 = vm.jobs_head
     let wrote: bool = false
     while i < n {
+        if snap_cap_exceeded(b, mut cap, 0u64) { return }
         if wrote {
             b.push_byte(0x2cu8)
         }
@@ -1060,11 +1143,12 @@ priv fn snap_w_jobs(mut b: std.bytes.Bytes, vm: Vm) {
     b.push_byte(0x5du8)
 }
 
-priv fn snap_w_pending_calls(mut b: std.bytes.Bytes, vm: Vm) {
+priv fn snap_w_pending_calls(mut b: std.bytes.Bytes, mut cap: SnapCap, vm: Vm) {
     b.push_byte(0x5bu8)
     let n: u64 = vm.pending_calls.len()
     let i: u64 = 0u64
     while i < n {
+        if snap_cap_exceeded(b, mut cap, 0u64) { return }
         if i > 0u64 {
             b.push_byte(0x2cu8)
         }
@@ -1072,9 +1156,9 @@ priv fn snap_w_pending_calls(mut b: std.bytes.Bytes, vm: Vm) {
         b.push_str("\"call_id\":")
         b.push_u64(vm.pending_calls[i].call_id)
         b.push_str(",\"path\":")
-        snap_w_escaped(mut b, vm.pending_calls[i].path)
+        snap_w_escaped_cap(mut b, mut cap, vm.pending_calls[i].path)
         b.push_str(",\"args\":")
-        snap_w_escaped(mut b, vm.pending_calls[i].args_json)
+        snap_w_escaped_cap(mut b, mut cap, vm.pending_calls[i].args_json)
         b.push_str(",\"promise\":")
         b.push_u64(vm.pending_calls[i].promise_id.to_u64())
         b.push_str(",\"flags\":")
@@ -1087,17 +1171,18 @@ priv fn snap_w_pending_calls(mut b: std.bytes.Bytes, vm: Vm) {
     b.push_byte(0x5du8)
 }
 
-priv fn snap_w_repl_sources(mut b: std.bytes.Bytes, sources: Vec<ReplSource>) {
+priv fn snap_w_repl_sources(mut b: std.bytes.Bytes, mut cap: SnapCap, sources: Vec<ReplSource>) {
     b.push_byte(0x5bu8)
     let i: u64 = 0u64
     let n: u64 = sources.len()
     while i < n {
+        if snap_cap_exceeded(b, mut cap, 0u64) { return }
         if i > 0u64 { b.push_byte(0x2cu8) }
         let s: ReplSource = sources[i].clone()
         b.push_str("{\"id\":")
-        snap_w_escaped(mut b, s.id)
+        snap_w_escaped_cap(mut b, mut cap, s.id)
         b.push_str(",\"code\":")
-        snap_w_escaped(mut b, s.code)
+        snap_w_escaped_cap(mut b, mut cap, s.code)
         b.push_str(",\"hash\":")
         b.push_u64(s.hash)
         b.push_str(",\"ts\":")
@@ -1108,9 +1193,10 @@ priv fn snap_w_repl_sources(mut b: std.bytes.Bytes, sources: Vec<ReplSource>) {
         let j: u64 = 0u64
         let m: u64 = s.outer.len()
         while j < m {
+            if snap_cap_exceeded(b, mut cap, 0u64) { return }
             if j > 0u64 { b.push_byte(0x2cu8) }
             b.push_byte(0x5bu8)
-            snap_w_escaped(mut b, s.outer[j].name)
+            snap_w_escaped_cap(mut b, mut cap, s.outer[j].name)
             b.push_byte(0x2cu8)
             b.push_u64(s.outer[j].kind.to_u64())
             b.push_byte(0x5du8)
@@ -1122,34 +1208,36 @@ priv fn snap_w_repl_sources(mut b: std.bytes.Bytes, sources: Vec<ReplSource>) {
     b.push_byte(0x5du8)
 }
 
-priv fn snap_w_repl(mut b: std.bytes.Bytes, st: ReplState) {
+priv fn snap_w_repl(mut b: std.bytes.Bytes, mut cap: SnapCap, st: ReplState) {
     b.push_str("{\"next_source\":")
     b.push_u64(st.next_source)
     b.push_str(",\"host_globals\":")
-    snap_w_strs(mut b, st.host_globals)
+    snap_w_strs(mut b, mut cap, st.host_globals)
     b.push_str(",\"bindings\":[")
     let i: u64 = 0u64
     while i < st.bindings.len() {
+        if snap_cap_exceeded(b, mut cap, 0u64) { return }
         if i > 0u64 { b.push_byte(0x2cu8) }
         let e: ReplBinding = st.bindings[i].clone()
         b.push_str("{\"name\":")
-        snap_w_escaped(mut b, e.name)
+        snap_w_escaped_cap(mut b, mut cap, e.name)
         b.push_str(",\"kind\":")
         b.push_u64(e.kind.to_u64())
         b.push_str(",\"cell\":")
         b.push_u64(e.cell_idx.to_u64())
         b.push_str(",\"cell_id\":")
-        snap_w_escaped(mut b, e.cell_id)
+        snap_w_escaped_cap(mut b, mut cap, e.cell_id)
         b.push_byte(0x7du8)
         i += 1u64
     }
     b.push_str("],\"orphans\":[")
     i = 0u64
     while i < st.orphans.len() {
+        if snap_cap_exceeded(b, mut cap, 0u64) { return }
         if i > 0u64 { b.push_byte(0x2cu8) }
         let o: ReplOrphan = st.orphans[i].clone()
         b.push_str("{\"name\":")
-        snap_w_escaped(mut b, o.name)
+        snap_w_escaped_cap(mut b, mut cap, o.name)
         b.push_str(",\"kind\":")
         b.push_u64(o.kind.to_u64())
         b.push_str(",\"cell\":")
@@ -1168,10 +1256,11 @@ priv fn snap_w_repl(mut b: std.bytes.Bytes, st: ReplState) {
     b.push_str(",\"added\":[")
     i = 0u64
     while i < st.added.len() {
+        if snap_cap_exceeded(b, mut cap, 0u64) { return }
         if i > 0u64 { b.push_byte(0x2cu8) }
         let a: ReplAddedEntry = st.added[i].clone()
         b.push_str("{\"name\":")
-        snap_w_escaped(mut b, a.name)
+        snap_w_escaped_cap(mut b, mut cap, a.name)
         b.push_str(",\"kind\":")
         b.push_u64(a.kind.to_u64())
         b.push_str(",\"cell\":")
@@ -1183,17 +1272,18 @@ priv fn snap_w_repl(mut b: std.bytes.Bytes, st: ReplState) {
         b.push_str(",\"prev_cell\":")
         b.push_u64(a.prev_cell_idx.to_u64())
         b.push_str(",\"prev_cell_id\":")
-        snap_w_escaped(mut b, a.prev_cell_id)
+        snap_w_escaped_cap(mut b, mut cap, a.prev_cell_id)
         b.push_byte(0x7du8)
         i += 1u64
     }
     b.push_str("],\"rekinded\":[")
     i = 0u64
     while i < st.rekinded.len() {
+        if snap_cap_exceeded(b, mut cap, 0u64) { return }
         if i > 0u64 { b.push_byte(0x2cu8) }
         let rk: ReplRekindedEntry = st.rekinded[i].clone()
         b.push_str("{\"name\":")
-        snap_w_escaped(mut b, rk.name)
+        snap_w_escaped_cap(mut b, mut cap, rk.name)
         b.push_str(",\"cell\":")
         b.push_u64(rk.cell_idx.to_u64())
         b.push_str(",\"prev_kind\":")
@@ -1206,10 +1296,11 @@ priv fn snap_w_repl(mut b: std.bytes.Bytes, st: ReplState) {
     b.push_str("],\"saved_globals\":[")
     i = 0u64
     while i < st.saved_globals.len() {
+        if snap_cap_exceeded(b, mut cap, 0u64) { return }
         if i > 0u64 { b.push_byte(0x2cu8) }
         let sg: ReplSavedGlobal = st.saved_globals[i].clone()
         b.push_str("{\"name\":")
-        snap_w_escaped(mut b, sg.name)
+        snap_w_escaped_cap(mut b, mut cap, sg.name)
         b.push_str(",\"had_prev\":")
         snap_w_bool(mut b, sg.had_prev)
         b.push_str(",\"prev_val\":")

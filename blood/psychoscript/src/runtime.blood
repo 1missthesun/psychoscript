@@ -305,6 +305,9 @@ pub fn rt_resume_call(mut rt: Runtime, call_id: u64, is_err: bool, err_kind: str
     vm_resume_loop(mut rt.active_vm)
     prom_drain_jobs(mut rt.active_vm)
     if rt.is_repl {
+        if !rt.active_vm.has_fatal && !rt.active_vm.has_exception {
+            let _: bool = vm_check_heap_limit(mut rt.active_vm)
+        }
         return rt_repl_settle_or_suspend(mut rt)
     }
     if rt.active_vm.has_fatal || rt.active_vm.has_exception || rt.active_vm.program_rejected {
@@ -331,13 +334,22 @@ pub fn rt_resume_call(mut rt: Runtime, call_id: u64, is_err: bool, err_kind: str
 /// A session a fatal limit already killed is refused: the bytes would describe a VM that can never
 /// run again, and restoring them would resurrect it with its budgets spent.
 pub fn rt_snapshot_to_bytes(rt: Runtime) -> Result<Vec<u8>, str> {
+    rt_snapshot_to_bytes_bounded(rt, std.u64.MAX)
+}
+
+/// Like `rt_snapshot_to_bytes`, but refuses and aborts serialization as soon as the encoded
+/// snapshot (including its 16-byte "PSB1" header) would exceed `max_bytes`.
+///
+/// Checks an O(1) lower bound (including cumulative REPL source bytes) before allocating, writes
+/// into a single buffer with the header reserved up front, and stops early inside encoder loops.
+pub fn rt_snapshot_to_bytes_bounded(rt: Runtime, max_bytes: u64) -> Result<Vec<u8>, str> {
     if rt.session_failed {
         return .Err("This session was stopped by a fatal limit and can no longer be snapshotted.")
     }
     if !rt.has_active_vm {
         return .Err("This runtime has no active run to snapshot.")
     }
-    snap_to_bytes(rt.active_vm)
+    snap_to_bytes_bounded(rt.active_vm, max_bytes)
 }
 
 /// Restores a run from `snap_to_bytes` bytes, re-attaching the host functions and namespaces this
