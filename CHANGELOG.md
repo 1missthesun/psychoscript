@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Blood: invoked own accessor getters via `ops_prop_read` in `structuredClone` (`bi_web_clone_value`) for `KIND_ORDINARY`
+  and `KIND_ERROR` instead of cloning the raw `PROP_ACCESSOR` table index stored in `p.val` as a NaN-boxed `f64`,
+  re-checked `PROP_ENUM` on `KIND_ORDINARY` keys, rooted `seen` source/clone pairs, snapshotted string keys, and
+  in-flight `Map` keys/values in `vm.temp_roots` (truncated in `bi_web_structured_clone`), and guarded `KIND_ARRAY` and
+  `KIND_MAP`/`KIND_SET` loops against getters shrinking or clearing the source container.
+
 - Blood: charged `vm.meter` on unbounded heaps for string, typed-array, array, and `JSON.parse` allocations (including
   the ASCII fast path), raised `GC_UNBOUNDED_SLACK` from 512 KiB to 8 MiB (and clarified `GC_UNBOUNDED_GROWTH` counts
   slots, not bytes), triggered `vm_gc_if_needed` at the outermost `vm_exec_loop` instruction boundary (`stop == 0` and

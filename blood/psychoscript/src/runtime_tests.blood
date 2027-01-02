@@ -1529,3 +1529,86 @@ return (p1 instanceof Promise) && p2 === 42 && p3 === "boom" && mp.get("k") === 
         assert rt2.active_vm.meter.meas_spent == 0u64
     }
 }
+
+test "runtime: structuredClone accessor getters survive bounded-heap GC and leave temp_roots clean" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = rt_new()
+        let lim: VmLimits = diag_limits_default()
+        lim.has_max_heap_bytes = true
+        lim.max_heap_bytes = 2_097_152u64
+        assert rt_set_limits(mut rt, lim) is .None
+        let src: str = """
+function churn() {
+    for (let i = 0; i < 6; i++) {
+        const s = "a".repeat(200000);
+        let acc = 0;
+        for (let j = 0; j < 1000; j++) acc += j;
+        if (s.length === 0 || acc < 0) throw new Error("unreachable");
+    }
+    const tmp = [];
+    for (let i = 0; i < 32; i++) tmp.push({ junk: i });
+    return tmp.length;
+}
+({
+    run: function () {
+        // 1. Fresh object returned by getter `a` must stay rooted in `seen` so GC in `b`
+        //    cannot recycle its id into a false `seen` hit (or sweep `a`'s clone).
+        const shared = { tag: "keep" };
+        const o = {
+            get a() { return { x: 1, s: shared }; },
+            get b() { churn(); return { y: 2, s: shared }; },
+        };
+        const c = structuredClone(o);
+        const ok1 = c.a.x === 1 && c.b.y === 2 && c.a !== c.b && c.a.s === c.b.s && c.a.s.tag === "keep";
+
+        // 2. Map key getter deletes entry and triggers GC while value is held; value getter
+        //    triggers GC while a non-ASCII string key is held.
+        const m = new Map();
+        const mk = { get k() { m.clear(); churn(); return "mk"; } };
+        m.set(mk, { nested: 99 });
+        const cm = structuredClone(m);
+        const me = [...cm.entries()];
+        const ok2 = me.length === 1 && me[0][0].k === "mk" && me[0][1].nested === 99;
+
+        const m2 = new Map();
+        const wk = String.fromCharCode(0xe9) + "key";
+        m2.set(wk, { get v() { m2.clear(); churn(); return 77; } });
+        const cm2 = structuredClone(m2);
+        const ok3 = cm2.get(wk).v === 77;
+
+        // 3. Non-ASCII property key deleted during an earlier getter + GC.
+        const wk2 = String.fromCharCode(0xe9) + "drop";
+        const o2 = { get first() { delete o2[wk2]; churn(); return 5; } };
+        o2[wk2] = 6;
+        const c2 = structuredClone(o2);
+        const ok4 = c2.first === 5 && !(wk2 in c2);
+
+        // 4. Error accessor `cause` triggering GC.
+        const err = new Error("e");
+        Object.defineProperty(err, "cause", { get() { churn(); return { ok: true }; } });
+        const ce = structuredClone(err);
+        const ok5 = ce.message === "e" && ce.cause.ok === true;
+
+        // 5. Re-entrant structuredClone inside a getter.
+        const c3 = structuredClone({ get inner() { return structuredClone({ get z() { churn(); return 12; } }); } });
+        const ok6 = c3.inner.z === 12;
+
+        return ok1 && ok2 && ok3 && ok4 && ok5 && ok6;
+    },
+    fail: function () {
+        return structuredClone({ a: { x: 1 }, get b() { churn(); throw new Error("clone-fail"); } });
+    },
+})
+"""
+        assert rt_session_start(mut rt, src).ok
+        let before: u64 = rt.active_vm.gc.collections
+        assert trt_result(mut rt, "run", "[]") == "true"
+        assert rt.active_vm.gc.collections > before
+        assert rt.active_vm.temp_roots.len() == 0u64
+
+        let threw: OutcomeData = rt_session_call(mut rt, "fail", "[]")
+        assert !threw.ok
+        assert threw.error.message.contains("clone-fail")
+        assert rt.active_vm.temp_roots.len() == 0u64
+    }
+}
