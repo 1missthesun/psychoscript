@@ -1381,3 +1381,151 @@ test "runtime: Map.groupBy, arguments, JSON.parse reviver, and Object.groupBy st
         assert o7.ok && o7.value_json == "1"
     }
 }
+
+test "runtime: unbounded GC paces on charged bytes and bounded measure does not starve collect" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, TrtSuspendOs, std.sys.Clock.Live } {
+        // 1. Unbounded heap: 32 x 1 MiB Uint8Array (32 objects << 131,072 slots, < 4,096 steps)
+        //    must trigger GC via GC_UNBOUNDED_SLACK (8 MiB) instead of waiting for 131k slots.
+        let rt1: Runtime = rt_new()
+        assert rt_repl_start(mut rt1).ok
+        let c0: u64 = rt1.active_vm.gc.collections
+        let o1: OutcomeData = rt_repl_eval_resumable_batch(mut rt1, """
+let last = 0;
+for (let i = 0; i < 32; i++) {
+    const b = new Uint8Array(1048576);
+    b[0] = i;
+    last = b[0];
+}
+last
+""", "")
+        assert o1.ok && o1.value_json == "31"
+        assert rt1.active_vm.gc.collections >= c0 + 3u64
+        assert rt1.active_vm.temp_roots.len() == 0u64
+
+        // Same for 32 x 1 MiB strings built via String.prototype.repeat.
+        let c1: u64 = rt1.active_vm.gc.collections
+        let o2: OutcomeData = rt_repl_eval_resumable_batch(mut rt1, """
+let n = 0;
+for (let i = 0; i < 32; i++) {
+    const s = "a".repeat(1048576);
+    n = s.length;
+}
+n
+""", "")
+        assert o2.ok && o2.value_json == "1048576"
+        assert rt1.active_vm.gc.collections >= c1 + 3u64
+        assert rt1.active_vm.temp_roots.len() == 0u64
+
+        // Same for JS JSON.parse ASCII fast path (bi_json_parse_id -> bi_json_a_parse_document).
+        let c2: u64 = rt1.active_vm.gc.collections
+        let o3: OutcomeData = rt_repl_eval_resumable_batch(mut rt1, """
+const bigJson = '"' + "b".repeat(1048576) + '"';
+let jn = 0;
+for (let i = 0; i < 24; i++) {
+    jn = JSON.parse(bigJson).length;
+}
+jn
+""", "")
+        assert o3.ok && o3.value_json == "1048576"
+        assert rt1.active_vm.gc.collections >= c2 + 2u64
+        assert rt1.active_vm.temp_roots.len() == 0u64
+
+        // GC-safety regressions: unbounded slack must NOT collect mid-opcode or inside native ctors.
+        let o4: OutcomeData = rt_repl_eval_resumable_batch(mut rt1, """
+// new Promise with bound native executor, resolved closure, and 0-arg throwing closure
+const p1 = new Promise(String.prototype.repeat.bind("a", 5000000));
+const p2 = await new Promise((resolve) => {
+    resolve(42);
+    for (let i = 0; i < 9; i++) { const u = new Uint8Array(1048576); }
+});
+let p3 = "";
+try {
+    await new Promise(() => {
+        for (let i = 0; i < 9; i++) { const u = new Uint8Array(1048576); }
+        throw new Error("boom");
+    });
+} catch (e) {
+    p3 = e.message;
+}
+// new Map with entry getter crossing 8 MiB
+const mp = new Map([{ get 0() { for (let i = 0; i < 9; i++) { const u = new Uint8Array(1048576); } return "k"; }, 1: "v" }]);
+// Pure-native ops_add, ops_relational, and OP_DEFINE_ELEM crossing 8 MiB mid-opcode
+const bigTail = "x".repeat(4500000);
+const eAcute = String.fromCharCode(0xe9);
+const addOk = (["hello", "world"] + [eAcute, bigTail]).startsWith("hello,world" + eAcute + ",");
+const relOk = (["z", "z"] < ["a", bigTail, eAcute]) === false;
+const lit = { [[eAcute, bigTail]]: { live: 1 } };
+const litOk = Object.values(lit)[0].live === 1;
+// Thenable 0-arg throw after crossing 8 MiB (prom_run_thenable roots resolve_fn/reject_fn)
+let thErr = "";
+try {
+    await { then() { "a".repeat(5000000); throw new Error("then-boom"); } };
+} catch (e) {
+    thErr = e.message;
+}
+// Unreferenced async generator surviving GC both while resumed and while queued
+const ag1 = (await (async function*() {
+    await 1;
+    for (let i = 0; i < 9; i++) { const u = new Uint8Array(1048576); }
+    yield 42;
+})().next()).value;
+const ag2p = (async function*() { await 1; yield 43; })().next();
+for (let i = 0; i < 9; i++) { const u = new Uint8Array(1048576); }
+const ag2 = (await ag2p).value;
+// Nested callback crossing BOTH 8 MiB and > 4,096 steps defers unbounded GC until outer loop
+const mp2 = new Map([{ get 0() { "a".repeat(5000000); let s = 0; for (let i = 0; i < 2000; i++) s += i; return "k" + (s > 0 ? "" : "x"); }, 1: "v2" }]);
+// Re-entrant prom_drain_jobs (Array.fromAsync) preserves outer running_job (finally value, then child, async gen)
+const rf = await Promise.resolve({ secret: 1 }).finally(() => {
+    Array.fromAsync([Promise.resolve(1).then(() => 2)]);
+    "a".repeat(5000000);
+    const junk = { other: 2 };
+});
+const rt = await Promise.resolve(1).then(() => {
+    Array.fromAsync([Promise.resolve(1).then(() => 2)]);
+    "a".repeat(5000000);
+    const junkP = new Promise(() => {});
+    return 99;
+});
+const ag3 = (await (async function*() {
+    await 1;
+    Array.fromAsync([Promise.resolve(1).then(() => 2)]);
+    "a".repeat(5000000);
+    yield 44;
+})().next()).value;
+return (p1 instanceof Promise) && p2 === 42 && p3 === "boom" && mp.get("k") === "v" && addOk && relOk && litOk
+    && thErr === "then-boom" && ag1 === 42 && ag2 === 43 && mp2.get("k") === "v2"
+    && rf.secret === 1 && rt === 99 && ag3 === 44;
+""", "")
+        assert o4.ok && o4.value_json == "true"
+        assert rt1.active_vm.temp_roots.len() == 0u64
+
+        // 2. Bounded heap: non-collecting vm_check_heap_limit resets meas_spent, NOT spent,
+        //    so vm_gc_if_needed still collects instead of being starved by measurements.
+        let rt2: Runtime = rt_new()
+        let lim: VmLimits = diag_limits_default()
+        lim.has_max_heap_bytes = true
+        lim.max_heap_bytes = 1_048_576u64
+        assert rt_set_limits(mut rt2, lim) is .None
+        assert rt_repl_start(mut rt2).ok
+        let slack: u64 = gc_meter_slack(rt2.active_vm.meter)
+        let _ = gc_meter_charge(mut rt2.active_vm.meter, slack + 16u64)
+        assert rt2.active_vm.meter.spent >= slack
+        assert rt2.active_vm.meter.meas_spent >= slack
+        assert vm_check_heap_limit(mut rt2.active_vm)
+        assert rt2.active_vm.meter.meas_spent == 0u64
+        assert rt2.active_vm.meter.spent >= slack
+        assert !gc_meter_needs_point_check(rt2.active_vm.meter, vm_live_objs(rt2.active_vm), vm_live_strs(rt2.active_vm))
+        assert !gc_meter_charge(mut rt2.active_vm.meter, 16u64)
+        let cb: u64 = rt2.active_vm.gc.collections
+        vm_gc_if_needed(mut rt2.active_vm)
+        assert rt2.active_vm.gc.collections == cb + 1u64
+        assert rt2.active_vm.meter.spent == 0u64
+        assert rt2.active_vm.meter.meas_spent == 0u64
+
+        // Explicit rt_gc_collect (abi_gc_collect) also resets spent and meas_spent.
+        let _ = gc_meter_charge(mut rt2.active_vm.meter, 4096u64)
+        let _ = rt_gc_collect(mut rt2)
+        assert rt2.active_vm.meter.spent == 0u64
+        assert rt2.active_vm.meter.meas_spent == 0u64
+    }
+}

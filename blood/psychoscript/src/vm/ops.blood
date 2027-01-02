@@ -4038,7 +4038,9 @@ priv fn ops_json_headers(mut vm: Vm, id: u32, depth: u32, max_depth: u32, mut pa
 priv fn ops_value_to_json(mut vm: Vm, s: Slot, max_depth: u32) -> Result<str, Diagnostic> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
     let path: Vec<u32> = Vec.new<u32>()
+    vm.native_depth += 1u32
     let r: Result<bool, Diagnostic> = ops_json_walk(mut vm, s, ATOM_EMPTY, 0u32, max_depth, mut path, mut out)
+    vm.native_depth -= 1u32
     if r is .Err(e) { return .Err(e.clone()) }
     let wrote: bool = if r is .Ok(x) { x } else { false }
     if !wrote { out.push_str("null") }

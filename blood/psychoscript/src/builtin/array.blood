@@ -247,16 +247,17 @@ priv fn bi_arr_bytes(n: u64) -> u64 {
 
 /// Charges `bytes` of growth to the heap meter; `.false` once the VM has a fatal limit.
 ///
-/// Without a `maxHeapBytes` budget there is no limit to check, and charging would only inflate
-/// `meter.spent` (never reset by `vm_check_heap_limit`, which is what normally drains it after a
-/// collection) until `vm_gc_if_needed` sees it over the threshold and runs a full collection on
-/// every element of a `filter` walk. So the meter is only touched for a VM that opted in.
+/// Without a `maxHeapBytes` budget there is no limit to enforce, so this only records `bytes`
+/// against `vm.meter` (never collecting inline) to pace `vm_gc_if_needed` via `GC_UNBOUNDED_SLACK`.
 ///
 /// Callers charge *before* populating the new elements, so when `vm_check_heap_limit` runs it
-/// measures the heap without `bytes` and zeroes `meter.spent`. Re-charging `bytes` afterward keeps
-/// the pending allocation visible to the post-fill `vm_heap_point_slot` or next GC check.
+/// measures the heap without `bytes` and zeroes `meter.meas_spent`. Re-charging `bytes` afterward
+/// keeps the pending allocation visible to the post-fill `vm_heap_point_slot` or next GC check.
 priv fn bi_arr_charge(mut vm: Vm, bytes: u64) -> bool {
-    if !vm.limits.has_max_heap_bytes { return true }
+    if !vm.limits.has_max_heap_bytes {
+        let _: bool = gc_meter_charge(mut vm.meter, bytes)
+        return true
+    }
     if !gc_meter_charge(mut vm.meter, bytes) { return true }
     if !vm_check_heap_limit(mut vm) { return false }
     let _: bool = gc_meter_charge(mut vm.meter, bytes)

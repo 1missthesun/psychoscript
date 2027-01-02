@@ -849,7 +849,9 @@ priv fn rt_measure(vm: Vm) -> u64 {
 /// Collects `vm`'s garbage and returns the measured heap size afterwards.
 priv fn rt_gc_vm(mut vm: Vm) -> u64 {
     vm_gc_force(mut vm)
-    rt_measure(vm)
+    let measured: u64 = rt_measure(vm)
+    let _: bool = gc_meter_record(mut vm.meter, gc_add_saturating(measured, vm_job_queue_bytes(vm)), vm_live_objs(vm), vm_live_strs_and_bigs(vm))
+    measured
 }
 
 /// Turns a finished (or fatal) VM into an `OutcomeData`, applying the output budget when set.

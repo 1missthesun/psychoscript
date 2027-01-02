@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Blood: charged `vm.meter` on unbounded heaps for string, typed-array, array, and `JSON.parse` allocations (including
+  the ASCII fast path), raised `GC_UNBOUNDED_SLACK` from 512 KiB to 8 MiB (and clarified `GC_UNBOUNDED_GROWTH` counts
+  slots, not bytes), triggered `vm_gc_if_needed` at the outermost `vm_exec_loop` instruction boundary (`stop == 0` and
+  `native_depth == 0`) after `OP_CALL` / cold opcodes when `meter.spent >= GC_UNBOUNDED_SLACK` (tracking `native_depth`
+  in `vm_construct` and `ops_value_to_json`, gating unbounded `FUEL_CHECK_INTERVAL` GC on the same outermost boundary
+  so nested callbacks defer collection until return, and rooting `new Promise`/`prom_run_thenable` resolvers,
+  generator/async-generator `aux_id` across frames/jobs/`running_job`/promise reactions/`iter_async_gen_pump`,
+  re-entrant `prom_drain_jobs` outer `running_job` (including `aux_id`), and
+  `String.raw`'s `raw`), split
+  `HeapMeter.meas_spent` from `HeapMeter.spent` so non-collecting `vm_check_heap_limit` measurements no longer starve
+  `gc_collect` on bounded heaps, and recorded the post-collection baseline in `rt_gc_vm` (`abi_gc_collect`).
+
 - Blood: added mark-sweep reclamation and a lowest-index-first free list (`free_bigints` + `big_alive`) for
   `heap.bigints`, truncating trailing dead slots and releasing dead limb vectors; paced `vm_gc_if_needed` on live
   `BigInt` growth (both bounded and unbounded heaps, with `GC_UNBOUNDED_BIGINT_GROWTH = 16384`) and charged

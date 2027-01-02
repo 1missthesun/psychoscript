@@ -2016,7 +2016,7 @@ priv fn iter_async_gen_run(mut vm: Vm, gen_obj_id: u32, from_await: bool, is_rej
 
 /// Pumps the FIFO request queue of async generator `gen_obj_id` while it is in a ready state.
 priv fn iter_async_gen_pump(mut vm: Vm, gen_obj_id: u32) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    if gen_obj_id.to_u64() >= vm.heap.objs.len() { return }
+    if !vm_obj_alive(vm, gen_obj_id) || vm.heap.objs[gen_obj_id.to_u64()].kind != KIND_ASYNC_GENERATOR { return }
     let gi: u64 = vm.heap.objs[gen_obj_id.to_u64()].payload.to_u64()
     if gi >= vm.heap.generators.len() { return }
     while vm.heap.generators[gi].queue.len() > 0u64 {
@@ -2050,7 +2050,12 @@ priv fn iter_async_gen_pump(mut vm: Vm, gen_obj_id: u32) needs { ps.Host, ps.Sec
                         vm.heap.generators[gi].state = GEN_COMPLETED
                         return
                     }
+                    let rmark: u64 = vm.temp_roots.len()
+                    vm.temp_roots.push(val_obj(gen_obj_id))
+                    vm.temp_roots.push(val_obj(head.promise_id))
+                    vm.temp_roots.push(val_obj(w))
                     prom_resolve(mut vm, w, head.arg)
+                    vm.temp_roots.truncate(rmark)
                     w
                 }
                 prom_attach_reaction(mut vm, waited, Reaction {
@@ -2064,7 +2069,10 @@ priv fn iter_async_gen_pump(mut vm: Vm, gen_obj_id: u32) needs { ps.Host, ps.Sec
                 return
             }
             let rec: Slot = iter_make_result(mut vm, SLOT_UNDEF, true)
+            let rmark_r: u64 = vm.temp_roots.len()
+            vm.temp_roots.push(val_obj(gen_obj_id))
             prom_resolve(mut vm, head.promise_id, rec)
+            vm.temp_roots.truncate(rmark_r)
             continue
         }
         // START + NEXT, or YIELD + any request: resume body (iter_async_gen_run pops and re-pumps)
@@ -2080,7 +2088,7 @@ priv fn iter_async_gen_resume_await(mut vm: Vm, gen_obj_id: u32, is_reject: bool
 
 /// Called by `REACT_GEN_RETURN` when a completed async generator's `return(v)` finishes awaiting `v`.
 priv fn iter_async_gen_return_done(mut vm: Vm, gen_obj_id: u32, pid: u32, is_reject: bool, value: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    if gen_obj_id.to_u64() < vm.heap.objs.len() {
+    if vm_obj_alive(vm, gen_obj_id) && vm.heap.objs[gen_obj_id.to_u64()].kind == KIND_ASYNC_GENERATOR {
         let gi: u64 = vm.heap.objs[gen_obj_id.to_u64()].payload.to_u64()
         if gi < vm.heap.generators.len() {
             vm.heap.generators[gi].state = GEN_COMPLETED

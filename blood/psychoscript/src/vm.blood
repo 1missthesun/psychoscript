@@ -3434,6 +3434,11 @@ priv fn vm_construct(mut vm: Vm, ctor: Slot, args: Vec<Slot>) -> Option<Slot> ne
             }
             return .None
         }
+        if vm.native_depth >= VM_MAX_NATIVE_DEPTH {
+            vm_throw_range(mut vm, "Maximum call stack size exceeded")
+            return .None
+        }
+        vm.native_depth += 1u32
         let nroot: u64 = vm.stack.len()
         vm.stack.push(target)
         let nargc: u64 = call_args.len()
@@ -3448,6 +3453,7 @@ priv fn vm_construct(mut vm: Vm, ctor: Slot, args: Vec<Slot>) -> Option<Slot> ne
             vm_dispatch_native(mut vm, native_id, data, SLOT_UNDEF, call_args, true)
         }
         vm.stack.truncate(nroot)
+        vm.native_depth -= 1u32
         if vm.has_exception || vm.has_fatal {
             return .None
         }
@@ -3642,6 +3648,10 @@ priv fn vm_collect_roots(vm: Vm) -> Vec<Slot> {
         if vm.frames[i].args_obj >= 0i32 {
             roots.push(val_obj(vm.frames[i].args_obj.to_u32()))
         }
+        let fk: u8 = vm.frames[i].kind
+        if fk == FRAME_GENERATOR || fk == FRAME_GEN_ITER {
+            roots.push(val_obj(vm.frames[i].aux_id))
+        }
         i += 1u64
     }
     i = 0u64
@@ -3690,6 +3700,10 @@ priv fn vm_collect_roots(vm: Vm) -> Vec<Slot> {
         if vm.jobs[i].reaction.child_promise >= 0i32 {
             roots.push(val_obj(vm.jobs[i].reaction.child_promise.to_u32()))
         }
+        let jrk: u8 = vm.jobs[i].reaction.kind
+        if jrk == REACT_AWAIT_GEN || jrk == REACT_GEN_RETURN {
+            roots.push(val_obj(vm.jobs[i].reaction.aux_id))
+        }
         roots.push(val_obj(vm.jobs[i].promise_id))
         roots.push(vm.jobs[i].value)
         roots.push(vm.jobs[i].thenable)
@@ -3726,6 +3740,10 @@ priv fn vm_collect_roots(vm: Vm) -> Vec<Slot> {
         roots.push(vm.running_job.reaction.on_reject)
         if vm.running_job.reaction.child_promise >= 0i32 {
             roots.push(val_obj(vm.running_job.reaction.child_promise.to_u32()))
+        }
+        let rrk: u8 = vm.running_job.reaction.kind
+        if rrk == REACT_AWAIT_GEN || rrk == REACT_GEN_RETURN {
+            roots.push(val_obj(vm.running_job.reaction.aux_id))
         }
         if vm.running_job.promise_id != VM_NO_PROMISE {
             roots.push(val_obj(vm.running_job.promise_id))
@@ -3998,6 +4016,7 @@ priv fn vm_gc_force(mut vm: Vm) {
     let cell_roots: Vec<u32> = vm_collect_cell_roots(vm)
     let _ = gc_collect(mut vm.gc, mut vm.heap, mut vm.strs, mut vm.cells, mut vm.cell_free, roots, cell_roots)
     vm.ns_last_oid = 0xffff_ffffu32
+    vm.glob_cache_idx = 0xffff_ffffu32
     bi_re_cache_clear(mut vm)
     let recount: u64 = prom_pending_recount(vm)
     vm.pending_promises = recount
@@ -4099,9 +4118,7 @@ priv fn vm_intern_key(mut vm: Vm, text: str) -> Option<u32> {
         }
     }
     if !vm_check_str_limit(mut vm) { return .None }
-    if vm.limits.has_max_heap_bytes {
-        gc_meter_charge(mut vm.meter, STRING_BYTES + text.len())
-    }
+    let _: bool = gc_meter_charge(mut vm.meter, STRING_BYTES + text.len())
     .Some(str_intern(mut vm.strs, text))
 }
 
@@ -4109,9 +4126,7 @@ priv fn vm_intern_key(mut vm: Vm, text: str) -> Option<u32> {
 priv fn vm_str_alloc_checked(mut vm: Vm, text: str) -> Option<u32> {
     if text.len() == 0u64 { return .Some(ATOM_EMPTY) }
     if !vm_check_str_limit(mut vm) { return .None }
-    if vm.limits.has_max_heap_bytes {
-        gc_meter_charge(mut vm.meter, STRING_BYTES + text.len())
-    }
+    let _: bool = gc_meter_charge(mut vm.meter, STRING_BYTES + text.len())
     .Some(str_alloc(mut vm.strs, text))
 }
 
@@ -4120,9 +4135,7 @@ priv fn vm_str_utf16_checked(mut vm: Vm, move units: Vec<u16>) -> Option<u32> {
     let n: u64 = units.len()
     if n == 0u64 { return .Some(ATOM_EMPTY) }
     if !vm_check_str_limit(mut vm) { return .None }
-    if vm.limits.has_max_heap_bytes {
-        gc_meter_charge(mut vm.meter, STRING_BYTES + n * 2u64)
-    }
+    let _: bool = gc_meter_charge(mut vm.meter, STRING_BYTES + n * 2u64)
     .Some(str_alloc_utf16(mut vm.strs, move units))
 }
 
@@ -4156,9 +4169,7 @@ priv fn vm_str_slice_checked(mut vm: Vm, id: u32, lo: u64, hi: u64) -> Option<u3
         }
     }
     if !vm_check_str_limit(mut vm) { return .None }
-    if vm.limits.has_max_heap_bytes {
-        gc_meter_charge(mut vm.meter, STRING_BYTES + (end - lo) * 2u64)
-    }
+    let _: bool = gc_meter_charge(mut vm.meter, STRING_BYTES + (end - lo) * 2u64)
     .Some(str_slice_utf16(mut vm.strs, id, lo, end))
 }
 
@@ -4173,9 +4184,7 @@ priv fn vm_str_concat_checked(mut vm: Vm, a: u32, b: u32) -> Option<u32> {
     if la == 0u64 { return .Some(b) }
     if lb == 0u64 { return .Some(a) }
     if !vm_check_str_limit(mut vm) { return .None }
-    if vm.limits.has_max_heap_bytes {
-        gc_meter_charge(mut vm.meter, STRING_BYTES + la + lb)
-    }
+    let _: bool = gc_meter_charge(mut vm.meter, STRING_BYTES + la + lb)
     .Some(str_concat(mut vm.strs, a, b))
 }
 
@@ -4195,6 +4204,7 @@ priv fn vm_gc_if_needed(mut vm: Vm) {
     let cell_roots: Vec<u32> = vm_collect_cell_roots(vm)
     gc_collect(mut vm.gc, mut vm.heap, mut vm.strs, mut vm.cells, mut vm.cell_free, roots, cell_roots)
     vm.ns_last_oid = 0xffff_ffffu32
+    vm.glob_cache_idx = 0xffff_ffffu32
     bi_re_cache_clear(mut vm)
     // A pending promise the collector just freed would otherwise leave the incremental counter
     // high forever; the walk here is already linear, so recalibrating costs nothing extra.
@@ -4600,7 +4610,12 @@ priv fn vm_suspend_await(mut vm: Vm, awaited: Slot) needs { ps.Host, ps.Secrets,
             vm_push(mut vm, awaited)
             return
         }
+        let gk: u8 = vm.heap.objs[gen_id.to_u64()].kind
         let gpay: u64 = vm.heap.objs[gen_id.to_u64()].payload.to_u64()
+        if (gk != KIND_GENERATOR && gk != KIND_ASYNC_GENERATOR) || gpay >= vm.heap.generators.len() {
+            vm_push(mut vm, awaited)
+            return
+        }
         let saved: SavedFrame = vm_save_frame(vm, fi)
         vm.heap.generators[gpay].saved = saved
         vm.heap.generators[gpay].state = GEN_SUSPENDED_AWAIT
@@ -4610,7 +4625,11 @@ priv fn vm_suspend_await(mut vm: Vm, awaited: Slot) needs { ps.Host, ps.Secrets,
         } else {
             let w: u32 = prom_new(mut vm)
             if w == PROM_BAD { return }
+            let rmark: u64 = vm.temp_roots.len()
+            vm.temp_roots.push(val_obj(gen_id))
+            vm.temp_roots.push(val_obj(w))
             prom_resolve(mut vm, w, awaited)
+            vm.temp_roots.truncate(rmark)
             w
         }
         prom_attach_reaction(mut vm, waited, Reaction {
@@ -4644,7 +4663,12 @@ priv fn vm_op_yield(mut vm: Vm, fi: u64) {
         vm_throw_type(mut vm, "'yield' outside a generator")
         return
     }
+    let gk: u8 = vm.heap.objs[gen_id.to_u64()].kind
     let payload: u64 = vm.heap.objs[gen_id.to_u64()].payload.to_u64()
+    if (gk != KIND_GENERATOR && gk != KIND_ASYNC_GENERATOR) || payload >= vm.heap.generators.len() {
+        vm_throw_type(mut vm, "'yield' outside a generator")
+        return
+    }
     let resumed: bool = vm.heap.generators[payload].saved.yield_pc == VM_YIELD_MARK
     if resumed {
         vm.heap.generators[payload].saved.yield_pc = 0u32
@@ -5380,7 +5404,9 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAb
                 fuel = fuel_batch
                 break
             }
-            vm_gc_if_needed(mut vm)
+            if vm.limits.has_max_heap_bytes || (stop == 0u64 && vm.native_depth == 0u32) {
+                vm_gc_if_needed(mut vm)
+            }
             if vm.has_fatal {
                 fuel = fuel_batch
                 break
@@ -7477,6 +7503,12 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAb
                 }
                 frame_dirty = true
                 if !vm.has_exception && !vm.has_fatal {
+                    // Outermost instruction boundary: return value is on `vm.stack`, caches were
+                    // flushed above, and no native/opcode helper holds unrooted locals.
+                    if stop == 0u64 && vm.native_depth == 0u32 && !vm.limits.has_max_heap_bytes && vm.meter.spent >= GC_UNBOUNDED_SLACK {
+                        vm_gc_if_needed(mut vm)
+                        if vm.has_fatal { break }
+                    }
                     continue
                 }
             }
@@ -8536,6 +8568,13 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAb
         if vm.has_fatal {
             break
         }
+        // Outermost instruction boundary (covers `OP_NEW`, `OP_NEW_SPREAD`, `OP_CALL_SPREAD`, etc.).
+        if stop == 0u64 && vm.native_depth == 0u32 && !vm.limits.has_max_heap_bytes && vm.meter.spent >= GC_UNBOUNDED_SLACK {
+            vm_gc_if_needed(mut vm)
+            if vm.has_fatal {
+                break
+            }
+        }
         if vm.frames.len() != fi + 1u64 {
             frame_dirty = true
         }
@@ -8556,7 +8595,7 @@ priv fn vm_exec_loop(mut vm: Vm, stop: u64) needs { ps.Host, ps.Secrets, ps.OsAb
     }
     if vm.steps - vm.last_limit_steps >= FUEL_CHECK_INTERVAL {
         let _: bool = vm_check_limits(mut vm, 0u64)
-        if !vm.has_fatal {
+        if !vm.has_fatal && (vm.limits.has_max_heap_bytes || (stop == 0u64 && vm.native_depth == 0u32)) {
             vm_gc_if_needed(mut vm)
         }
         if !vm.has_fatal && (vm.steps >> 16u64) != heap_round {

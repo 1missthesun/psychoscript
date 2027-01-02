@@ -281,7 +281,7 @@ priv fn bi_json_parse_object(mut vm: Vm, mut p: BiJsonParseState) -> Option<Slot
     if !vm_check_obj_limit(mut vm) { return .None }
     let proto: i32 = vm.protos.object_proto.to_i32()
     let oid: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, proto, 0u32)
-    if vm.limits.has_max_heap_bytes { gc_meter_charge(mut vm.meter, HEAP_OBJECT_BYTES) }
+    let _: bool = gc_meter_charge(mut vm.meter, HEAP_OBJECT_BYTES)
     let root_mark: u64 = vm.stack.len()
     vm.stack.push(val_obj(oid))
     bi_json_skip_ws(mut p)
@@ -320,8 +320,8 @@ priv fn bi_json_parse_object(mut vm: Vm, mut p: BiJsonParseState) -> Option<Slot
         vm.stack.truncate(root_mark + 1u64)
         let before_n: u64 = vm.heap.objs[oid.to_u64()].props.len()
         obj_define_prop(mut vm.heap, oid, key, false, v, PROP_DEFAULT)
-        if vm.limits.has_max_heap_bytes && vm.heap.objs[oid.to_u64()].props.len() > before_n {
-            gc_meter_charge(mut vm.meter, HEAP_PROPERTY_BYTES)
+        if vm.heap.objs[oid.to_u64()].props.len() > before_n {
+            let _: bool = gc_meter_charge(mut vm.meter, HEAP_PROPERTY_BYTES)
         }
         bi_json_skip_ws(mut p)
         if p.pos >= p.units.len() {
@@ -359,7 +359,7 @@ priv fn bi_json_parse_array(mut vm: Vm, mut p: BiJsonParseState) -> Option<Slot>
     if !vm_check_obj_limit(mut vm) { return .None }
     let proto: i32 = vm.protos.array_proto.to_i32()
     let aid: u32 = heap_alloc_array(mut vm.heap, proto)
-    if vm.limits.has_max_heap_bytes { gc_meter_charge(mut vm.meter, HEAP_OBJECT_BYTES) }
+    let _: bool = gc_meter_charge(mut vm.meter, HEAP_OBJECT_BYTES)
     let payload: u32 = vm.heap.objs[aid.to_u64()].payload
     let root_mark: u64 = vm.stack.len()
     vm.stack.push(val_obj(aid))
@@ -380,7 +380,7 @@ priv fn bi_json_parse_array(mut vm: Vm, mut p: BiJsonParseState) -> Option<Slot>
         let parsed: Option<Slot> = bi_json_parse_value(mut vm, mut p)
         let v: Slot = match parsed { .Some(x) => x, .None => { vm.stack.truncate(root_mark); return .None } }
         vm.heap.arrays[payload.to_u64()].push(v)
-        if vm.limits.has_max_heap_bytes { let _: bool = gc_meter_charge(mut vm.meter, HEAP_ELEMENT_BYTES) }
+        let _: bool = gc_meter_charge(mut vm.meter, HEAP_ELEMENT_BYTES)
         bi_json_skip_ws(mut p)
         if p.pos >= p.units.len() {
             p.ok = false
@@ -1419,6 +1419,7 @@ priv fn bi_json_a_parse_array(mut vm: Vm, mut p: BiJsonAsciiState) -> Option<Slo
 
 /// Parses a whole ASCII document; raise selects whether an invalid document throws a SyntaxError.
 priv fn bi_json_a_parse_document(mut vm: Vm, move bytes: std.bytes.Bytes, raise: bool) -> Option<Slot> {
+    let _: bool = gc_meter_charge(mut vm.meter, bytes.len())
     let st: BiJsonAsciiState = BiJsonAsciiState {
         bytes: bytes,
         pos: 0u64,
@@ -1638,7 +1639,7 @@ priv fn bi_json_snap_val(mut vm: Vm, u: Vec<u16>, mut pos: u64, depth: u32, mut 
             let v_opt: Option<(Slot, i32)> = bi_json_snap_val(mut vm, u, mut pos, depth + 1u32, mut snaps)
             let (vv, vs): (Slot, i32) = match v_opt { .Some(p) => p, .None => return .None }
             vm.heap.arrays[ap].push(vv)
-            if vm.limits.has_max_heap_bytes { let _: bool = gc_meter_charge(mut vm.meter, HEAP_ELEMENT_BYTES) }
+            let _: bool = gc_meter_charge(mut vm.meter, HEAP_ELEMENT_BYTES)
             snaps[sidx.to_u64()].child_snaps.push(vs)
             while pos < u.len() && bi_json_u_ws(u[pos]) { pos += 1u64 }
             if pos >= u.len() { return .None }

@@ -83,12 +83,13 @@ priv fn bi_str_from_units(mut vm: Vm, move units: Vec<u16>) -> u32 {
 /// `repeat`/`pad`/`raw` request fails with `MemoryLimitExceeded` instead of finding the limit
 /// only after the memory is already committed.
 ///
-/// Without a `maxHeapBytes` budget there is no limit to check, and charging would only inflate
-/// `meter.spent` (never reset by `vm_check_heap_limit`, which is what normally drains it after a
-/// collection) until `vm_gc_if_needed` sees it over the threshold and runs a full collection while
-/// one built string is assembled. So the meter is only touched for a VM that opted in.
+/// Without a `maxHeapBytes` budget there is no limit to enforce, so this only records `bytes`
+/// against `vm.meter` (never collecting inline) to pace `vm_gc_if_needed` via `GC_UNBOUNDED_SLACK`.
 priv fn bi_str_charge(mut vm: Vm, bytes: u64) -> bool {
-    if !vm.limits.has_max_heap_bytes { return true }
+    if !vm.limits.has_max_heap_bytes {
+        let _: bool = gc_meter_charge(mut vm.meter, bytes)
+        return true
+    }
     if bytes > vm.limits.max_heap_bytes {
         vm_set_heap_fatal(mut vm)
         return false
@@ -454,6 +455,7 @@ priv fn bi_str_m_from_code_point(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps
 }
 
 /// String.raw(template, ...subs): the raw text of each literal joined with its substitution.
+/// Pushes `raw` onto `vm.temp_roots`; the caller truncates back to its saved mark.
 priv fn bi_str_m_raw(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if args.len() == 0u64 || !val_is_obj(args[0]) {
         vm_throw_type(mut vm, "String.raw expects a template object with a raw array.")
@@ -467,6 +469,7 @@ priv fn bi_str_m_raw(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Se
     }
     let raw_opt: Option<Slot> = ops_get_prop(mut vm, val_obj(tpl), ATOM_RAW, false)
     let raw: Slot = match raw_opt { .Some(v) => v, .None => return SLOT_UNDEF }
+    vm.temp_roots.push(raw)
     let out: Vec<u16> = Vec.new<u16>()
     if val_is_str(raw) {
         let rid: u32 = val_as_id(raw)
@@ -2064,7 +2067,12 @@ priv fn bi_str_dispatch(mut vm: Vm, native_id: u32, _data: i64, this_val: Slot, 
     if native_id == BI_STR_ID_CTOR { return bi_str_m_ctor(mut vm, args, is_ctor) }
     if native_id == BI_STR_ID_FROM_CHAR_CODE { return bi_str_m_from_char_code(mut vm, args) }
     if native_id == BI_STR_ID_FROM_CODE_POINT { return bi_str_m_from_code_point(mut vm, args) }
-    if native_id == BI_STR_ID_RAW { return bi_str_m_raw(mut vm, args) }
+    if native_id == BI_STR_ID_RAW {
+        let rmark: u64 = vm.temp_roots.len()
+        let out: Slot = bi_str_m_raw(mut vm, args)
+        vm.temp_roots.truncate(rmark)
+        return out
+    }
     if native_id == BI_STR_ID_TO_STRING { return bi_str_m_to_string(mut vm, this_val) }
     if native_id == BI_STR_ID_VALUE_OF { return bi_str_m_to_string(mut vm, this_val) }
     if native_id == BI_STR_ID_CHAR_AT { return bi_str_m_char_at(mut vm, this_val, args) }
