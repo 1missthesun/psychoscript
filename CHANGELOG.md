@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Blood: bounded the cached decimal-suffix check in `str_concat_str_i64` (`cl - an <= 4`, `is_ascii`, and `acc <= nu`
+  for `nu < 8192`) so a GC-recycled grow-buffer string ID holding 20+ trailing ASCII digits cannot overflow `u64` and
+  trap; also avoided `div * 10` overflow in `str_push_dec_small`.
+
 - Blood: encoded and restored user-added/mutated own properties on `vm.global_obj` (`globalThis`) in `PSB1` v1/v2
   snapshots via an optional `global_props` field (omitted when `global_obj` has no own properties, so existing
   snapshots stay byte-for-byte compatible), rebuilt its `prop_idx`, validated its properties in
