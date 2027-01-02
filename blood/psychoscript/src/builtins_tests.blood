@@ -536,6 +536,18 @@ test "builtins: headers crypto and structuredClone" {
         assert tbi_text(mut rt, "(()=>{const c=structuredClone({m:new Map([[1,2]]),s:new Set([3])}); return c.m.get(1)+'|'+[...c.s].join('')})()") == "2|3"
         assert tbi_text(mut rt, "(()=>{const u=new Uint8Array([1,2,3]); const c=structuredClone({u}); const first=c.u[0]; u[0]=9; return (c.u!==u)+'|'+(c.u instanceof Uint8Array)+'|'+c.u.length+'|'+c.u[1]+'|'+first})()") == "true|true|3|2|1"
         assert tbi_text(mut rt, "(()=>{try{structuredClone(()=>1);return false}catch(e){return true}})()") == "true"
+        // Accessor properties: invoke getters (with receiver = source), write data descriptors, never leak raw accessor ids.
+        assert tbi_text(mut rt, "(()=>{const src=[1,2]; const o={}; let recvOk=false; Object.defineProperty(o,'items',{enumerable:true,configurable:true,get(){recvOk=(this===o); return src}}); const c=structuredClone(o); const d=Object.getOwnPropertyDescriptor(c,'items'); return recvOk+'|'+Array.isArray(c.items)+'|'+(c.items!==src)+'|'+c.items.join(',')+'|'+('value' in d)+'|'+d.get})()") == "true|true|true|1,2|true|undefined"
+        assert tbi_text(mut rt, "(()=>{const c=structuredClone({get deep(){return {get v(){return [3,4]}}}}); return c.deep.v.join(',')})()") == "3,4"
+        assert tbi_text(mut rt, "(()=>{const shared={k:7}; const c=structuredClone({get a(){return shared},get b(){return shared}}); return (c.a===c.b)+'|'+(c.a!==shared)+'|'+c.a.k})()") == "true|true|7"
+        assert tbi_text(mut rt, "(()=>{let hiddenCalled=false; const o={}; Object.defineProperty(o,'onlySet',{enumerable:true,set(v){}}); Object.defineProperty(o,'hidden',{enumerable:false,get(){hiddenCalled=true; return 9}}); const c=structuredClone(o); return ('onlySet' in c)+'|'+(c.onlySet===undefined)+'|'+('hidden' in c)+'|'+hiddenCalled})()") == "true|true|false|false"
+        assert tbi_text(mut rt, "(()=>{const o={get a(){delete o.b; Object.defineProperty(o,'c',{enumerable:false,value:3}); return 1},b:2,c:3}; const cl=structuredClone(o); return cl.a+'|'+('b' in cl)+'|'+('c' in cl)})()") == "1|false|false"
+        assert tbi_text(mut rt, "(()=>{try{structuredClone({get bad(){throw new Error('getter-boom')}}); return 'no'}catch(e){return e.message}})()") == "getter-boom"
+        assert tbi_text(mut rt, "(()=>{try{structuredClone({get fn(){return ()=>1}}); return false}catch(e){return e.message.indexOf('DataCloneError')>=0}})()") == "true"
+        assert tbi_text(mut rt, "(()=>{const e=new TypeError('top'); Object.defineProperty(e,'cause',{enumerable:false,configurable:true,get(){return {code:42}}}); Object.defineProperty(e,'onlySet',{enumerable:false,set(v){}}); const ce=structuredClone(e); return (ce instanceof TypeError)+'|'+ce.message+'|'+ce.cause.code+'|'+(ce.onlySet===undefined)})()") == "true|top|42|true"
+        assert tbi_text(mut rt, "(()=>{const e=new Error('top'); Object.defineProperty(e,'cause',{get(){throw new Error('cause-boom')}}); try{structuredClone(e); return 'no'}catch(err){return err.message}})()") == "cause-boom"
+        assert tbi_text(mut rt, "(()=>{const arr=[{get x(){arr.length=0; return 1}},2]; const c=structuredClone(arr); return c.length+'|'+c[0].x+'|'+(1 in c)})()") == "2|1|false"
+        assert tbi_text(mut rt, "(()=>{const m=new Map(); m.set({get k(){m.clear(); return 'a'}},{v:10}); m.set('b',20); const c=structuredClone(m); const es=[...c.entries()]; return es.length+'|'+es[0][0].k+'|'+es[0][1].v})()") == "1|a|10"
     }
 }
 

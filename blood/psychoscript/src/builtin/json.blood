@@ -281,7 +281,7 @@ priv fn bi_json_parse_object(mut vm: Vm, mut p: BiJsonParseState) -> Option<Slot
     if !vm_check_obj_limit(mut vm) { return .None }
     let proto: i32 = vm.protos.object_proto.to_i32()
     let oid: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, proto, 0u32)
-    if vm.limits.has_max_heap_bytes { gc_meter_charge(mut vm.meter, HEAP_OBJECT_BYTES) }
+    let _: bool = gc_meter_charge(mut vm.meter, HEAP_OBJECT_BYTES)
     let root_mark: u64 = vm.stack.len()
     vm.stack.push(val_obj(oid))
     bi_json_skip_ws(mut p)
@@ -320,8 +320,8 @@ priv fn bi_json_parse_object(mut vm: Vm, mut p: BiJsonParseState) -> Option<Slot
         vm.stack.truncate(root_mark + 1u64)
         let before_n: u64 = vm.heap.objs[oid.to_u64()].props.len()
         obj_define_prop(mut vm.heap, oid, key, false, v, PROP_DEFAULT)
-        if vm.limits.has_max_heap_bytes && vm.heap.objs[oid.to_u64()].props.len() > before_n {
-            gc_meter_charge(mut vm.meter, HEAP_PROPERTY_BYTES)
+        if vm.heap.objs[oid.to_u64()].props.len() > before_n {
+            let _: bool = gc_meter_charge(mut vm.meter, HEAP_PROPERTY_BYTES)
         }
         bi_json_skip_ws(mut p)
         if p.pos >= p.units.len() {
@@ -359,7 +359,7 @@ priv fn bi_json_parse_array(mut vm: Vm, mut p: BiJsonParseState) -> Option<Slot>
     if !vm_check_obj_limit(mut vm) { return .None }
     let proto: i32 = vm.protos.array_proto.to_i32()
     let aid: u32 = heap_alloc_array(mut vm.heap, proto)
-    if vm.limits.has_max_heap_bytes { gc_meter_charge(mut vm.meter, HEAP_OBJECT_BYTES) }
+    let _: bool = gc_meter_charge(mut vm.meter, HEAP_OBJECT_BYTES)
     let payload: u32 = vm.heap.objs[aid.to_u64()].payload
     let root_mark: u64 = vm.stack.len()
     vm.stack.push(val_obj(aid))
@@ -380,7 +380,7 @@ priv fn bi_json_parse_array(mut vm: Vm, mut p: BiJsonParseState) -> Option<Slot>
         let parsed: Option<Slot> = bi_json_parse_value(mut vm, mut p)
         let v: Slot = match parsed { .Some(x) => x, .None => { vm.stack.truncate(root_mark); return .None } }
         vm.heap.arrays[payload.to_u64()].push(v)
-        if vm.limits.has_max_heap_bytes { let _: bool = gc_meter_charge(mut vm.meter, HEAP_ELEMENT_BYTES) }
+        let _: bool = gc_meter_charge(mut vm.meter, HEAP_ELEMENT_BYTES)
         bi_json_skip_ws(mut p)
         if p.pos >= p.units.len() {
             p.ok = false
@@ -1419,6 +1419,7 @@ priv fn bi_json_a_parse_array(mut vm: Vm, mut p: BiJsonAsciiState) -> Option<Slo
 
 /// Parses a whole ASCII document; raise selects whether an invalid document throws a SyntaxError.
 priv fn bi_json_a_parse_document(mut vm: Vm, move bytes: std.bytes.Bytes, raise: bool) -> Option<Slot> {
+    let _: bool = gc_meter_charge(mut vm.meter, bytes.len())
     let st: BiJsonAsciiState = BiJsonAsciiState {
         bytes: bytes,
         pos: 0u64,
@@ -1638,6 +1639,7 @@ priv fn bi_json_snap_val(mut vm: Vm, u: Vec<u16>, mut pos: u64, depth: u32, mut 
             let v_opt: Option<(Slot, i32)> = bi_json_snap_val(mut vm, u, mut pos, depth + 1u32, mut snaps)
             let (vv, vs): (Slot, i32) = match v_opt { .Some(p) => p, .None => return .None }
             vm.heap.arrays[ap].push(vv)
+            let _: bool = gc_meter_charge(mut vm.meter, HEAP_ELEMENT_BYTES)
             snaps[sidx.to_u64()].child_snaps.push(vs)
             while pos < u.len() && bi_json_u_ws(u[pos]) { pos += 1u64 }
             if pos >= u.len() { return .None }
@@ -1748,6 +1750,11 @@ priv fn bi_json_internalize(mut vm: Vm, holder: Slot, key: u32, reviver: Slot, s
     let got: Option<Slot> = bi_json_get(mut vm, holder, key)
     let value: Slot = match got { .Some(v) => v, .None => return .None }
     let ctx_oid: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.object_proto.to_i32(), 0u32)
+    let rmark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(holder)
+    vm.temp_roots.push(val_str(key))
+    vm.temp_roots.push(value)
+    vm.temp_roots.push(val_obj(ctx_oid))
     if !val_is_obj(value) && snap_idx >= 0i32 && snap_idx.to_u64() < snaps.len() {
         let sid: u32 = snaps[snap_idx.to_u64()].source_sid
         let rv_s: Slot = snaps[snap_idx.to_u64()].raw_val
@@ -1769,14 +1776,17 @@ priv fn bi_json_internalize(mut vm: Vm, holder: Slot, key: u32, reviver: Slot, s
             let kind: u8 = vm.heap.objs[id.to_u64()].kind
             if kind == KIND_ARRAY {
                 let n: u64 = bi_str_array_len(vm, id)
+                let ik_slot: u64 = vm.temp_roots.len()
+                vm.temp_roots.push(SLOT_UNDEF)
                 let i: u64 = 0u64
                 while i < n {
                     let ik: u32 = str_from_u32(mut vm.strs, i.to_u32())
+                    vm.temp_roots[ik_slot] = val_str(ik)
                     let csnap: i32 = if snap_idx >= 0i32 && snap_idx.to_u64() < snaps.len() && snaps[snap_idx.to_u64()].is_array && i < snaps[snap_idx.to_u64()].child_snaps.len() {
                         snaps[snap_idx.to_u64()].child_snaps[i]
                     } else { -1i32 }
                     let child: Option<Slot> = bi_json_internalize(mut vm, value, ik, reviver, csnap, snaps)
-                    let cv: Slot = match child { .Some(v) => v, .None => return .None }
+                    let cv: Slot = match child { .Some(v) => v, .None => { vm.temp_roots.truncate(rmark); return .None } }
                     if val_is_undef(cv) {
                         bi_json_delete(mut vm, value, ik)
                     } else {
@@ -1786,6 +1796,11 @@ priv fn bi_json_internalize(mut vm: Vm, holder: Slot, key: u32, reviver: Slot, s
                 }
             } else {
                 let keys: Vec<PropKey> = ops_own_keys_canonical(vm, id, false, false)
+                let ki: u64 = 0u64
+                while ki < keys.len() {
+                    if !keys[ki].is_sym { vm.temp_roots.push(val_str(keys[ki].key)) }
+                    ki += 1u64
+                }
                 for k in keys {
                     let csnap: i32 = -1i32
                     if snap_idx >= 0i32 && snap_idx.to_u64() < snaps.len() && !snaps[snap_idx.to_u64()].is_array {
@@ -1799,7 +1814,7 @@ priv fn bi_json_internalize(mut vm: Vm, holder: Slot, key: u32, reviver: Slot, s
                         }
                     }
                     let child: Option<Slot> = bi_json_internalize(mut vm, value, k.key, reviver, csnap, snaps)
-                    let cv: Slot = match child { .Some(v) => v, .None => return .None }
+                    let cv: Slot = match child { .Some(v) => v, .None => { vm.temp_roots.truncate(rmark); return .None } }
                     if val_is_undef(cv) {
                         bi_json_delete(mut vm, value, k.key)
                     } else {
@@ -1810,7 +1825,9 @@ priv fn bi_json_internalize(mut vm: Vm, holder: Slot, key: u32, reviver: Slot, s
         }
     }
     let call_args: Vec<Slot> = [val_str(key), value, val_obj(ctx_oid)]
-    vm_call(mut vm, reviver, holder, call_args)
+    let res: Option<Slot> = vm_call(mut vm, reviver, holder, call_args)
+    vm.temp_roots.truncate(rmark)
+    res
 }
 
 // -- JSON.stringify -----------------------------------------------------------------------
@@ -2226,7 +2243,10 @@ priv fn bi_json_prepare_value(mut vm: Vm, mut st: BiJsonEmitState, holder: Slot,
     if val_is_obj(cur) || val_is_big(cur) {
         // A `toJSON` behind a getter is user code even when it is not the `toJSON` that runs.
         if bi_json_read_runs_user(vm, cur, ATOM_TO_JSON) { bi_json_note_user_call(mut st) }
+        let rmark: u64 = vm.temp_roots.len()
+        vm.temp_roots.push(cur)
         let tj: Option<Slot> = ops_get_prop(mut vm, cur, ATOM_TO_JSON, false)
+        vm.temp_roots.truncate(rmark)
         let tojson: Slot = match tj { .Some(v) => v, .None => return .None }
         if ops_is_callable(vm, tojson) {
             if val_is_obj(tojson) && ops_obj_kind(vm, val_as_id(tojson)) != KIND_NATIVE {
@@ -2989,16 +3009,23 @@ priv fn bi_json_already_parsed(vm: Vm, s: Slot) -> bool {
 priv fn bi_json_m_parse(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let arg0: Slot = if args.len() > 0u64 { args[0] } else { SLOT_UNDEF }
     if bi_json_already_parsed(vm, arg0) { return arg0 }
-    let text_opt: Option<u32> = ops_to_string(mut vm, arg0)
-    let text_id: u32 = match text_opt { .Some(v) => v, .None => return SLOT_UNDEF }
-    let parsed: Option<Slot> = bi_json_parse_id(mut vm, text_id, true)
-    let value: Slot = match parsed { .Some(v) => v, .None => return SLOT_UNDEF }
     let reviver: Slot = if args.len() > 1u64 { args[1] } else { SLOT_UNDEF }
+    let rmark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(reviver)
+    let text_opt: Option<u32> = ops_to_string(mut vm, arg0)
+    let text_id: u32 = match text_opt { .Some(v) => v, .None => { vm.temp_roots.truncate(rmark); return SLOT_UNDEF } }
+    vm.temp_roots.push(val_str(text_id))
+    let parsed: Option<Slot> = bi_json_parse_id(mut vm, text_id, true)
+    let value: Slot = match parsed { .Some(v) => v, .None => { vm.temp_roots.truncate(rmark); return SLOT_UNDEF } }
     if prom_refused_callable(vm, reviver) {
+        vm.temp_roots.truncate(rmark)
         vm_throw_type(mut vm, "JSON.parse cannot use this callable as a callback; wrap it in an arrow function, e.g. (value) => fn(value).")
         return SLOT_UNDEF
     }
-    if !prom_supported_callback(vm, reviver) { return value }
+    if !prom_supported_callback(vm, reviver) {
+        vm.temp_roots.truncate(rmark)
+        return value
+    }
     let snaps: Vec<BiJsonSnap> = []
     let snap_val: Slot = value
     let root_snap: i32 = -1i32
@@ -3009,7 +3036,19 @@ priv fn bi_json_m_parse(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, ps
     let proto: i32 = vm.protos.object_proto.to_i32()
     let holder: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, proto, 0u32)
     obj_define_prop(mut vm.heap, holder, ATOM_EMPTY, false, snap_val, PROP_DEFAULT)
+    vm.temp_roots.push(val_obj(holder))
+    if root_snap >= 0i32 {
+        let si: u64 = 0u64
+        while si < snaps.len() {
+            let rv: Slot = snaps[si].raw_val
+            if val_is_str(rv) || val_is_obj(rv) || val_is_big(rv) { vm.temp_roots.push(rv) }
+            let ssid: u32 = snaps[si].source_sid
+            if ssid != 0u32 { vm.temp_roots.push(val_str(ssid)) }
+            si += 1u64
+        }
+    }
     let out: Option<Slot> = bi_json_internalize(mut vm, val_obj(holder), ATOM_EMPTY, reviver, root_snap, snaps)
+    vm.temp_roots.truncate(rmark)
     match out { .Some(v) => v, .None => SLOT_UNDEF }
 }
 

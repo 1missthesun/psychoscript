@@ -937,3 +937,678 @@ return {
         assert trt_result(mut rt3, "status", "[]") == "\"alive\""
     }
 }
+
+test "runtime: short session calls skip eager heap marks and collect garbage without unbounded arena growth" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = rt_new()
+        let lim: VmLimits = diag_limits_default()
+        lim.has_max_heap_bytes = true
+        lim.max_heap_bytes = 67_108_864u64
+        assert rt_set_limits(mut rt, lim) is .None
+        let started: OutcomeData = rt_session_start(mut rt, """
+let n = 0;
+({ tick: function (ev) { n += Object.keys(ev).length; return { ok: true, n: n } } })
+""")
+        assert started.ok
+        assert rt.heap_bytes_dirty
+        let measures_before: u64 = rt.active_vm.meter.measures
+
+        // 2,000 short calls allocating ~6 objects/strings each (~12k total) under a 64 MiB cap:
+        // previously ran >= 4,000 full-heap marks and 0 collections (arena grew monotonically).
+        let i: u64 = 0u64
+        while i < 2000u64 {
+            let out: OutcomeData = rt_session_call(mut rt, "tick", "[{\"type\":\"ev\",\"a\":1,\"b\":\"hi\",\"c\":true}]")
+            assert out.ok
+            i += 1u64
+        }
+        let measures_delta: u64 = rt.active_vm.meter.measures - measures_before
+        assert measures_delta < 20u64
+        assert rt.active_vm.gc.collections >= 1u64
+        assert rt.active_vm.heap.objs.len() < 10_000u64
+
+        // rt_heap_bytes still returns the exact reachable heap lazily, and rt_gc_collect clears dirty.
+        let lazy_bytes: u64 = rt_heap_bytes(rt)
+        assert lazy_bytes > 0u64
+        let after_gc: u64 = rt_gc_collect(mut rt)
+        assert !rt.heap_bytes_dirty
+        assert after_gc <= lazy_bytes
+        assert rt_heap_bytes(rt) == after_gc
+    }
+}
+
+test "runtime: GC reclaims dead closure cells, superseded REPL cells, async-wrapper coroutines, and settled pending calls" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, TrtSuspendOs, std.sys.Clock.Live } {
+        // 1. Long-lived session allocating captured 100 KB strings in async closures & returning
+        //    pending promises (thenable adoption) stays well under a 2 MiB max_heap_bytes cap.
+        let rt: Runtime = rt_new()
+        let lim: VmLimits = diag_limits_default()
+        lim.has_max_heap_bytes = true
+        lim.max_heap_bytes = 2_097_152u64
+        assert rt_set_limits(mut rt, lim) is .None
+        let started: OutcomeData = rt_session_start(mut rt, """
+let kept = { tag: 42 };
+const readKept = () => kept.tag;
+async function inner(x) { return x.length; }
+async function handle(ev) {
+    const big = 'z'.repeat(100000);
+    const fn = () => big.length + ev.n;
+    const v = fn();
+    if (v < 0) return 0;
+    return inner(big);
+}
+({ handle: handle, readKept: readKept })
+""")
+        assert started.ok
+        let i: u64 = 0u64
+        while i < 80u64 {
+            let out: OutcomeData = rt_session_call(mut rt, "handle", "[{\"n\":1}]")
+            assert out.ok && out.value_json == "100000"
+            i += 1u64
+        }
+        let after: u64 = rt_gc_collect(mut rt)
+        assert after < 300_000u64
+        assert rt.active_vm.cells.len() < 30u64
+        assert rt.active_vm.coroutines.len() < 30u64
+        assert rt_session_call(mut rt, "readKept", "[]").value_json == "42"
+        // Snapshot after cell recycling still validates cleanly (no dangling Slots in vm.cells).
+        let snap: Vec<u8> = match rt_snapshot_to_bytes(rt) {
+            .Ok(b) => b,
+            .Err(_) => { assert false; [] },
+        }
+        let rt_back: Runtime = rt_new()
+        assert rt_snapshot_from_bytes(mut rt_back, snap.view_of()) is .None
+        assert rt_session_call(mut rt_back, "readKept", "[]").value_json == "42"
+
+        // 2. Superseded REPL `const` bindings are reclaimed while captured old bindings stay alive.
+        let repl: Runtime = rt_new()
+        let rlim: VmLimits = diag_limits_default()
+        rlim.has_max_heap_bytes = true
+        rlim.max_heap_bytes = 2_097_152u64
+        assert rt_set_limits(mut repl, rlim) is .None
+        assert rt_repl_start(mut repl).ok
+        assert rt_repl_eval_resumable_batch(mut repl, "const pin = 'p'.repeat(1000); const readPin = () => pin.length", "").ok
+        let j: u64 = 0u64
+        while j < 40u64 {
+            let o: OutcomeData = rt_repl_eval_resumable_batch(mut repl, "const text = 'm'.repeat(150000); text.length", "")
+            assert o.ok && o.value_json == "150000"
+            j += 1u64
+        }
+        assert rt_repl_eval_resumable_batch(mut repl, "const pin = 'new'; [pin, readPin()]", "").value_json == "[\"new\",1000]"
+
+        // 3. Settled pending_calls are dropped immediately and fatal limits in rt_session_call /
+        //    rt_resume_call JSON parsing are reported with their real kind (not "invalid JSON").
+        let rts: Runtime = rt_new()
+        rt_register_host_fn(mut rts, "job", 1u32, HOST_FLAG_ASYNC | HOST_FLAG_DURABLE, HOST_MIN_INDIRECT_FP, 0u64)
+        assert rt_session_start(mut rts, "({ ask: async function (x) { return await job(x); } })").ok
+        rts.active_vm.resumable = true
+        let s1: OutcomeData = rt_session_call(mut rts, "ask", "[1]")
+        assert s1.ok && rts.active_vm.pending_calls.len() == 1u64
+        let r1: OutcomeData = rt_resume_call(mut rts, 1u64, false, "", "99")
+        assert r1.ok && r1.value_json == "99" && rts.active_vm.pending_calls.len() == 0u64
+
+        // Fatal limit during rt_session_call arg parse -> DIAG_OBJECT_LIMIT_EXCEEDED (not bad JSON).
+        let rtf: Runtime = rt_new()
+        assert rt_session_start(mut rtf, "({ f: function (x) { return x; } })").ok
+        rtf.active_vm.limits.has_max_objects = true
+        rtf.active_vm.limits.max_objects = 2u64
+        let bad_arg: OutcomeData = rt_session_call(mut rtf, "f", "[{\"a\":{\"b\":{\"c\":1}}}]")
+        assert !bad_arg.ok && bad_arg.error.kind == ps.DIAG_OBJECT_LIMIT_EXCEEDED
+
+        // Fatal limit during rt_resume_call value parse -> DIAG_OBJECT_LIMIT_EXCEEDED (not bad JSON).
+        let rtr: Runtime = rt_new()
+        rt_register_host_fn(mut rtr, "job", 1u32, HOST_FLAG_ASYNC | HOST_FLAG_DURABLE, HOST_MIN_INDIRECT_FP, 0u64)
+        assert rt_repl_start(mut rtr).ok
+        let sr: OutcomeData = rt_repl_eval_resumable_batch(mut rtr, "await job(1)", "")
+        assert sr.ok && rt_repl_is_busy(rtr)
+        rtr.active_vm.limits.has_max_objects = true
+        rtr.active_vm.limits.max_objects = 2u64
+        let bad_res: OutcomeData = rt_resume_call(mut rtr, 1u64, false, "", "{\"a\":{\"b\":{\"c\":1}}}")
+        assert !bad_res.ok && bad_res.error.kind == ps.DIAG_OBJECT_LIMIT_EXCEEDED
+        assert !rt_repl_is_busy(rtr)
+    }
+}
+
+test "runtime: GC preserves thenable resolvers, drained session promises, and derived ctor this cells" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        // 1. Pending async promise owned only by a thenable's saved `resolve` survives idle GC.
+        let rt1: Runtime = rt_new()
+        assert rt_session_start(mut rt1, """
+let saved, got = "lost";
+const thenable = { then(r) { saved = r; } };
+async function inner() { return thenable; }
+async function outer() { got = await inner(); }
+({
+    start: async () => { outer(); return 1; },
+    finish: async () => { saved(5); for (let i = 0; i < 10; i++) await null; return got; }
+})
+""").ok
+        assert rt_session_call(mut rt1, "start", "[]").value_json == "1"
+        let _ = rt_gc_collect(mut rt1)
+        assert rt_session_call(mut rt1, "finish", "[]").value_json == "5"
+
+        // 2. Session call returning an async wrapper keeps its promise rooted when a generator
+        //    overwrites `program_result` and a background task triggers GC during the drain.
+        let rt2: Runtime = rt_new()
+        let lim2: VmLimits = diag_limits_default()
+        lim2.has_max_heap_bytes = true
+        lim2.max_heap_bytes = 67_108_864u64
+        assert rt_set_limits(mut rt2, lim2) is .None
+        assert rt_session_start(mut rt2, """
+function* g() { yield 1; }
+async function inner() { await null; g().next(); return 7; }
+async function bg() { for (let i = 0; i < 20; i++) await null; let a; for (let i = 0; i < 20000; i++) a = { i: i }; return a; }
+({ handle: async function () { bg(); return inner(); } })
+""").ok
+        let h2: OutcomeData = rt_session_call(mut rt2, "handle", "[]")
+        assert h2.ok && h2.value_json == "7"
+
+        // 3. Derived constructor using `arguments` and capturing a param keeps `this_cell` distinct
+        //    when `max_objects` forces GC inside `vm_push_closure_frame`.
+        let cap: u64 = 30u64
+        while cap <= 45u64 {
+            let rt3: Runtime = rt_new()
+            let lim3: VmLimits = diag_limits_default()
+            lim3.has_max_objects = true
+            lim3.max_objects = cap
+            assert rt_set_limits(mut rt3, lim3) is .None
+            let o3: OutcomeData = rt_eval(mut rt3, """
+class B {}
+class D extends B { constructor(n) { super(); void arguments.length; this.get = () => n; } }
+for (let i = 0; i < 80; i++) { const v = new D(i).get(); if (v !== i) throw new Error("bad " + i); }
+return "ok";
+""")
+            if o3.ok {
+                assert o3.value_json == "\"ok\""
+            } else {
+                assert o3.error.kind == ps.DIAG_OBJECT_LIMIT_EXCEEDED
+            }
+            cap += 1u64
+        }
+    }
+}
+
+test "runtime: async import cache survives session drain GC, then-getter GC keeps promise, and plain Object.* charges heap" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        // 1. Dynamic import() inside an async session drain keeps its cached module/namespace rooted.
+        let rt1: Runtime = rt_new()
+        assert rt_session_start(mut rt1, """
+({
+    load: async function () {
+        await null;
+        const m = await import('node:url');
+        return typeof m.URL;
+    }
+})
+""").ok
+        let m1: OutcomeData = rt_session_call(mut rt1, "load", "[]")
+        assert m1.ok && m1.value_json == "\"function\""
+        assert rt1.active_vm.temp_roots.len() == 0u64
+        let _ = rt_gc_collect(mut rt1)
+        let m2: OutcomeData = rt_session_call(mut rt1, "load", "[]")
+        assert m2.ok && m2.value_json == "\"function\""
+
+        // 2. Claimed promise resolver keeps `pid` rooted when a `then` getter triggers GC after
+        //    idle coroutine recycling (and allocates a new Promise that would reuse a freed id).
+        let rt2: Runtime = rt_new()
+        let lim2: VmLimits = diag_limits_default()
+        lim2.has_max_heap_bytes = true
+        lim2.max_heap_bytes = 67_108_864u64
+        assert rt_set_limits(mut rt2, lim2) is .None
+        assert rt_session_start(mut rt2, """
+let saved, got = "lost", decoy = "pending";
+async function inner() { return { then(r) { saved = r; } }; }
+async function outer() { got = await inner(); }
+({
+    start: async () => { outer(); return 1; },
+    finish: async () => {
+        saved({
+            get then() {
+                let a;
+                for (let i = 0; i < 20000; i++) a = { i: i };
+                const p = new Promise(() => {});
+                p.then((v) => { decoy = "wrong:" + v; });
+                return (r) => r(5);
+            }
+        });
+        for (let i = 0; i < 10; i++) await null;
+        return [got, decoy];
+    }
+})
+""").ok
+        assert rt_session_call(mut rt2, "start", "[]").value_json == "1"
+        let _ = rt_gc_collect(mut rt2)
+        let f2: OutcomeData = rt_session_call(mut rt2, "finish", "[]")
+        assert f2.ok && f2.value_json == "[5,\"pending\"]"
+        assert rt2.active_vm.temp_roots.len() == 0u64
+
+        // 3. Plain-object Object.values / Object.keys / Object.entries fast paths charge the heap
+        //    meter and trip max_heap_bytes inside the loop (before `keep = null` drops them).
+        let lim3: VmLimits = diag_limits_default()
+        lim3.has_max_heap_bytes = true
+        lim3.max_heap_bytes = 2_000_000u64
+        let cases: Vec<str> = [
+            "const o = {}; for (let i = 0; i < 5000; i++) o['k' + i] = 1; let keep = []; for (let i = 0; i < 60; i++) keep.push(Object.values(o)); keep = null; return 'missed';",
+            "const o = {}; for (let i = 0; i < 5000; i++) o['k' + i] = 1; let keep = []; for (let i = 0; i < 60; i++) keep.push(Object.keys(o)); keep = null; return 'missed';",
+            "const o = {}; for (let i = 0; i < 5000; i++) o['k' + i] = 1; let keep = []; for (let i = 0; i < 20; i++) keep.push(Object.entries(o)); keep = null; return 'missed';",
+        ]
+        let ci: u64 = 0u64
+        while ci < cases.len() {
+            let rt3: Runtime = rt_new()
+            assert rt_set_limits(mut rt3, lim3) is .None
+            let o3: OutcomeData = rt_eval(mut rt3, cases[ci])
+            assert !o3.ok && o3.error.kind == ps.DIAG_MEMORY_LIMIT_EXCEEDED
+            ci += 1u64
+        }
+    }
+}
+
+test "runtime: plain Object.assign and Array.from enforce max_heap_bytes inside session calls" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        // 1. Plain Object.assign({}, o) in a short session call after a large init must trip
+        //    max_heap_bytes instead of slipping past paced vm_heap_point_slot.
+        let rt1: Runtime = rt_new()
+        let lim1: VmLimits = diag_limits_default()
+        lim1.has_max_heap_bytes = true
+        lim1.max_heap_bytes = 4_194_304u64
+        assert rt_set_limits(mut rt1, lim1) is .None
+        assert rt_session_start(mut rt1, """
+const o = {}, keep = [];
+for (let i = 0; i < 10000; i++) o['k' + i] = 1;
+({ grow: function () { for (let i = 0; i < 40; i++) keep.push(Object.assign({}, o)); return 1; } })
+""").ok
+        let g1: OutcomeData = rt_session_call(mut rt1, "grow", "[]")
+        assert !g1.ok && g1.error.kind == ps.DIAG_MEMORY_LIMIT_EXCEEDED
+        assert rt1.active_vm.temp_roots.len() == 0u64
+
+        // 2. Array.from({ length: N }) where N * 16 >= slack must not let a pre-fill measurement
+        //    of the empty output array zero `meter.spent` and skip the post-fill check.
+        let rt2: Runtime = rt_new()
+        let lim2: VmLimits = diag_limits_default()
+        lim2.has_max_heap_bytes = true
+        lim2.max_heap_bytes = 4_194_304u64
+        assert rt_set_limits(mut rt2, lim2) is .None
+        assert rt_session_start(mut rt2, """
+let a = null, b = null;
+({ grow: function () { a = Array.from({ length: 200000 }); b = Array.from({ length: 200000 }); return 1; } })
+""").ok
+        let g2: OutcomeData = rt_session_call(mut rt2, "grow", "[]")
+        assert !g2.ok && g2.error.kind == ps.DIAG_MEMORY_LIMIT_EXCEEDED
+
+        // 3. Dense Array.from(src) with the same shape also trips max_heap_bytes.
+        let rt3: Runtime = rt_new()
+        assert rt_set_limits(mut rt3, lim2) is .None
+        assert rt_session_start(mut rt3, """
+const src = Array.from({ length: 150000 });
+let b = null;
+({ grow: function () { b = Array.from(src); return 1; } })
+""").ok
+        let g3: OutcomeData = rt_session_call(mut rt3, "grow", "[]")
+        assert !g3.ok && g3.error.kind == ps.DIAG_MEMORY_LIMIT_EXCEEDED
+    }
+}
+
+test "runtime: temporarily pinned user objects and Array builders enforce max_heap_bytes" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let lim: VmLimits = diag_limits_default()
+        lim.has_max_heap_bytes = true
+        lim.max_heap_bytes = 4_194_304u64
+
+        // 1. Recursive Array.from holding a large array as `thisArg` must still count it toward
+        //    max_heap_bytes (OBJ_BUILTIN above builtin_watermark is a temporary pin, not a builtin).
+        let rt1: Runtime = rt_new()
+        assert rt_set_limits(mut rt1, lim) is .None
+        assert rt_session_start(mut rt1, """
+const keep = [];
+function f(d) {
+    if (!d) return;
+    const a = Array.from({ length: 150000 });
+    keep.push(a);
+    Array.from([1], () => f(d - 1), a);
+}
+({ grow: function () { f(4); return 1; } })
+""").ok
+        let g1: OutcomeData = rt_session_call(mut rt1, "grow", "[]")
+        assert !g1.ok && g1.error.kind == ps.DIAG_MEMORY_LIMIT_EXCEEDED
+
+        // 2. Array builders that pin `out` must count `out` and check `max_heap_bytes` on return.
+        let cases: Vec<str> = [
+            "const a = Array.from({ length: 100000 }); const b = Array.from({ length: 6 }, () => a); b.push([1]); let x = null; ({ grow: () => { x = b.flat(); return 1; } })",
+            "const a = Array.from({ length: 100000 }); let x = null; ({ grow: () => { x = [1, 2, 3].flatMap(() => a); return 1; } })",
+            "const a = Array.from({ length: 150000 }); let x = null; ({ grow: () => { x = a.concat([1]); return 1; } })",
+            "const a = Array.from({ length: 150000 }); let x = null; ({ grow: () => { x = a.filter(() => true); return 1; } })",
+            "const a = Array.from({ length: 150000 }); let x = null; ({ grow: () => { x = a.slice(); return 1; } })",
+            "const a = Array.from({ length: 150000 }); let x = null; ({ grow: () => { x = a.toReversed(); return 1; } })",
+            "const a = Array.from({ length: 150000 }); let x = null; ({ grow: () => { x = a.toSpliced(0, 0); return 1; } })",
+            "const a = Array.from({ length: 150000 }); let x = null; ({ grow: () => { x = a.with(0, 1); return 1; } })",
+            "const a = Array.from({ length: 150000 }); let x = null; ({ grow: () => { x = a.toSorted(); return 1; } })",
+            "const a = Array.from({ length: 150000 }); let x = null; ({ grow: async () => { x = await Array.fromAsync(a); return 1; } })",
+            "const keep = []; ({ grow: () => { for (let i = 0; i < 400; i++) keep.push(Object.assign([], { length: 1000 })); return 1; } })",
+        ]
+        let ci: u64 = 0u64
+        while ci < cases.len() {
+            let rt: Runtime = rt_new()
+            assert rt_set_limits(mut rt, lim) is .None
+            assert rt_session_start(mut rt, cases[ci]).ok
+            let g: OutcomeData = rt_session_call(mut rt, "grow", "[]")
+            assert !g.ok && g.error.kind == ps.DIAG_MEMORY_LIMIT_EXCEEDED
+            ci += 1u64
+        }
+    }
+}
+
+test "runtime: dense index writes, non-spread concat, and remaining array builders enforce max_heap_bytes" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let lim: VmLimits = diag_limits_default()
+        lim.has_max_heap_bytes = true
+        lim.max_heap_bytes = 4_194_304u64
+        let cases: Vec<str> = [
+            // 1. ops_dense_write via Object.assign([], sparseish) with 1024-element gaps
+            "const s = {}, r = []; for (let k = 1024; k <= 51200; k += 1024) s[k] = 1; ({ grow: () => { for (let i = 0; i < 10; i++) r.push(Object.assign([], s)); return 1; } })",
+            // 2. Non-spread items in Array.prototype.concat via bind.apply
+            "let a = Array.from({ length: 50001 }); a[0] = []; const f = Function.prototype.bind.apply([].concat, a), r = []; a = null; ({ grow: () => { for (let i = 0; i < 10; i++) r.push(f()); return 1; } })",
+            // 3. Array.of via bind.apply
+            "let a = Array.from({ length: 50001 }); a[0] = Array; const f = Function.prototype.bind.apply(Array.of, a), r = []; a = null; ({ grow: () => { for (let i = 0; i < 10; i++) r.push(f()); return 1; } })",
+            // 4. Buffer.prototype.toJSON (300 KB buffer -> 4.8 MB array of numbers)
+            "const b = Buffer.alloc(300000); let x = null; ({ grow: () => { x = b.toJSON(); return 1; } })",
+            // 5. structuredClone of a dense array
+            "const a = Array.from({ length: 150000 }); let x = null; ({ grow: () => { x = structuredClone(a); return 1; } })",
+            // 6. Object.groupBy and Map.groupBy
+            "const a = Array.from({ length: 150000 }); let x = null; ({ grow: () => { x = Object.groupBy(a, () => 'k'); return 1; } })",
+            "const a = Array.from({ length: 150000 }); let x = null; ({ grow: () => { x = Map.groupBy(a, () => 'k'); return 1; } })",
+        ]
+        let ci: u64 = 0u64
+        while ci < cases.len() {
+            let rt: Runtime = rt_new()
+            assert rt_set_limits(mut rt, lim) is .None
+            assert rt_session_start(mut rt, cases[ci]).ok
+            let g: OutcomeData = rt_session_call(mut rt, "grow", "[]")
+            assert !g.ok && g.error.kind == ps.DIAG_MEMORY_LIMIT_EXCEEDED
+            ci += 1u64
+        }
+        assert ci == 7u64
+    }
+}
+
+test "runtime: Map.groupBy, arguments, JSON.parse reviver, and Object.groupBy stay rooted across GC" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let lim4: VmLimits = diag_limits_default()
+        lim4.has_max_heap_bytes = true
+        lim4.max_heap_bytes = 4_194_304u64
+
+        // 1. Map.groupBy: map, iterator, callback, and current item survive GC inside callback.
+        let rt1: Runtime = rt_new()
+        assert rt_set_limits(mut rt1, lim4) is .None
+        let o1: OutcomeData = rt_eval(mut rt1, "const a = Array.from({ length: 33000 }); return Map.groupBy(a, (_, i) => i === 32900 ? 'k' + i : 'k').get('k').length;")
+        assert o1.ok && o1.value_json == "32999"
+
+        // 2. arguments object survives GC during default-parameter evaluation (before OP_ARGUMENTS).
+        let rt2: Runtime = rt_new()
+        assert rt_set_limits(mut rt2, lim4) is .None
+        let o2: OutcomeData = rt_eval(mut rt2, "let k = 1, a = Array.from({ length: 33000 }); function f(x = 'a' + k) { return arguments.length; } return f.apply(null, a);")
+        assert o2.ok && o2.value_json == "33000"
+
+        // 3. JSON.parse reviver: holder, parsed array, context object, and source strings survive GC.
+        let lim128: VmLimits = diag_limits_default()
+        lim128.has_max_heap_bytes = true
+        lim128.max_heap_bytes = 131_072u64
+        let rt3: Runtime = rt_new()
+        assert rt_set_limits(mut rt3, lim128) is .None
+        let o3: OutcomeData = rt_eval(mut rt3, "return JSON.parse('[' + '1,'.repeat(1100) + '1]', (k, v) => k === '0' ? 'x' + v : v).length;")
+        assert o3.ok && o3.value_json == "1101"
+
+        // 4. Object.groupBy: remaining unvisited generator items survive GC inside callback.
+        let rt4: Runtime = rt_new()
+        assert rt_set_limits(mut rt4, lim4) is .None
+        let o4: OutcomeData = rt_eval(mut rt4, "function* g() { for (let i = 0; i < 33000; i++) yield i; yield { x: 1 }; } const m = Object.groupBy(g(), (_, i) => i === 32900 ? 'k' + i : 'k'); return m.k[m.k.length - 1].x;")
+        assert o4.ok && o4.value_json == "1"
+
+        // 5. Object.groupBy: uninterned lone-surrogate key stays rooted across GC (not recycled/merged).
+        let rt5: Runtime = rt_new()
+        assert rt_set_limits(mut rt5, lim128) is .None
+        let o5: OutcomeData = rt_eval(mut rt5, "return Object.keys(Object.groupBy(Array.from({ length: 1100 }), (_, i) => i === 0 ? String.fromCharCode(0xD800) : i === 1050 ? 'k' + i : 'k')).length;")
+        assert o5.ok && o5.value_json == "3"
+
+        // 6. Object.groupBy: large string group keys are counted during mid-walk heap measurements.
+        let rt6: Runtime = rt_new()
+        assert rt_set_limits(mut rt6, lim4) is .None
+        let o6: OutcomeData = rt_eval(mut rt6, "const p = 'x'.repeat(50000); Object.groupBy(Array.from({ length: 100 }), (_, i) => { const s = '' + i; return p + s; }); return 1;")
+        assert !o6.ok && o6.error.kind == ps.DIAG_MEMORY_LIMIT_EXCEEDED
+
+        // 7. Object.groupBy: keyv stays rooted across ToPropertyKey (toString -> valueOf).
+        let rt7: Runtime = rt_new()
+        assert rt_set_limits(mut rt7, lim128) is .None
+        let o7: OutcomeData = rt_eval(mut rt7, "const ts = () => { let s = ''; for (let j = 0; j < 20; j++) s = 'k' + j; return {}; }; return Object.groupBy(Array.from({ length: 1100 }), (_, i) => { if (i !== 1000) return 'k'; const o = { valueOf: () => 'ok' }; o.toString = ts; return o; }).ok.length;")
+        assert o7.ok && o7.value_json == "1"
+    }
+}
+
+test "runtime: unbounded GC paces on charged bytes and bounded measure does not starve collect" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, TrtSuspendOs, std.sys.Clock.Live } {
+        // 1. Unbounded heap: 32 x 1 MiB Uint8Array (32 objects << 131,072 slots, < 4,096 steps)
+        //    must trigger GC via GC_UNBOUNDED_SLACK (8 MiB) instead of waiting for 131k slots.
+        let rt1: Runtime = rt_new()
+        assert rt_repl_start(mut rt1).ok
+        let c0: u64 = rt1.active_vm.gc.collections
+        let o1: OutcomeData = rt_repl_eval_resumable_batch(mut rt1, """
+let last = 0;
+for (let i = 0; i < 32; i++) {
+    const b = new Uint8Array(1048576);
+    b[0] = i;
+    last = b[0];
+}
+last
+""", "")
+        assert o1.ok && o1.value_json == "31"
+        assert rt1.active_vm.gc.collections >= c0 + 3u64
+        assert rt1.active_vm.temp_roots.len() == 0u64
+
+        // Same for 32 x 1 MiB strings built via String.prototype.repeat.
+        let c1: u64 = rt1.active_vm.gc.collections
+        let o2: OutcomeData = rt_repl_eval_resumable_batch(mut rt1, """
+let n = 0;
+for (let i = 0; i < 32; i++) {
+    const s = "a".repeat(1048576);
+    n = s.length;
+}
+n
+""", "")
+        assert o2.ok && o2.value_json == "1048576"
+        assert rt1.active_vm.gc.collections >= c1 + 3u64
+        assert rt1.active_vm.temp_roots.len() == 0u64
+
+        // Same for JS JSON.parse ASCII fast path (bi_json_parse_id -> bi_json_a_parse_document).
+        let c2: u64 = rt1.active_vm.gc.collections
+        let o3: OutcomeData = rt_repl_eval_resumable_batch(mut rt1, """
+const bigJson = '"' + "b".repeat(1048576) + '"';
+let jn = 0;
+for (let i = 0; i < 24; i++) {
+    jn = JSON.parse(bigJson).length;
+}
+jn
+""", "")
+        assert o3.ok && o3.value_json == "1048576"
+        assert rt1.active_vm.gc.collections >= c2 + 2u64
+        assert rt1.active_vm.temp_roots.len() == 0u64
+
+        // GC-safety regressions: unbounded slack must NOT collect mid-opcode or inside native ctors.
+        let o4: OutcomeData = rt_repl_eval_resumable_batch(mut rt1, """
+// new Promise with bound native executor, resolved closure, and 0-arg throwing closure
+const p1 = new Promise(String.prototype.repeat.bind("a", 5000000));
+const p2 = await new Promise((resolve) => {
+    resolve(42);
+    for (let i = 0; i < 9; i++) { const u = new Uint8Array(1048576); }
+});
+let p3 = "";
+try {
+    await new Promise(() => {
+        for (let i = 0; i < 9; i++) { const u = new Uint8Array(1048576); }
+        throw new Error("boom");
+    });
+} catch (e) {
+    p3 = e.message;
+}
+// new Map with entry getter crossing 8 MiB
+const mp = new Map([{ get 0() { for (let i = 0; i < 9; i++) { const u = new Uint8Array(1048576); } return "k"; }, 1: "v" }]);
+// Pure-native ops_add, ops_relational, and OP_DEFINE_ELEM crossing 8 MiB mid-opcode
+const bigTail = "x".repeat(4500000);
+const eAcute = String.fromCharCode(0xe9);
+const addOk = (["hello", "world"] + [eAcute, bigTail]).startsWith("hello,world" + eAcute + ",");
+const relOk = (["z", "z"] < ["a", bigTail, eAcute]) === false;
+const lit = { [[eAcute, bigTail]]: { live: 1 } };
+const litOk = Object.values(lit)[0].live === 1;
+// Thenable 0-arg throw after crossing 8 MiB (prom_run_thenable roots resolve_fn/reject_fn)
+let thErr = "";
+try {
+    await { then() { "a".repeat(5000000); throw new Error("then-boom"); } };
+} catch (e) {
+    thErr = e.message;
+}
+// Unreferenced async generator surviving GC both while resumed and while queued
+const ag1 = (await (async function*() {
+    await 1;
+    for (let i = 0; i < 9; i++) { const u = new Uint8Array(1048576); }
+    yield 42;
+})().next()).value;
+const ag2p = (async function*() { await 1; yield 43; })().next();
+for (let i = 0; i < 9; i++) { const u = new Uint8Array(1048576); }
+const ag2 = (await ag2p).value;
+// Nested callback crossing BOTH 8 MiB and > 4,096 steps defers unbounded GC until outer loop
+const mp2 = new Map([{ get 0() { "a".repeat(5000000); let s = 0; for (let i = 0; i < 2000; i++) s += i; return "k" + (s > 0 ? "" : "x"); }, 1: "v2" }]);
+// Re-entrant prom_drain_jobs (Array.fromAsync) preserves outer running_job (finally value, then child, async gen)
+const rf = await Promise.resolve({ secret: 1 }).finally(() => {
+    Array.fromAsync([Promise.resolve(1).then(() => 2)]);
+    "a".repeat(5000000);
+    const junk = { other: 2 };
+});
+const rt = await Promise.resolve(1).then(() => {
+    Array.fromAsync([Promise.resolve(1).then(() => 2)]);
+    "a".repeat(5000000);
+    const junkP = new Promise(() => {});
+    return 99;
+});
+const ag3 = (await (async function*() {
+    await 1;
+    Array.fromAsync([Promise.resolve(1).then(() => 2)]);
+    "a".repeat(5000000);
+    yield 44;
+})().next()).value;
+return (p1 instanceof Promise) && p2 === 42 && p3 === "boom" && mp.get("k") === "v" && addOk && relOk && litOk
+    && thErr === "then-boom" && ag1 === 42 && ag2 === 43 && mp2.get("k") === "v2"
+    && rf.secret === 1 && rt === 99 && ag3 === 44;
+""", "")
+        assert o4.ok && o4.value_json == "true"
+        assert rt1.active_vm.temp_roots.len() == 0u64
+
+        // 2. Bounded heap: non-collecting vm_check_heap_limit resets meas_spent, NOT spent,
+        //    so vm_gc_if_needed still collects instead of being starved by measurements.
+        let rt2: Runtime = rt_new()
+        let lim: VmLimits = diag_limits_default()
+        lim.has_max_heap_bytes = true
+        lim.max_heap_bytes = 1_048_576u64
+        assert rt_set_limits(mut rt2, lim) is .None
+        assert rt_repl_start(mut rt2).ok
+        let slack: u64 = gc_meter_slack(rt2.active_vm.meter)
+        let _ = gc_meter_charge(mut rt2.active_vm.meter, slack + 16u64)
+        assert rt2.active_vm.meter.spent >= slack
+        assert rt2.active_vm.meter.meas_spent >= slack
+        assert vm_check_heap_limit(mut rt2.active_vm)
+        assert rt2.active_vm.meter.meas_spent == 0u64
+        assert rt2.active_vm.meter.spent >= slack
+        assert !gc_meter_needs_point_check(rt2.active_vm.meter, vm_live_objs(rt2.active_vm), vm_live_strs(rt2.active_vm))
+        assert !gc_meter_charge(mut rt2.active_vm.meter, 16u64)
+        let cb: u64 = rt2.active_vm.gc.collections
+        vm_gc_if_needed(mut rt2.active_vm)
+        assert rt2.active_vm.gc.collections == cb + 1u64
+        assert rt2.active_vm.meter.spent == 0u64
+        assert rt2.active_vm.meter.meas_spent == 0u64
+
+        // Explicit rt_gc_collect (abi_gc_collect) also resets spent and meas_spent.
+        let _ = gc_meter_charge(mut rt2.active_vm.meter, 4096u64)
+        let _ = rt_gc_collect(mut rt2)
+        assert rt2.active_vm.meter.spent == 0u64
+        assert rt2.active_vm.meter.meas_spent == 0u64
+    }
+}
+
+test "runtime: structuredClone accessor getters survive bounded-heap GC and leave temp_roots clean" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ps.NoOs, std.sys.Clock.Live } {
+        let rt: Runtime = rt_new()
+        let lim: VmLimits = diag_limits_default()
+        lim.has_max_heap_bytes = true
+        lim.max_heap_bytes = 2_097_152u64
+        assert rt_set_limits(mut rt, lim) is .None
+        let src: str = """
+function churn() {
+    for (let i = 0; i < 6; i++) {
+        const s = "a".repeat(200000);
+        let acc = 0;
+        for (let j = 0; j < 1000; j++) acc += j;
+        if (s.length === 0 || acc < 0) throw new Error("unreachable");
+    }
+    const tmp = [];
+    for (let i = 0; i < 32; i++) tmp.push({ junk: i });
+    return tmp.length;
+}
+({
+    run: function () {
+        // 1. Fresh object returned by getter `a` must stay rooted in `seen` so GC in `b`
+        //    cannot recycle its id into a false `seen` hit (or sweep `a`'s clone).
+        const shared = { tag: "keep" };
+        const o = {
+            get a() { return { x: 1, s: shared }; },
+            get b() { churn(); return { y: 2, s: shared }; },
+        };
+        const c = structuredClone(o);
+        const ok1 = c.a.x === 1 && c.b.y === 2 && c.a !== c.b && c.a.s === c.b.s && c.a.s.tag === "keep";
+
+        // 2. Map key getter deletes entry and triggers GC while value is held; value getter
+        //    triggers GC while a non-ASCII string key is held.
+        const m = new Map();
+        const mk = { get k() { m.clear(); churn(); return "mk"; } };
+        m.set(mk, { nested: 99 });
+        const cm = structuredClone(m);
+        const me = [...cm.entries()];
+        const ok2 = me.length === 1 && me[0][0].k === "mk" && me[0][1].nested === 99;
+
+        const m2 = new Map();
+        const wk = String.fromCharCode(0xe9) + "key";
+        m2.set(wk, { get v() { m2.clear(); churn(); return 77; } });
+        const cm2 = structuredClone(m2);
+        const ok3 = cm2.get(wk).v === 77;
+
+        // 3. Non-ASCII property key deleted during an earlier getter + GC.
+        const wk2 = String.fromCharCode(0xe9) + "drop";
+        const o2 = { get first() { delete o2[wk2]; churn(); return 5; } };
+        o2[wk2] = 6;
+        const c2 = structuredClone(o2);
+        const ok4 = c2.first === 5 && !(wk2 in c2);
+
+        // 4. Error accessor `cause` triggering GC.
+        const err = new Error("e");
+        Object.defineProperty(err, "cause", { get() { churn(); return { ok: true }; } });
+        const ce = structuredClone(err);
+        const ok5 = ce.message === "e" && ce.cause.ok === true;
+
+        // 5. Re-entrant structuredClone inside a getter.
+        const c3 = structuredClone({ get inner() { return structuredClone({ get z() { churn(); return 12; } }); } });
+        const ok6 = c3.inner.z === 12;
+
+        return ok1 && ok2 && ok3 && ok4 && ok5 && ok6;
+    },
+    fail: function () {
+        return structuredClone({ a: { x: 1 }, get b() { churn(); throw new Error("clone-fail"); } });
+    },
+})
+"""
+        assert rt_session_start(mut rt, src).ok
+        let before: u64 = rt.active_vm.gc.collections
+        assert trt_result(mut rt, "run", "[]") == "true"
+        assert rt.active_vm.gc.collections > before
+        assert rt.active_vm.temp_roots.len() == 0u64
+
+        let threw: OutcomeData = rt_session_call(mut rt, "fail", "[]")
+        assert !threw.ok
+        assert threw.error.message.contains("clone-fail")
+        assert rt.active_vm.temp_roots.len() == 0u64
+    }
+}

@@ -1060,7 +1060,7 @@ priv fn str_alloc_i64(mut tbl: StrTable, n: i64) -> u32 {
 /// number added to a builder never reaches the general formatter.
 priv fn str_push_dec_small(mut b: std.bytes.Bytes, n: u64) {
     let div: u64 = 1u64
-    while div * 10u64 <= n { div = div * 10u64 }
+    while div <= n / 10u64 { div = div * 10u64 }
     let x: u64 = n
     loop {
         b.push_byte(0x30u8 + (x / div).to_u8())
@@ -1108,11 +1108,13 @@ priv fn str_concat_str_i64(mut tbl: StrTable, a: u32, n: i64) -> u32 {
                         if tbl.ci_tag.len() == 8192u64 && tbl.ci_tag[slot] == tag {
                             let cid: u32 = tbl.ci_id[slot]
                             let ci: u64 = cid.to_u64()
-                            if ci < tbl.entries.len() && tbl.entries[ci].alive && ci < tbl.grow_refs.len() {
+                            if ci < tbl.entries.len() && tbl.entries[ci].alive && tbl.entries[ci].is_ascii && ci < tbl.grow_refs.len() {
                                 let cr: StrGrowRef = tbl.grow_refs[ci]
                                 let cg: u64 = cr.buf_id.to_u64()
                                 let cl: u64 = cr.len.to_u64()
-                                if cr.buf_id != STR_NO_GROW && cg < tbl.grow_bufs.len() && cl > an && cr.off.to_u64() + cl <= tbl.grow_bufs[cg].len() {
+                                // `nu < 8192` is at most 4 decimal digits; bound `cl - an` so a recycled
+                                // grow-buf id holding >= 20 trailing digits cannot overflow `acc`.
+                                if cr.buf_id != STR_NO_GROW && cg < tbl.grow_bufs.len() && cl > an && cl - an <= 4u64 && cr.off.to_u64() + cl <= tbl.grow_bufs[cg].len() {
                                     let v: [u8] = tbl.grow_bufs[cg].view_range(cr.off.to_u64(), cr.off.to_u64() + cl)
                                     let pa: [u8] = tbl.entries[a].utf8
                                     if std.bytes.eq(v[0u64..an], pa) {
@@ -1123,7 +1125,12 @@ priv fn str_concat_str_i64(mut tbl: StrTable, a: u32, n: i64) -> u32 {
                                         if cl - an > 1u64 && v[an] == 0x30u8 { d_ok = false }
                                         while di < cl && d_ok {
                                             let ch: u8 = v[di]
-                                            if ch < 0x30u8 || ch > 0x39u8 { d_ok = false } else { acc = acc * 10u64 + (ch - 0x30u8).to_u64() }
+                                            if ch < 0x30u8 || ch > 0x39u8 {
+                                                d_ok = false
+                                            } else {
+                                                acc = acc * 10u64 + (ch - 0x30u8).to_u64()
+                                                if acc > nu { d_ok = false }
+                                            }
                                             di += 1u64
                                         }
                                         if d_ok && acc == nu { return cid }

@@ -419,6 +419,12 @@ priv struct Heap {
     storages: Vec<BytesStorage>,
     typed_views: Vec<TypedViewObj>,
     bigints: Vec<BigIntVal>,
+    /// Parallel liveness bit for each slot of `bigints`; false while a slot sits on `free_bigints`.
+    big_alive: Vec<bool>,
+    /// Reclaimed `bigints` indices kept in descending order so `pop` hands out the lowest index first.
+    free_bigints: Vec<u32>,
+    /// Live `bigints` count recorded after the last collection (or snapshot restore), for GC pacing.
+    big_gc_base: u64,
     regexps: Vec<RegExpObj>,
     dates: Vec<f64>,
     errors: Vec<ErrorObj>,
@@ -471,6 +477,9 @@ priv fn heap_new() -> Heap {
         storages: [],
         typed_views: [],
         bigints: [],
+        big_alive: [],
+        free_bigints: [],
+        big_gc_base: 0u64,
         regexps: [],
         dates: [],
         errors: [],
@@ -935,19 +944,31 @@ priv fn heap_store_u64_le(mut data: [u8], at: u64, v: u64) {
 }
 
 /// A BigInt value. Returns the *bigint arena index* (a `TAG_BIG` payload), not an object id.
+/// Reuses the lowest reclaimed index from `free_bigints` when one is available.
 priv fn heap_alloc_bigint(mut heap: Heap, move b: BigIntVal) -> u32 {
+    let flen: u64 = heap.free_bigints.len()
+    if flen > 0u64 {
+        let idx: u32 = heap.free_bigints[flen - 1u64]
+        heap.free_bigints.truncate(flen - 1u64)
+        let at: u64 = idx.to_u64()
+        heap.bigints[at] = b
+        heap.big_alive[at] = true
+        return idx
+    }
     let idx: u32 = heap.bigints.len().to_u32()
     heap.bigints.push(b)
+    heap.big_alive.push(true)
     idx
 }
 
-/// The bytes one BigInt costs in the bigint arena: the value header plus four bytes per limb.
-///
-/// The heap has no bigint free list, so a bigint's limbs live until the run ends; the meter charges
-/// them here so dead-BigInt churn still counts against `max_heap_bytes`.
-@overflow(wrap)
+/// The bytes one live BigInt costs in the bigint arena: the `BigIntVal` slot (`neg` + `Vec<u32>`
+/// header, 32 bytes) plus four bytes per limb (saturating).
 priv fn heap_bigint_bytes(b: BigIntVal) -> u64 {
-    16u64 + b.limbs.len() * 4u64
+    let n: u64 = b.limbs.len()
+    if n > (std.u64.MAX - HEAP_BIGINT_BYTES) / 4u64 {
+        return std.u64.MAX
+    }
+    HEAP_BIGINT_BYTES + n * 4u64
 }
 
 priv fn heap_alloc_regexp(mut heap: Heap, proto: i32, pattern: u32, flags: u8) -> u32 {

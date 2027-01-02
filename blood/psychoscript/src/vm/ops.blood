@@ -271,6 +271,14 @@ priv fn ops_dense_write(mut vm: Vm, id: u32, idx: u64, val: Slot) -> bool {
     let n: u64 = vm.heap.arrays[store].len()
     if idx >= n {
         if idx - n > OPS_SPARSE_GAP { return false }
+        let want: u64 = idx + 1u64
+        if vm.limits.has_max_heap_bytes {
+            if want > vm.limits.max_heap_bytes / HEAP_ELEMENT_BYTES {
+                vm_set_heap_fatal(mut vm)
+                return false
+            }
+            let _: bool = gc_meter_charge(mut vm.meter, (want - n) * HEAP_ELEMENT_BYTES)
+        }
         let i: u64 = n
         while i < idx {
             vm.heap.arrays[store].push(SLOT_UNINIT)
@@ -305,6 +313,14 @@ priv fn ops_dense_push(mut vm: Vm, id: u32, val: Slot) needs { ps.Host, ps.Secre
     }
     let store: u64 = ops_elem_store(vm, id)
     if store >= vm.heap.arrays.len() { return }
+    if vm.limits.has_max_heap_bytes {
+        let want: u64 = vm.heap.arrays[store].len() + 1u64
+        if want > vm.limits.max_heap_bytes / HEAP_ELEMENT_BYTES {
+            vm_set_heap_fatal(mut vm)
+            return
+        }
+        let _: bool = gc_meter_charge(mut vm.meter, HEAP_ELEMENT_BYTES)
+    }
     vm.heap.arrays[store].push(val)
 }
 
@@ -316,6 +332,13 @@ priv fn ops_dense_set_len(mut vm: Vm, id: u32, want: u64) -> bool {
     if want <= n {
         vm.heap.arrays[store].truncate(want)
         return true
+    }
+    if vm.limits.has_max_heap_bytes {
+        if want > vm.limits.max_heap_bytes / HEAP_ELEMENT_BYTES {
+            vm_set_heap_fatal(mut vm)
+            return false
+        }
+        let _: bool = gc_meter_charge(mut vm.meter, (want - n) * HEAP_ELEMENT_BYTES)
     }
     let i: u64 = n
     while i < want {
@@ -615,11 +638,18 @@ priv fn ops_get_elem(mut vm: Vm, obj: Slot, key: Slot) -> Option<Slot> needs { p
     if val_is_lbl(obj) || val_is_lbl(key) {
         let op: (Slot, u32) = lbl_unlabel(vm, obj)
         let kp: (Slot, u32) = lbl_unlabel(vm, key)
+        let lmark: u64 = vm.temp_roots.len()
+        vm.temp_roots.push(obj)
+        vm.temp_roots.push(key)
         if kp.1 != 0u32 {
             let _ = lbl_decide(mut vm, DEC_KEY, kp.1, "")
-            if vm.has_exception || vm.has_fatal { return .None }
+            if vm.has_exception || vm.has_fatal {
+                vm.temp_roots.truncate(lmark)
+                return .None
+            }
         }
         let got: Option<Slot> = ops_get_elem(mut vm, op.0, kp.0)
+        vm.temp_roots.truncate(lmark)
         if got is .None { return .None }
         let r: Slot = if got is .Some(v) { v } else { SLOT_UNDEF }
         let set: u32 = lbl_union(mut vm, op.1, kp.1)
@@ -651,7 +681,10 @@ priv fn ops_get_elem(mut vm: Vm, obj: Slot, key: Slot) -> Option<Slot> needs { p
             return .None
         }
     }
+    let rmark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(obj)
     let pk: Option<PropKey> = ops_to_prop_key(mut vm, key)
+    vm.temp_roots.truncate(rmark)
     if pk is .None { return .None }
     let k: PropKey = if pk is .Some(x) { x } else { return .None }
     if k.is_sym { return ops_get_prop(mut vm, obj, k.key, true) }
@@ -905,6 +938,28 @@ priv fn ops_call_conv(mut vm: Vm, recv: Slot, key: u32) -> Option<OpsCall> needs
     if r is .None { return .None }
     let v: Slot = if r is .Some(x) { x } else { SLOT_UNDEF }
     .Some(OpsCall { ok: true, val: v })
+}
+
+/// Converts both operands of a binary operator with `ops_to_primitive`, keeping `b` rooted while
+/// converting `a` and keeping `a`'s primitive result (e.g. a freshly allocated BigInt or string)
+/// rooted while converting `b`. Zero overhead when neither operand is an object.
+@inline
+priv fn ops_to_primitive_pair(mut vm: Vm, a: Slot, b: Slot, hint: u8) -> Option<(Slot, Slot)> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(a) && !val_is_obj(b) { return .Some((a, b)) }
+    let rmark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(b)
+    let pa: Option<Slot> = ops_to_primitive(mut vm, a, hint)
+    if pa is .None {
+        vm.temp_roots.truncate(rmark)
+        return .None
+    }
+    let x: Slot = if pa is .Some(v) { v } else { SLOT_UNDEF }
+    vm.temp_roots[rmark] = x
+    let pb: Option<Slot> = ops_to_primitive(mut vm, b, hint)
+    vm.temp_roots.truncate(rmark)
+    if pb is .None { return .None }
+    let y: Slot = if pb is .Some(v) { v } else { SLOT_UNDEF }
+    .Some((x, y))
 }
 
 /// ToPrimitive: a program's Symbol.toPrimitive first, then toString / valueOf in the order the
@@ -1225,7 +1280,7 @@ priv fn ops_is_callable(vm: Vm, s: Slot) -> bool {
 
 /// Allocates the result of a BigInt operator, or reports the size limit.
 priv fn ops_big_done(mut vm: Vm, r: Option<BigIntVal>) -> Option<Slot> {
-    if r is .Some(b) { return .Some(val_big(heap_alloc_bigint(mut vm.heap, b.clone()))) }
+    if r is .Some(b) { return .Some(val_big(vm_alloc_bigint(mut vm, b.clone()))) }
     vm_throw_range(mut vm, "Maximum BigInt size exceeded")
     .None
 }
@@ -1264,12 +1319,8 @@ priv fn ops_arith(mut vm: Vm, a: Slot, b: Slot, op: u8) -> Option<Slot> needs { 
         if op == OP_MUL { return .Some(val_num(dx * dy)) }
         if op == OP_DIV { return .Some(val_num(dx / dy)) }
     }
-    let pa: Option<Slot> = ops_to_primitive(mut vm, a, HINT_NUMBER)
-    if pa is .None { return .None }
-    let pb: Option<Slot> = ops_to_primitive(mut vm, b, HINT_NUMBER)
-    if pb is .None { return .None }
-    let pa_v: Slot = if pa is .Some(x) { x } else { SLOT_UNDEF }
-    let pb_v: Slot = if pb is .Some(x) { x } else { SLOT_UNDEF }
+    let pp: Option<(Slot, Slot)> = ops_to_primitive_pair(mut vm, a, b, HINT_NUMBER)
+    let (pa_v, pb_v): (Slot, Slot) = match pp { .Some(pair) => pair, .None => return .None }
     if ops_is_opaque(vm, pa_v) || ops_is_opaque(vm, pb_v) {
         vm_throw_invalid_data(mut vm, "Binary operators require data values.")
         return .None
@@ -1429,7 +1480,11 @@ priv fn ops_add(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { ps.Host, p
                 return .None
             }
             if gc_meter_charge(mut vm.meter, STRING_BYTES + la + lb) {
+                let rmark: u64 = vm.temp_roots.len()
+                vm.temp_roots.push(val_str(ia))
+                vm.temp_roots.push(val_str(ib))
                 vm_gc_if_needed(mut vm)
+                vm.temp_roots.truncate(rmark)
                 if vm.has_fatal { return .None }
             }
         }
@@ -1456,12 +1511,8 @@ priv fn ops_add(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { ps.Host, p
             }
         }
     }
-    let pa: Option<Slot> = ops_to_primitive(mut vm, a, HINT_DEFAULT)
-    if pa is .None { return .None }
-    let pb: Option<Slot> = ops_to_primitive(mut vm, b, HINT_DEFAULT)
-    if pb is .None { return .None }
-    let x: Slot = if pa is .Some(v) { v } else { SLOT_UNDEF }
-    let y: Slot = if pb is .Some(v) { v } else { SLOT_UNDEF }
+    let pp: Option<(Slot, Slot)> = ops_to_primitive_pair(mut vm, a, b, HINT_DEFAULT)
+    let (x, y): (Slot, Slot) = match pp { .Some(pair) => pair, .None => return .None }
     if ops_is_opaque(vm, x) || ops_is_opaque(vm, y) {
         vm_throw_invalid_data(mut vm, "Binary operators require data values.")
         return .None
@@ -1489,7 +1540,11 @@ priv fn ops_add(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { ps.Host, p
                 return .None
             }
             if gc_meter_charge(mut vm.meter, STRING_BYTES + la + lb) {
+                let rmark: u64 = vm.temp_roots.len()
+                vm.temp_roots.push(val_str(ia))
+                vm.temp_roots.push(val_str(ib))
                 vm_gc_if_needed(mut vm)
+                vm.temp_roots.truncate(rmark)
                 if vm.has_fatal { return .None }
             }
         }
@@ -1539,12 +1594,8 @@ priv fn ops_bitop(mut vm: Vm, op: u8, a: Slot, b: Slot) -> Option<Slot> needs { 
         if vm.has_exception || vm.has_fatal { return .None }
         return .Some(d)
     }
-    let pa: Option<Slot> = ops_to_primitive(mut vm, a, HINT_NUMBER)
-    if pa is .None { return .None }
-    let pb: Option<Slot> = ops_to_primitive(mut vm, b, HINT_NUMBER)
-    if pb is .None { return .None }
-    let x: Slot = if pa is .Some(v) { v } else { SLOT_UNDEF }
-    let y: Slot = if pb is .Some(v) { v } else { SLOT_UNDEF }
+    let pp: Option<(Slot, Slot)> = ops_to_primitive_pair(mut vm, a, b, HINT_NUMBER)
+    let (x, y): (Slot, Slot) = match pp { .Some(pair) => pair, .None => return .None }
     if ops_is_opaque(vm, x) || ops_is_opaque(vm, y) {
         vm_throw_invalid_data(mut vm, "Binary operators require data values.")
         return .None
@@ -1570,15 +1621,15 @@ priv fn ops_bitop(mut vm: Vm, op: u8, a: Slot, b: Slot) -> Option<Slot> needs { 
         let by: BigIntVal = ops_big_val(vm, vb)
         if op == OP_BIT_AND {
             let r: BigIntVal = big_bitand(bx, by)
-            return .Some(val_big(heap_alloc_bigint(mut vm.heap, r)))
+            return .Some(val_big(vm_alloc_bigint(mut vm, r)))
         }
         if op == OP_BIT_OR {
             let r: BigIntVal = big_bitor(bx, by)
-            return .Some(val_big(heap_alloc_bigint(mut vm.heap, r)))
+            return .Some(val_big(vm_alloc_bigint(mut vm, r)))
         }
         if op == OP_BIT_XOR {
             let r: BigIntVal = big_bitxor(bx, by)
-            return .Some(val_big(heap_alloc_bigint(mut vm.heap, r)))
+            return .Some(val_big(vm_alloc_bigint(mut vm, r)))
         }
         if op == OP_SHL {
             if by.neg {
@@ -2108,8 +2159,12 @@ priv fn ops_set_prop(mut vm: Vm, obj: Slot, key: u32, is_sym: bool, val: Slot) -
             return false
         }
     }
+    let sync_glob: bool = id == vm.global_obj && !is_sym
+    let rmark: u64 = vm.temp_roots.len()
+    if sync_glob { vm.temp_roots.push(val) }
     let ok: bool = ops_set_on(mut vm, id, kind, obj, key, is_sym, val)
-    if ok && id == vm.global_obj && !is_sym {
+    if sync_glob { vm.temp_roots.truncate(rmark) }
+    if ok && sync_glob {
         vm.globals.insert(key, val)
         vm.glob_cache_idx = 0xffff_ffffu32
     }
@@ -2128,7 +2183,7 @@ priv fn ops_set_prop_ic(mut vm: Vm, target: Slot, key: u32, is_sym: bool, val: S
     let _ = strict
     if !val_is_obj(target) { return ops_set_prop(mut vm, target, key, is_sym, val) }
     let id: u32 = val_as_id(target)
-    if !ops_obj_live(vm, id) { return ops_set_prop(mut vm, target, key, is_sym, val) }
+    if id == vm.global_obj || !ops_obj_live(vm, id) { return ops_set_prop(mut vm, target, key, is_sym, val) }
     let at: u64 = id.to_u64()
     if vm.heap.objs[at].kind != KIND_ORDINARY { return ops_set_prop(mut vm, target, key, is_sym, val) }
     if (vm.heap.objs[at].flags & OBJ_FROZEN) != 0u8 { return ops_set_prop(mut vm, target, key, is_sym, val) }
@@ -2195,7 +2250,11 @@ priv fn ops_set_elem(mut vm: Vm, obj: Slot, key: Slot, val: Slot) -> bool needs 
             return false
         }
     }
+    let rmark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(obj)
+    vm.temp_roots.push(val)
     let pk: Option<PropKey> = ops_to_prop_key(mut vm, key)
+    vm.temp_roots.truncate(rmark)
     if pk is .None { return false }
     let k: PropKey = if pk is .Some(x) { x } else { return false }
     ops_set_prop(mut vm, obj, k.key, k.is_sym, val)
@@ -2798,7 +2857,10 @@ priv fn ops_loose_eq(mut vm: Vm, a: Slot, b: Slot) -> Option<bool> needs { ps.Ho
             vm_throw_invalid_data(mut vm, "Binary operators require data values.")
             return .None
         }
+        let rmark: u64 = vm.temp_roots.len()
+        vm.temp_roots.push(b)
         let pa: Option<Slot> = ops_to_primitive(mut vm, a, HINT_DEFAULT)
+        vm.temp_roots.truncate(rmark)
         if pa is .None { return .None }
         let pv: Slot = if pa is .Some(x) { x } else { SLOT_UNDEF }
         return ops_loose_eq(mut vm, pv, b)
@@ -2808,7 +2870,10 @@ priv fn ops_loose_eq(mut vm: Vm, a: Slot, b: Slot) -> Option<bool> needs { ps.Ho
             vm_throw_invalid_data(mut vm, "Binary operators require data values.")
             return .None
         }
+        let rmark: u64 = vm.temp_roots.len()
+        vm.temp_roots.push(a)
         let pb: Option<Slot> = ops_to_primitive(mut vm, b, HINT_DEFAULT)
+        vm.temp_roots.truncate(rmark)
         if pb is .None { return .None }
         let pv: Slot = if pb is .Some(x) { x } else { SLOT_UNDEF }
         return ops_loose_eq(mut vm, a, pv)
@@ -2843,12 +2908,8 @@ priv fn ops_loose_eq(mut vm: Vm, a: Slot, b: Slot) -> Option<bool> needs { ps.Ho
 /// The result of one Abstract Relational Comparison: -1/0/1, or -2 for "undefined" (a NaN
 /// operand). The enclosing Option is None on a thrown failure.
 priv fn ops_relational(mut vm: Vm, a: Slot, b: Slot) -> Option<i32> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
-    let pa: Option<Slot> = ops_to_primitive(mut vm, a, HINT_NUMBER)
-    if pa is .None { return .None }
-    let pb: Option<Slot> = ops_to_primitive(mut vm, b, HINT_NUMBER)
-    if pb is .None { return .None }
-    let x: Slot = if pa is .Some(v) { v } else { SLOT_UNDEF }
-    let y: Slot = if pb is .Some(v) { v } else { SLOT_UNDEF }
+    let pp: Option<(Slot, Slot)> = ops_to_primitive_pair(mut vm, a, b, HINT_NUMBER)
+    let (x, y): (Slot, Slot) = match pp { .Some(pair) => pair, .None => return .None }
     if ops_is_opaque(vm, x) || ops_is_opaque(vm, y) {
         vm_throw_invalid_data(mut vm, "Binary operators require data values.")
         return .None
@@ -3411,15 +3472,20 @@ priv fn ops_object_spread(mut vm: Vm, target: Slot, src: Slot) -> bool needs { p
 priv fn ops_array_spread(mut vm: Vm, arr: Slot, iterable: Slot) -> bool needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !val_is_obj(arr) { return false }
     let aid: u32 = val_as_id(arr)
+    let sp_mark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(arr)
+    vm.temp_roots.push(iterable)
     let is_it: Option<bool> = iter_is_iterable(mut vm, iterable)
-    if is_it is .None { return false }
+    if is_it is .None { vm.temp_roots.truncate(sp_mark); return false }
     if is_it is .Some(ok) {
         if !ok {
+            vm.temp_roots.truncate(sp_mark)
             vm_throw_type(mut vm, "Spread requires a synchronous iterable.")
             return false
         }
     }
     let iter_opt: Option<Slot> = iter_get(mut vm, iterable)
+    vm.temp_roots.truncate(sp_mark)
     if iter_opt is .None { return false }
     let iter: Slot = if iter_opt is .Some(x) { x } else { return false }
     if iter_known_array_len(vm, iter) is .Some(rem) {
@@ -3449,8 +3515,11 @@ priv fn ops_array_spread(mut vm: Vm, arr: Slot, iterable: Slot) -> bool needs { 
                     vm_throw_range(mut vm, "Invalid array length")
                     return false
                 }
-                if vm.limits.has_max_heap_bytes { gc_meter_charge(mut vm.meter, HEAP_ELEMENT_BYTES) }
                 ops_dense_push(mut vm, aid, val)
+                if vm.has_fatal {
+                    vm.stack.truncate(root_mark)
+                    return false
+                }
             }
         }
     }
@@ -3969,7 +4038,9 @@ priv fn ops_json_headers(mut vm: Vm, id: u32, depth: u32, max_depth: u32, mut pa
 priv fn ops_value_to_json(mut vm: Vm, s: Slot, max_depth: u32) -> Result<str, Diagnostic> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
     let path: Vec<u32> = Vec.new<u32>()
+    vm.native_depth += 1u32
     let r: Result<bool, Diagnostic> = ops_json_walk(mut vm, s, ATOM_EMPTY, 0u32, max_depth, mut path, mut out)
+    vm.native_depth -= 1u32
     if r is .Err(e) { return .Err(e.clone()) }
     let wrote: bool = if r is .Ok(x) { x } else { false }
     if !wrote { out.push_str("null") }

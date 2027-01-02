@@ -448,3 +448,69 @@ test "hostile: RegExp compiled memory cap, object limit, inline (?-u), and lastI
         }
     }
 }
+
+test "hostile: str_concat_str_i64 cache ignores recycled long-digit grow strings without overflow" {
+    let tbl: StrTable = str_table_new()
+    let empty_id: u32 = str_intern(mut tbl, "")
+    let k_id: u32 = str_intern(mut tbl, "k")
+    let g0: u32 = str_arena_ensure(mut tbl)
+    assert g0 != STR_NO_GROW
+
+    // Warm the direct-mapped ci_tag/ci_id cache for ("", 7), ("k", 7), and ("k", 8191).
+    let c_empty: u32 = str_concat_str_i64(mut tbl, empty_id, 7i64)
+    assert str_get_utf8(tbl, c_empty) == "7"
+    let c_k: u32 = str_concat_str_i64(mut tbl, k_id, 7i64)
+    assert str_get_utf8(tbl, c_k) == "k7"
+    let c_max: u32 = str_concat_str_i64(mut tbl, k_id, 8191i64)
+    assert str_get_utf8(tbl, c_max) == "k8191"
+    // Exact 4-digit cache hit still returns the same id.
+    assert str_concat_str_i64(mut tbl, k_id, 8191i64) == c_max
+
+    // Release c_empty and recycle its StrId into a 25-digit grow-buf string (would overflow u64).
+    let _ = str_gc_sweep_release(mut tbl, c_empty)
+    let g1: u32 = str_arena_ensure(mut tbl)
+    let digits25: str = "9999999999999999999999999"
+    let off1: u64 = tbl.grow_bufs[g1.to_u64()].len()
+    tbl.grow_bufs[g1.to_u64()].push_str(digits25)
+    let recycled_empty: u32 = str_push_grow_fast(mut tbl, g1, off1.to_u32(), digits25.len().to_u32())
+    assert recycled_empty == c_empty
+    let got_empty: u32 = str_concat_str_i64(mut tbl, empty_id, 7i64)
+    assert got_empty != recycled_empty
+    assert str_get_utf8(tbl, got_empty) == "7"
+
+    // Same with a non-empty prefix ("k" + 25 digits).
+    let _ = str_gc_sweep_release(mut tbl, c_k)
+    let g2: u32 = str_arena_ensure(mut tbl)
+    let kdigits25: str = "k9999999999999999999999999"
+    let off2: u64 = tbl.grow_bufs[g2.to_u64()].len()
+    tbl.grow_bufs[g2.to_u64()].push_str(kdigits25)
+    let recycled_k: u32 = str_push_grow_fast(mut tbl, g2, off2.to_u32(), kdigits25.len().to_u32())
+    assert recycled_k == c_k
+    let got_k: u32 = str_concat_str_i64(mut tbl, k_id, 7i64)
+    assert got_k != recycled_k
+    assert str_get_utf8(tbl, got_k) == "k7"
+
+    // Also reject a 4-digit mismatch ("k9999" > 8191) and a leading-zero suffix ("k07").
+    let _ = str_gc_sweep_release(mut tbl, got_k)
+    let g3: u32 = str_arena_ensure(mut tbl)
+    let off3: u64 = tbl.grow_bufs[g3.to_u64()].len()
+    tbl.grow_bufs[g3.to_u64()].push_str("k07")
+    let r3: u32 = str_push_grow_fast(mut tbl, g3, off3.to_u32(), 3u32)
+    assert r3 == got_k
+    let got_k2: u32 = str_concat_str_i64(mut tbl, k_id, 7i64)
+    assert got_k2 != r3 && str_get_utf8(tbl, got_k2) == "k7"
+
+    let _ = str_gc_sweep_release(mut tbl, c_max)
+    let g4: u32 = str_arena_ensure(mut tbl)
+    let off4: u64 = tbl.grow_bufs[g4.to_u64()].len()
+    tbl.grow_bufs[g4.to_u64()].push_str("k9999")
+    let r4: u32 = str_push_grow_fast(mut tbl, g4, off4.to_u32(), 5u32)
+    assert r4 == c_max
+    let got_max2: u32 = str_concat_str_i64(mut tbl, k_id, 8191i64)
+    assert got_max2 != r4 && str_get_utf8(tbl, got_max2) == "k8191"
+
+    // str_push_dec_small must not overflow on u64::MAX either.
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    str_push_dec_small(mut buf, std.u64.MAX)
+    assert std.text.from_utf8_lossy(buf) == "18446744073709551615"
+}

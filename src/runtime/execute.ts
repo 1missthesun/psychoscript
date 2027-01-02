@@ -344,7 +344,7 @@ export const savedGlobalObject = <R>(setup: Setup<R>, saw: Header): Setup<R>["gl
 export const checkDurableCalls = (ctx: Interpreter<unknown>): void => {
   for (const call of ctx.vm.calls()) {
     if (call.status !== "started") continue
-    if (call.path === undefined || !(ctx.hosts?.resolve(call.path) instanceof DurableFn)) {
+    if (call.path === undefined || !(ctx.hosts?.resolve(call.path, ctx.vm.hosts.runIdFor(call.tag)) instanceof DurableFn)) {
       throw new SnapshotError(
         `The pending durable call ${call.key} (${call.label}) cannot resume because that function is no longer a durable function in this runtime.`,
       )
