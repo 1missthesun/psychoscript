@@ -716,6 +716,19 @@ priv fn snap_restore_state(mut vm: Vm, payload: str, version: u32) -> Option<str
         return .Some(snap_bad_payload())
     }
     snap_restore_globals(mut vm, mut r)
+    // Optional so payloads written before `global_props` (or with an unmodified `global_obj`) restore.
+    if snap_r_key_opt(mut r, "global_props") {
+        let gprops: Vec<Prop> = snap_r_props(mut r)
+        if !r.ok {
+            return .Some(snap_bad_payload())
+        }
+        let gidx: u64 = vm.global_obj.to_u64()
+        if gidx >= vm.heap.objs.len() || !vm.heap.objs[gidx].alive {
+            return .Some(snap_bad_payload())
+        }
+        vm.heap.objs[gidx].props = gprops
+        heap_rebuild_prop_idx(mut vm.heap, vm.global_obj)
+    }
     if !snap_r_key(mut r, "coroutines") {
         return .Some(snap_bad_payload())
     }
@@ -3034,6 +3047,12 @@ priv fn snap_validate_restored(vm: Vm) -> Option<str> {
     }
     if !snap_slots_ok(vm, vm.globals.values()) {
         return .Some(snap_bad_slot())
+    }
+    let gidx: u64 = vm.global_obj.to_u64()
+    if gidx < vm.heap.objs.len() && vm.heap.objs[gidx].alive {
+        if !snap_props_ok(vm, vm.heap.objs[gidx].props) {
+            return .Some(snap_bad_slot())
+        }
     }
     if !snap_slot_ok(vm, vm.session_exports) {
         return .Some(snap_bad_slot())

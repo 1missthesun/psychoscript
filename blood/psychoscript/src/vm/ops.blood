@@ -2151,7 +2151,7 @@ priv fn ops_set_prop_ic(mut vm: Vm, target: Slot, key: u32, is_sym: bool, val: S
     let _ = strict
     if !val_is_obj(target) { return ops_set_prop(mut vm, target, key, is_sym, val) }
     let id: u32 = val_as_id(target)
-    if !ops_obj_live(vm, id) { return ops_set_prop(mut vm, target, key, is_sym, val) }
+    if id == vm.global_obj || !ops_obj_live(vm, id) { return ops_set_prop(mut vm, target, key, is_sym, val) }
     let at: u64 = id.to_u64()
     if vm.heap.objs[at].kind != KIND_ORDINARY { return ops_set_prop(mut vm, target, key, is_sym, val) }
     if (vm.heap.objs[at].flags & OBJ_FROZEN) != 0u8 { return ops_set_prop(mut vm, target, key, is_sym, val) }

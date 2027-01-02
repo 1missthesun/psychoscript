@@ -497,3 +497,85 @@ test "repl: binding-parse preserves heap-limit kind, resume checks heap limit, a
         assert !rt_repl_is_busy(rt2)
     }
 }
+
+test "repl: snapshot preserves global_obj own properties and shimmed globalThis across restore" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, TrtSuspendOs, std.sys.Clock.Live } {
+        // 1. Unmodified global_obj omits `global_props` from the snapshot payload.
+        let rt0: Runtime = trp_new()
+        assert trp_ok(mut rt0, "const x = 7; x") == "7"
+        let b0: Vec<u8> = match rt_snapshot_to_bytes_bounded(rt0, 1_048_576u64) {
+            .Ok(v) => v,
+            .Err(_) => [],
+        }
+        assert b0.len() > SNAP_HEADER_BYTES
+        let p0: str = std.text.from_utf8_lossy(b0.view_of()[SNAP_HEADER_BYTES..b0.len()])
+        assert !p0.contains("\"global_props\"")
+
+        // 2. Built-in vm.global_obj bound as `globalThis`: data props, repeated IC-hit overwrite,
+        //    builtin-valued prop, non-enumerable/accessor via defineProperty, symbol key, and >12
+        //    props (exercising heap_rebuild_prop_idx) all survive snapshot/restore and GC.
+        let rt1: Runtime = trp_new()
+        let gobj: u32 = rt1.active_vm.global_obj
+        vm_define_global(mut rt1.active_vm, "globalThis", val_obj(gobj))
+        assert trp_ok(mut rt1, """
+globalThis.userObj = { n: 42 };
+for (let i = 0; i < 3; i++) globalThis.counter = i + 10;
+globalThis.myArr = Array;
+Object.defineProperty(globalThis, 'hidden', { value: 'secret', enumerable: false, configurable: true });
+Object.defineProperty(globalThis, 'doubled', { get() { return this.counter * 2; }, enumerable: true, configurable: true });
+globalThis[Symbol.toStringTag] = 'CustomGlobal';
+for (let i = 0; i < 20; i++) globalThis['p' + i] = i;
+'ok'
+""") == "\"ok\""
+        let b1: Vec<u8> = match rt_snapshot_to_bytes_bounded(rt1, 1_048_576u64) {
+            .Ok(v) => v,
+            .Err(_) => [],
+        }
+        assert b1.len() > SNAP_HEADER_BYTES
+        let rt1_fork: Runtime = trp_restore(b1.view_of())
+        let _ = rt_gc_collect(mut rt1_fork)
+        assert trp_ok(mut rt1_fork, """
+JSON.stringify([
+    globalThis.userObj.n,
+    globalThis.counter,
+    counter,
+    globalThis.myArr === Array,
+    globalThis.hidden,
+    Object.keys(globalThis).includes('hidden'),
+    globalThis.doubled,
+    globalThis[Symbol.toStringTag],
+    globalThis.p19,
+    Object.hasOwn(globalThis, 'userObj'),
+    typeof Math.max,
+    typeof job,
+])
+""") == "\"[42,12,12,true,\\\"secret\\\",false,24,\\\"CustomGlobal\\\",19,true,\\\"function\\\",\\\"function\\\"]\""
+
+        // 3. Crafted `global_props` pointing at a bogus object id is rejected by snap_validate_restored.
+        let p1: str = std.text.from_utf8_lossy(b1.view_of()[SNAP_HEADER_BYTES..b1.len()])
+        let bad_slot: u64 = val_obj(999_999u32).raw
+        let bad_p: str = p1.replace("\"global_props\":[", "\"global_props\":[[1,false,7,${bad_slot}],")
+        assert bad_p != p1
+        let bad_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(SNAP_HEADER_BYTES + bad_p.len())
+        let hi: u64 = 0u64
+        while hi < SNAP_HEADER_BYTES { bad_bytes.push_byte(b1[hi]); hi += 1u64 }
+        bad_bytes.push_str(bad_p)
+        let bad_vec: Vec<u8> = bad_bytes.into_vec()
+        snap_put_u64_le(mut bad_vec, 8u64, snap_fnv_str(bad_p))
+        let rt_bad: Runtime = rt_new()
+        assert rt_snapshot_from_bytes(mut rt_bad, bad_vec.view_of()) is .Some(_)
+
+        // 4. Prelude-shimmed `var globalThis = __root` (inside `if`) also survives REPL snapshot/restore.
+        let rt2: Runtime = trp_new()
+        assert trp_ok(mut rt2, "var __root = (typeof globalThis !== 'undefined' && globalThis) ? globalThis : {}; if (typeof globalThis === 'undefined') { var globalThis = __root; } undefined;") == "null"
+        rt_repl_add_host_global(mut rt2, "__root")
+        assert trp_ok(mut rt2, "globalThis.saved = { ok: 99 }; globalThis.saved.ok") == "99"
+        let b2: Vec<u8> = match rt_snapshot_to_bytes_bounded(rt2, 1_048_576u64) {
+            .Ok(v) => v,
+            .Err(_) => [],
+        }
+        assert b2.len() > SNAP_HEADER_BYTES
+        let rt2_fork: Runtime = trp_restore(b2.view_of())
+        assert trp_ok(mut rt2_fork, "globalThis.saved.ok") == "99"
+    }
+}

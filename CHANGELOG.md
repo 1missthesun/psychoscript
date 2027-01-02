@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Blood: encoded and restored user-added/mutated own properties on `vm.global_obj` (`globalThis`) in `PSB1` v1/v2
+  snapshots via an optional `global_props` field (omitted when `global_obj` has no own properties, so existing
+  snapshots stay byte-for-byte compatible), rebuilt its `prop_idx`, validated its properties in
+  `snap_validate_restored`, preserved `vm.globals` bindings referencing `vm.global_obj`, and routed `ops_set_prop_ic`
+  writes on `vm.global_obj` through `ops_set_prop` so `vm.globals` stays in sync on repeated writes.
+
 - Blood: rooted live slots across GC-triggering callbacks and default-parameter evaluation in `Map.groupBy`,
   `Object.groupBy` (and `bi_core_list_from_iterable`), `JSON.parse` revivers (`reviver`, input text, `holder`,
   snapshot `raw_val`/`source_sid`, and `bi_json_internalize` locals), and `vm_collect_roots` (`frames[i].args_obj` and

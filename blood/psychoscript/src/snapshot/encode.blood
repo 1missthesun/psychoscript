@@ -316,6 +316,12 @@ priv fn snap_write_state(mut b: std.bytes.Bytes, vm: Vm, max_bytes: u64) -> bool
     b.push_str(",\"globals\":")
     snap_w_globals(mut b, mut cap, vm)
     if cap.over { return false }
+    let gidx: u64 = vm.global_obj.to_u64()
+    if gidx < vm.heap.objs.len() && vm.heap.objs[gidx].alive && vm.heap.objs[gidx].props.len() > 0u64 {
+        b.push_str(",\"global_props\":")
+        snap_w_props(mut b, mut cap, vm.heap.objs[gidx].props)
+        if cap.over { return false }
+    }
     b.push_str(",\"coroutines\":")
     snap_w_coroutines(mut b, mut cap, vm)
     if cap.over { return false }
@@ -1056,6 +1062,11 @@ priv fn snap_global_builtin(vm: Vm, raw: Slot) -> bool {
     }
     let id: u64 = val_as_id(raw).to_u64()
     if id >= vm.heap.objs.len() {
+        return false
+    }
+    // `globalThis` is only bound to `vm.global_obj` when `use_blood_host` is set, which
+    // `snap_from_bytes` does not enable, so keep any global binding referencing `global_obj`.
+    if id == vm.global_obj.to_u64() {
         return false
     }
     (vm.heap.objs[id].flags & OBJ_BUILTIN) != 0u8
