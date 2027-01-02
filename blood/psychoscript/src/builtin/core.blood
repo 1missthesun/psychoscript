@@ -1334,18 +1334,31 @@ priv fn bi_core_array_like(mut vm: Vm, s: Slot) -> Option<Vec<Slot>> needs { ps.
     let num: Option<f64> = ops_to_number(mut vm, lv)
     if num is .None { return .None }
     let n: u64 = val_to_length(if num is .Some(v) { v } else { 0.0 })
+    let rmark: u64 = vm.temp_roots.len()
     let held: u64 = 0u64
     let i: u64 = 0u64
     while i < n {
         // A `length` of 1e9 is one number in the source and a billion slots in `out`: the batch
         // check and the element charge are what stop it before the vectors are committed.
-        if (i & 63u64) == 0u64 && !vm_check_limits(mut vm, 256u64) { return .None }
+        if (i & 63u64) == 0u64 && !vm_check_limits(mut vm, 256u64) {
+            vm.temp_roots.truncate(rmark)
+            return .None
+        }
         held = held + HEAP_ELEMENT_BYTES
-        if !bi_core_charge_elem(mut vm, held) { return .None }
+        if !bi_core_charge_elem(mut vm, held) {
+            vm.temp_roots.truncate(rmark)
+            return .None
+        }
         let item: Option<Slot> = ops_get_elem(mut vm, s, val_num(i.to_f64()))
-        if item is .Some(v) { out.push(v) } else { out.push(SLOT_UNDEF) }
+        if item is .Some(v) {
+            vm.temp_roots.push(v)
+            out.push(v)
+        } else {
+            out.push(SLOT_UNDEF)
+        }
         i = i + 1u64
     }
+    vm.temp_roots.truncate(rmark)
     .Some(out)
 }
 
@@ -1690,7 +1703,11 @@ priv fn bi_core_object_static(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot need
                 let k: PropKey = keys[i]
                 let v: Option<Slot> = bi_core_read_key(mut vm, src, k)
                 if v is .Some(x) {
-                    if !vm_check_obj_limit(mut vm) { vm.stack.truncate(root_mark); return SLOT_UNDEF }
+                    let xmark: u64 = vm.temp_roots.len()
+                    vm.temp_roots.push(x)
+                    let ok_obj: bool = vm_check_obj_limit(mut vm)
+                    vm.temp_roots.truncate(xmark)
+                    if !ok_obj { vm.stack.truncate(root_mark); return SLOT_UNDEF }
                     let pair: u32 = bi_core_new_array(mut vm)
                     bi_core_array_push(mut vm, pair, bi_core_key_slot(k))
                     bi_core_array_push(mut vm, pair, x)
@@ -2126,6 +2143,14 @@ priv fn bi_core_apply_descriptor(mut vm: Vm, target: Slot, key: u32, is_sym: boo
     let has_ex: bool = existing is .Some(_)
     let ex_prop: Prop = if existing is .Some(ep) { ep } else { Prop { key: key, is_sym: is_sym, val: SLOT_UNDEF, flags: 0u8 } }
     let ex_is_acc: bool = has_ex && (ex_prop.flags & PROP_ACCESSOR) != 0u8
+    let ex_get: Slot = if ex_is_acc { vm.heap.accessors[val_as_id(ex_prop.val).to_u64()].get } else { SLOT_UNDEF }
+    let ex_set: Slot = if ex_is_acc { vm.heap.accessors[val_as_id(ex_prop.val).to_u64()].set } else { SLOT_UNDEF }
+    let rmark: u64 = vm.temp_roots.len()
+    if has_ex && !ex_is_acc { vm.temp_roots.push(ex_prop.val) }
+    if ex_is_acc {
+        vm.temp_roots.push(ex_get)
+        vm.temp_roots.push(ex_set)
+    }
     let enumerable: bool = if has_enum {
         bi_core_desc_bool(mut vm, desc, ATOM_ENUMERABLE, own_only)
     } else if has_ex {
@@ -2144,22 +2169,25 @@ priv fn bi_core_apply_descriptor(mut vm: Vm, target: Slot, key: u32, is_sym: boo
     let cbit: u8 = if configurable { 0u8 } else { PROP_FIXED }
     let flags: u8 = ebit | cbit
     if has_get || has_set || (ex_is_acc && !has_value && !has_writable) {
-        let ex_get: Slot = if ex_is_acc { vm.heap.accessors[val_as_id(ex_prop.val).to_u64()].get } else { SLOT_UNDEF }
-        let ex_set: Slot = if ex_is_acc { vm.heap.accessors[val_as_id(ex_prop.val).to_u64()].set } else { SLOT_UNDEF }
         let getter: Slot = if has_get { bi_core_desc_attr(mut vm, desc, ATOM_GET, own_only) } else { ex_get }
+        vm.temp_roots.push(getter)
         let setter: Slot = if has_set { bi_core_desc_attr(mut vm, desc, ATOM_SET, own_only) } else { ex_set }
         if !val_is_undef(getter) && !ops_is_callable(vm, getter) {
             let gd: str = ops_describe(vm, getter)
+            vm.temp_roots.truncate(rmark)
             vm_throw_type(mut vm, "Getter must be a function: ${gd}")
             return false
         }
         if !val_is_undef(setter) && !ops_is_callable(vm, setter) {
             let sd: str = ops_describe(vm, setter)
+            vm.temp_roots.truncate(rmark)
             vm_throw_type(mut vm, "Setter must be a function: ${sd}")
             return false
         }
         let acc: u32 = heap_alloc_accessor(mut vm.heap, getter, setter)
-        return bi_core_store_prop(mut vm, target, key, is_sym, Slot { raw: acc.to_u64() }, flags | PROP_ACCESSOR)
+        let ok_acc: bool = bi_core_store_prop(mut vm, target, key, is_sym, Slot { raw: acc.to_u64() }, flags | PROP_ACCESSOR)
+        vm.temp_roots.truncate(rmark)
+        return ok_acc
     }
     let value: Slot = if has_value {
         bi_core_desc_attr(mut vm, desc, ATOM_VALUE, own_only)
@@ -2168,6 +2196,7 @@ priv fn bi_core_apply_descriptor(mut vm: Vm, target: Slot, key: u32, is_sym: boo
     } else {
         SLOT_UNDEF
     }
+    vm.temp_roots.push(value)
     let writable: bool = if has_writable {
         bi_core_desc_bool(mut vm, desc, ATOM_WRITABLE, own_only)
     } else if has_ex && !ex_is_acc {
@@ -2177,7 +2206,9 @@ priv fn bi_core_apply_descriptor(mut vm: Vm, target: Slot, key: u32, is_sym: boo
     }
     let pending_bit: u8 = if has_ex && !ex_is_acc && !has_value { ex_prop.flags & PROP_PENDING_STACK } else { 0u8 }
     let vflags: u8 = (if writable { flags | PROP_WRIT } else { flags }) | pending_bit
-    bi_core_store_prop(mut vm, target, key, is_sym, value, vflags)
+    let ok_val: bool = bi_core_store_prop(mut vm, target, key, is_sym, value, vflags)
+    vm.temp_roots.truncate(rmark)
+    ok_val
 }
 
 /// Whether every descriptor attribute of `desc` can only be an own property: a live plain
@@ -2550,13 +2581,23 @@ priv fn bi_core_entry_into(mut vm: Vm, out: u32, item: Slot) -> bool needs { ps.
     let k0: Option<Slot> = ops_get_elem(mut vm, item, val_int(0i32))
     if !(k0 is .Some(_)) { return false }
     let ks: Slot = if k0 is .Some(x) { x } else { SLOT_UNDEF }
+    let rmark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(ks)
     let v1: Option<Slot> = ops_get_elem(mut vm, item, val_int(1i32))
-    if !(v1 is .Some(_)) { return false }
+    if !(v1 is .Some(_)) {
+        vm.temp_roots.truncate(rmark)
+        return false
+    }
     let vs: Slot = if v1 is .Some(x) { x } else { SLOT_UNDEF }
+    vm.temp_roots.push(vs)
     let key: Option<PropKey> = bi_core_to_key(mut vm, ks)
-    if !(key is .Some(_)) { return false }
+    if !(key is .Some(_)) {
+        vm.temp_roots.truncate(rmark)
+        return false
+    }
     let k: PropKey = if key is .Some(x) { x } else { PropKey { key: ATOM_EMPTY, is_sym: false } }
     bi_core_def_key(mut vm, out, k.key, k.is_sym, vs, 3u8)
+    vm.temp_roots.truncate(rmark)
     true
 }
 
@@ -2564,9 +2605,12 @@ priv fn bi_core_entry_into(mut vm: Vm, out: u32, item: Slot) -> bool needs { ps.
 priv fn bi_core_close_quiet(mut vm: Vm, it: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let saved: Slot = vm.exception
     let had: bool = vm.has_exception
+    let rmark: u64 = vm.temp_roots.len()
+    if had { vm.temp_roots.push(saved) }
     vm.has_exception = false
     vm.exception = SLOT_UNDEF
     iter_close(mut vm, it)
+    if had { vm.temp_roots.truncate(rmark) }
     vm.has_exception = had
     vm.exception = saved
 }
@@ -4004,7 +4048,14 @@ priv fn bi_core_aggregate_error_with_proto(mut vm: Vm, proto: u32, args: Vec<Slo
     let msg: u32 = ATOM_EMPTY
     let has_msg: bool = !val_is_undef(m)
     if has_msg {
+        let rmark: u64 = vm.temp_roots.len()
+        let ri: u64 = 0u64
+        while ri < items.len() {
+            vm.temp_roots.push(items[ri])
+            ri = ri + 1u64
+        }
         let t: Option<str> = bi_core_to_text(mut vm, m)
+        vm.temp_roots.truncate(rmark)
         if t is .Some(text) { msg = str_intern(mut vm.strs, text) } else { return SLOT_UNDEF }
     }
     let name: str = "AggregateError"
@@ -4022,7 +4073,10 @@ priv fn bi_core_aggregate_error_with_proto(mut vm: Vm, proto: u32, args: Vec<Slo
     }
     obj_define_prop(mut vm.heap, oid, ATOM_ERRORS, false, val_obj(errs), 2u8)
     vm_capture_stack(mut vm, oid)
+    let omark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(val_obj(oid))
     bi_core_apply_cause(mut vm, oid, bi_core_arg(args, 2u64))
+    vm.temp_roots.truncate(omark)
     if vm.limits.has_max_heap_bytes {
         let _: bool = gc_meter_charge(mut vm.meter, HEAP_OBJECT_BYTES + items.len() * HEAP_ELEMENT_BYTES)
         if !vm_heap_point_slot(mut vm, val_obj(oid)) { return SLOT_UNDEF }

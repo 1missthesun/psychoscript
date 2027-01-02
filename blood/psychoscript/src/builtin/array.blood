@@ -1309,27 +1309,35 @@ priv fn bi_arr_shift(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs 
         bi_arr_drop(mut vm, this_val, keep_recv)
         return first
     }
+    let f_big: bool = val_is_big(first)
+    let rmark: u64 = vm.temp_roots.len()
+    if f_big { vm.temp_roots.push(first) }
     let i: u64 = 0
     while i + 1u64 < len {
         if (i & 63u64) == 0u64 && !vm_check_limits(mut vm, 256u64) {
+            if f_big { vm.temp_roots.truncate(rmark) }
             bi_arr_drop(mut vm, this_val, keep_recv)
             return SLOT_UNDEF
         }
         let nxt: Slot = bi_arr_get(mut vm, this_val, i + 1u64)
         if !bi_arr_put(mut vm, this_val, i, nxt) {
+            if f_big { vm.temp_roots.truncate(rmark) }
             bi_arr_drop(mut vm, this_val, keep_recv)
             return SLOT_UNDEF
         }
         i += 1u64
     }
     if !bi_arr_del(mut vm, this_val, len - 1u64) {
+        if f_big { vm.temp_roots.truncate(rmark) }
         bi_arr_drop(mut vm, this_val, keep_recv)
         return SLOT_UNDEF
     }
     if !bi_arr_set_len(mut vm, this_val, len - 1u64) {
+        if f_big { vm.temp_roots.truncate(rmark) }
         bi_arr_drop(mut vm, this_val, keep_recv)
         return SLOT_UNDEF
     }
+    if f_big { vm.temp_roots.truncate(rmark) }
     bi_arr_drop(mut vm, this_val, keep_recv)
     if val_is_uninit(first) { return SLOT_UNDEF }
     first
@@ -1412,15 +1420,23 @@ priv fn bi_arr_unshift(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot need
         bi_arr_drop(mut vm, this_val, keep_recv)
         return val_num(new_len.to_f64())
     }
+    let bmark: u64 = vm.temp_roots.len()
+    let bki: u64 = 0u64
+    while bki < new_len {
+        if val_is_big(content[bki]) { vm.temp_roots.push(content[bki]) }
+        bki += 1u64
+    }
     i = 0
     while i < new_len {
         if (i & 63u64) == 0u64 && !vm_check_limits(mut vm, 256u64) {
+            vm.temp_roots.truncate(bmark)
             bi_arr_unpin_elems(mut vm, pin_ids, pin_olds)
             bi_arr_drop(mut vm, this_val, keep_recv)
             return SLOT_UNDEF
         }
         let v: Slot = content[i]
         if !bi_arr_put(mut vm, this_val, i, v) {
+            vm.temp_roots.truncate(bmark)
             bi_arr_unpin_elems(mut vm, pin_ids, pin_olds)
             bi_arr_drop(mut vm, this_val, keep_recv)
             return SLOT_UNDEF
@@ -1428,6 +1444,7 @@ priv fn bi_arr_unshift(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot need
         i += 1u64
     }
     let sized: bool = bi_arr_set_len(mut vm, this_val, new_len)
+    vm.temp_roots.truncate(bmark)
     bi_arr_unpin_elems(mut vm, pin_ids, pin_olds)
     bi_arr_drop(mut vm, this_val, keep_recv)
     if !sized { return SLOT_UNDEF }
@@ -1535,7 +1552,16 @@ priv fn bi_arr_splice(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs
         bi_arr_drop(mut vm, this_val, keep_recv)
         return SLOT_UNDEF
     }
+    let bmark: u64 = vm.temp_roots.len()
+    if !bi_arr_is_dense(vm, this_val) {
+        let bki: u64 = 0u64
+        while bki < content.len() {
+            if val_is_big(content[bki]) { vm.temp_roots.push(content[bki]) }
+            bki += 1u64
+        }
+    }
     let stored: bool = bi_arr_store(mut vm, this_val, mut content, new_len)
+    vm.temp_roots.truncate(bmark)
     bi_arr_unpin_elems(mut vm, pin_ids, pin_olds)
     bi_arr_unpin(mut vm, removed)
     bi_arr_drop(mut vm, this_val, keep_recv)
@@ -1629,39 +1655,50 @@ priv fn bi_arr_reverse(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot need
         bi_arr_drop(mut vm, this_val, keep_recv)
         return this_val
     }
+    let rmark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(SLOT_UNDEF)
+    vm.temp_roots.push(SLOT_UNDEF)
     let i: u64 = 0
     while i < len / 2u64 {
         if (i & 63u64) == 0u64 && !vm_check_limits(mut vm, 256u64) {
+            vm.temp_roots.truncate(rmark)
             bi_arr_drop(mut vm, this_val, keep_recv)
             return SLOT_UNDEF
         }
         let j: u64 = len - 1u64 - i
         let a: Slot = bi_arr_get(mut vm, this_val, i)
+        vm.temp_roots[rmark] = a
         let b: Slot = bi_arr_get(mut vm, this_val, j)
+        vm.temp_roots[rmark + 1u64] = b
         if val_is_uninit(a) {
             if !bi_arr_del(mut vm, this_val, j) {
+                vm.temp_roots.truncate(rmark)
                 bi_arr_drop(mut vm, this_val, keep_recv)
                 return SLOT_UNDEF
             }
         } else {
             if !bi_arr_put(mut vm, this_val, j, a) {
+                vm.temp_roots.truncate(rmark)
                 bi_arr_drop(mut vm, this_val, keep_recv)
                 return SLOT_UNDEF
             }
         }
         if val_is_uninit(b) {
             if !bi_arr_del(mut vm, this_val, i) {
+                vm.temp_roots.truncate(rmark)
                 bi_arr_drop(mut vm, this_val, keep_recv)
                 return SLOT_UNDEF
             }
         } else {
             if !bi_arr_put(mut vm, this_val, i, b) {
+                vm.temp_roots.truncate(rmark)
                 bi_arr_drop(mut vm, this_val, keep_recv)
                 return SLOT_UNDEF
             }
         }
         i += 1u64
     }
+    vm.temp_roots.truncate(rmark)
     bi_arr_drop(mut vm, this_val, keep_recv)
     this_val
 }
@@ -2872,6 +2909,9 @@ priv fn bi_arr_filter(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs
         let v: Slot = if dense { bi_arr_dense_at(vm, p, i) } else { bi_arr_get(mut vm, this_val, i) }
         if !val_is_uninit(v) {
             let keep_value: u8 = if val_is_obj(v) { bi_arr_hold(mut vm, v) } else { 0u8 }
+            let v_big: bool = val_is_big(v)
+            let vmark: u64 = vm.temp_roots.len()
+            if v_big { vm.temp_roots.push(v) }
             let res: Option<Slot> = Option.None
             if fast_cb.valid {
                 res = vm_call_fast3(mut vm, fast_cb, v, val_u32(i.to_u32()), this_val)
@@ -2882,6 +2922,7 @@ priv fn bi_arr_filter(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs
                 call_args[2u64] = this_val
                 res = vm_call(mut vm, cb, this_arg, call_args)
             }
+            if v_big { vm.temp_roots.truncate(vmark) }
             bi_arr_drop(mut vm, v, keep_value)
             if !(res is .Some(_)) {
                 ok = false
@@ -2965,7 +3006,11 @@ priv fn bi_arr_reduce(mut vm: Vm, this_val: Slot, args: Vec<Slot>, right: bool) 
         }
         let idx: u64 = if right { len - 1u64 - i } else { i }
         let keep_acc: u8 = if val_is_obj(acc) { bi_arr_hold(mut vm, acc) } else { 0u8 }
+        let acc_big: bool = !dense && val_is_big(acc)
+        let amark: u64 = vm.temp_roots.len()
+        if acc_big { vm.temp_roots.push(acc) }
         let v: Slot = if dense { bi_arr_dense_at(vm, p, idx) } else { bi_arr_get(mut vm, this_val, idx) }
+        if acc_big { vm.temp_roots.truncate(amark) }
         if val_is_uninit(v) {
             bi_arr_drop(mut vm, acc, keep_acc)
         } else {
@@ -3124,7 +3169,11 @@ priv fn bi_arr_find(mut vm: Vm, this_val: Slot, args: Vec<Slot>, last: bool, wan
         } else {
             v = raw
         }
+        let v_big: bool = !want_index && val_is_big(v)
+        let vmark: u64 = vm.temp_roots.len()
+        if v_big { vm.temp_roots.push(v) }
         let res: Option<Slot> = bi_arr_call3(mut vm, cb, this_arg, v, idx, this_val, mut call_args)
+        if v_big { vm.temp_roots.truncate(vmark) }
         if !(res is .Some(_)) {
             ok = false
             break
@@ -3197,10 +3246,17 @@ priv fn bi_arr_sort(mut vm: Vm, this_val: Slot, args: Vec<Slot>, copy: bool) -> 
     let pin_ids: Vec<u32> = Vec.new<u32>()
     let pin_olds: Vec<u8> = Vec.new<u8>()
     bi_arr_pin_elems(mut vm, vals, mut pin_ids, mut pin_olds)
+    let bmark: u64 = vm.temp_roots.len()
+    let bki: u64 = 0u64
+    while bki < defined {
+        if val_is_big(vals[bki]) { vm.temp_roots.push(vals[bki]) }
+        bki += 1u64
+    }
     let sort_name: str = if copy { "toSorted" } else { "sort" }
     let sorted_ok: bool = bi_arr_sort_vec(mut vm, mut vals, cmp, sort_name)
     bi_arr_drop(mut vm, cmp, keep_cmp)
     if !sorted_ok {
+        vm.temp_roots.truncate(bmark)
         bi_arr_drop(mut vm, this_val, keep_target)
         bi_arr_unpin_elems(mut vm, pin_ids, pin_olds)
         return SLOT_UNDEF
@@ -3218,6 +3274,7 @@ priv fn bi_arr_sort(mut vm: Vm, this_val: Slot, args: Vec<Slot>, copy: bool) -> 
             vm.heap.arrays[op].push(SLOT_UNDEF)
             i += 1u64
         }
+        vm.temp_roots.truncate(bmark)
         bi_arr_drop(mut vm, this_val, keep_target)
         bi_arr_unpin_elems(mut vm, pin_ids, pin_olds)
         return bi_arr_check_out(mut vm, out, measures_before)
@@ -3225,6 +3282,7 @@ priv fn bi_arr_sort(mut vm: Vm, this_val: Slot, args: Vec<Slot>, copy: bool) -> 
     // The receiver stays pinned through the write-back too: an array-like target runs a setter for
     // every stored index, and the receiver is still only a Rust local.
     let wrote: bool = bi_arr_sort_write(mut vm, this_val, vals, undefs, len, defined)
+    vm.temp_roots.truncate(bmark)
     bi_arr_unpin_elems(mut vm, pin_ids, pin_olds)
     bi_arr_drop(mut vm, this_val, keep_target)
     if !wrote { return SLOT_UNDEF }

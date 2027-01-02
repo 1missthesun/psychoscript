@@ -32,7 +32,7 @@ priv fn bi_col_setup_bigint(mut vm: Vm) {
 
 /// Allocates a BigInt value and returns its slot.
 priv fn bi_big_alloc(mut vm: Vm, move b: BigIntVal) -> Slot {
-    val_big(heap_alloc_bigint(mut vm.heap, b))
+    val_big(vm_alloc_bigint(mut vm, b))
 }
 
 /// `true` when the trimmed text is a BigInt literal's body (an empty text is the zero literal).

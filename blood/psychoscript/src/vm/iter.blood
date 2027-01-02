@@ -343,25 +343,40 @@ priv fn iter_step_pair_slow(mut vm: Vm, iter: Slot) -> Option<(Slot, Slot, bool)
     if stepped is .None { return .None }
     let pair: (Slot, bool) = match stepped { .Some(p) => p, .None => return .None }
     if pair.1 { return .Some((SLOT_UNDEF, SLOT_UNDEF, true)) }
+    let rmark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(pair.0)
     let sub_opt: Option<Slot> = iter_get_ctx(mut vm, pair.0, 1u32)
-    if sub_opt is .None { return .None }
-    let sub: Slot = match sub_opt { .Some(s) => s, .None => return .None }
+    let sub: Slot = match sub_opt {
+        .Some(s) => s,
+        .None => { vm.temp_roots.truncate(rmark); return .None },
+    }
+    vm.temp_roots[rmark] = sub
     let v0: Slot = SLOT_UNDEF
     let v1: Slot = SLOT_UNDEF
     let s0: Option<(Slot, bool)> = iter_next(mut vm, sub, SLOT_UNINIT)
-    if s0 is .None { return .None }
-    let p0: (Slot, bool) = match s0 { .Some(p) => p, .None => return .None }
+    let p0: (Slot, bool) = match s0 {
+        .Some(p) => p,
+        .None => { vm.temp_roots.truncate(rmark); return .None },
+    }
     if !p0.1 {
         v0 = p0.0
+        vm.temp_roots.push(v0)
         let s1: Option<(Slot, bool)> = iter_next(mut vm, sub, SLOT_UNINIT)
-        if s1 is .None { return .None }
-        let p1: (Slot, bool) = match s1 { .Some(p) => p, .None => return .None }
+        let p1: (Slot, bool) = match s1 {
+            .Some(p) => p,
+            .None => { vm.temp_roots.truncate(rmark); return .None },
+        }
         if !p1.1 {
             v1 = p1.0
+            vm.temp_roots.push(v1)
             iter_close(mut vm, sub)
-            if vm.has_exception || vm.has_fatal { return .None }
+            if vm.has_exception || vm.has_fatal {
+                vm.temp_roots.truncate(rmark)
+                return .None
+            }
         }
     }
+    vm.temp_roots.truncate(rmark)
     .Some((v0, v1, false))
 }
 
@@ -435,7 +450,10 @@ priv fn iter_get_ctx(mut vm: Vm, iterable: Slot, ctx: u32) -> Option<Slot> needs
                 return .Some(val_obj(it))
             }
             if kind == KIND_ARRAY || kind == KIND_MAP || kind == KIND_SET || kind == KIND_TYPED_VIEW {
+                let rmark0: u64 = vm.temp_roots.len()
+                vm.temp_roots.push(iterable)
                 let method: Option<Slot> = ops_get_prop(mut vm, iterable, SYM_ITERATOR, true)
+                vm.temp_roots.truncate(rmark0)
                 if method is .None { return .None }
                 let fn_slot: Slot = if method is .Some(f) { f } else { SLOT_UNDEF }
                 if iter_is_builtin_native(vm, fn_slot) {
@@ -458,7 +476,10 @@ priv fn iter_get_ctx(mut vm: Vm, iterable: Slot, ctx: u32) -> Option<Slot> needs
         }
     }
     if val_is_str(iterable) {
+        let rmark1: u64 = vm.temp_roots.len()
+        vm.temp_roots.push(iterable)
         let method: Option<Slot> = ops_get_prop(mut vm, iterable, SYM_ITERATOR, true)
+        vm.temp_roots.truncate(rmark1)
         if method is .None { return .None }
         let fn_slot: Slot = if method is .Some(f) { f } else { SLOT_UNDEF }
         if iter_is_builtin_native(vm, fn_slot) {
@@ -466,7 +487,10 @@ priv fn iter_get_ctx(mut vm: Vm, iterable: Slot, ctx: u32) -> Option<Slot> needs
             return .Some(val_obj(it))
         }
     }
+    let rmark2: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(iterable)
     let method: Option<Slot> = ops_get_prop(mut vm, iterable, SYM_ITERATOR, true)
+    vm.temp_roots.truncate(rmark2)
     if method is .None { return .None }
     let fn_slot: Slot = if method is .Some(f) { f } else { SLOT_UNDEF }
     if val_is_nullish(fn_slot) {
@@ -486,7 +510,10 @@ priv fn iter_get_ctx(mut vm: Vm, iterable: Slot, ctx: u32) -> Option<Slot> needs
     }
     let ik: u8 = ops_obj_kind(vm, val_as_id(it))
     if ik != KIND_ITER && ik != KIND_GENERATOR && ik != KIND_ASYNC_GENERATOR {
+        let rmark3: u64 = vm.temp_roots.len()
+        vm.temp_roots.push(it)
         let nf: Option<Slot> = ops_get_prop(mut vm, it, ATOM_NEXT, false)
+        vm.temp_roots.truncate(rmark3)
         if nf is .None { return .None }
         let next_fn: Slot = if nf is .Some(f) { f } else { SLOT_UNDEF }
         let rec: u32 = heap_alloc_iter(mut vm.heap, vm.protos.iter_proto.to_i32(), ITER_CUSTOM, it)
@@ -537,7 +564,10 @@ priv fn iter_get_async_ctx(mut vm: Vm, iterable: Slot, ctx: u32) -> Option<Slot>
             return .None
         }
     }
+    let rmark_a: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(iterable)
     let method: Option<Slot> = ops_get_prop(mut vm, iterable, SYM_ASYNC_ITERATOR, true)
+    vm.temp_roots.truncate(rmark_a)
     if method is .None { return .None }
     let fn_slot: Slot = if method is .Some(f) { f } else { SLOT_UNDEF }
     if !val_is_nullish(fn_slot) {
@@ -554,7 +584,10 @@ priv fn iter_get_async_ctx(mut vm: Vm, iterable: Slot, ctx: u32) -> Option<Slot>
         }
         let ik: u8 = ops_obj_kind(vm, val_as_id(it))
         if ik != KIND_ITER && ik != KIND_GENERATOR && ik != KIND_ASYNC_GENERATOR {
+            let rmark_n: u64 = vm.temp_roots.len()
+            vm.temp_roots.push(it)
             let nf: Option<Slot> = ops_get_prop(mut vm, it, ATOM_NEXT, false)
+            vm.temp_roots.truncate(rmark_n)
             if nf is .None { return .None }
             let next_fn: Slot = if nf is .Some(f) { f } else { SLOT_UNDEF }
             let rec: u32 = heap_alloc_iter(mut vm.heap, vm.protos.iter_proto.to_i32(), ITER_CUSTOM, it)
@@ -765,13 +798,16 @@ priv fn iter_close(mut vm: Vm, iter_in: Slot) needs { ps.Host, ps.Secrets, ps.Os
     if !val_is_obj(iter) { return }
     let had: bool = vm.has_exception
     let saved: Slot = vm.exception
+    let rmark: u64 = vm.temp_roots.len()
     if had {
+        vm.temp_roots.push(saved)
         vm.has_exception = false
         vm.exception = SLOT_UNDEF
     }
     let method: Option<Slot> = ops_get_prop(mut vm, iter, ATOM_RETURN, false)
     if method is .None {
         if had {
+            vm.temp_roots.truncate(rmark)
             vm.has_exception = true
             vm.exception = saved
         }
@@ -780,6 +816,7 @@ priv fn iter_close(mut vm: Vm, iter_in: Slot) needs { ps.Host, ps.Secrets, ps.Os
     let fn_slot: Slot = if method is .Some(f) { f } else { SLOT_UNDEF }
     if val_is_nullish(fn_slot) {
         if had {
+            vm.temp_roots.truncate(rmark)
             vm.has_exception = true
             vm.exception = saved
         }
@@ -787,6 +824,7 @@ priv fn iter_close(mut vm: Vm, iter_in: Slot) needs { ps.Host, ps.Secrets, ps.Os
     }
     if !ops_is_callable(vm, fn_slot) {
         if had {
+            vm.temp_roots.truncate(rmark)
             vm.has_exception = true
             vm.exception = saved
         } else {
@@ -796,6 +834,7 @@ priv fn iter_close(mut vm: Vm, iter_in: Slot) needs { ps.Host, ps.Secrets, ps.Os
     }
     let got: Option<Slot> = vm_call(mut vm, fn_slot, iter, iter_no_args())
     if had {
+        vm.temp_roots.truncate(rmark)
         vm.has_exception = true
         vm.exception = saved
         return
@@ -822,23 +861,28 @@ priv fn iter_close_quiet(mut vm: Vm, iter_in: Slot) needs { ps.Host, ps.Secrets,
     if !val_is_obj(iter) { return }
     let had: bool = vm.has_exception
     let saved: Slot = vm.exception
+    let rmark: u64 = vm.temp_roots.len()
     if had {
+        vm.temp_roots.push(saved)
         vm.has_exception = false
         vm.exception = SLOT_UNDEF
     }
     let method: Option<Slot> = ops_get_prop(mut vm, iter, ATOM_RETURN, false)
     if method is .None {
+        if had { vm.temp_roots.truncate(rmark) }
         vm.has_exception = had
         vm.exception = saved
         return
     }
     let fn_slot: Slot = if method is .Some(f) { f } else { SLOT_UNDEF }
     if val_is_nullish(fn_slot) || !ops_is_callable(vm, fn_slot) {
+        if had { vm.temp_roots.truncate(rmark) }
         vm.has_exception = had
         vm.exception = saved
         return
     }
     let _ = vm_call(mut vm, fn_slot, iter, iter_no_args())
+    if had { vm.temp_roots.truncate(rmark) }
     vm.has_exception = had
     vm.exception = saved
 }
@@ -1461,14 +1505,22 @@ priv fn iter_method_reduce(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot 
     if !ops_is_callable(vm, cb) { return SLOT_UNDEF }
     let has: bool = args.len() > 1u64
     let acc: Slot = if has { args[1u64] } else { SLOT_UNDEF }
+    let rmark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(acc)
     let index: u64 = 0u64
     let steps: u64 = 0u64
     let running: bool = true
     while running {
         steps += 1u64
-        if (steps & 63u64) == 0u64 && !vm_check_limits(mut vm, 64u64) { return SLOT_UNDEF }
+        if (steps & 63u64) == 0u64 && !vm_check_limits(mut vm, 64u64) {
+            vm.temp_roots.truncate(rmark)
+            return SLOT_UNDEF
+        }
         let step: Option<(Slot, bool)> = iter_next(mut vm, this_val, SLOT_UNDEF)
-        if step is .None { return SLOT_UNDEF }
+        if step is .None {
+            vm.temp_roots.truncate(rmark)
+            return SLOT_UNDEF
+        }
         let (v, d): (Slot, bool) = if step is .Some(pair) { pair } else { (SLOT_UNDEF, true) }
         if d {
             running = false
@@ -1476,17 +1528,21 @@ priv fn iter_method_reduce(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot 
             let call_args: Vec<Slot> = [acc, v, val_num(index.to_f64())]
             let r: Option<Slot> = vm_call(mut vm, cb, SLOT_UNDEF, call_args)
             if r is .None {
+                vm.temp_roots.truncate(rmark)
                 iter_close(mut vm, this_val)
                 return SLOT_UNDEF
             }
             acc = if r is .Some(x) { x } else { SLOT_UNDEF }
+            vm.temp_roots[rmark] = acc
             index += 1u64
         } else {
             acc = v
+            vm.temp_roots[rmark] = acc
             has = true
             index += 1u64
         }
     }
+    vm.temp_roots.truncate(rmark)
     if !has {
         vm_throw_type(mut vm, "Iterator.prototype.reduce of an empty iterator with no initial value.")
         return SLOT_UNDEF
@@ -1513,9 +1569,12 @@ priv fn iter_method_test(mut vm: Vm, this_val: Slot, args: Vec<Slot>, mode: u8, 
         } else {
             let i: u64 = index
             index += 1u64
+            let rmark: u64 = vm.temp_roots.len()
+            if mode == 3u8 { vm.temp_roots.push(v) }
             let call_args: Vec<Slot> = [v, val_num(i.to_f64())]
             let r: Option<Slot> = vm_call(mut vm, cb, SLOT_UNDEF, call_args)
             if r is .None {
+                if mode == 3u8 { vm.temp_roots.truncate(rmark) }
                 iter_close(mut vm, this_val)
                 return SLOT_UNDEF
             }
@@ -1530,8 +1589,10 @@ priv fn iter_method_test(mut vm: Vm, this_val: Slot, args: Vec<Slot>, mode: u8, 
             }
             if mode == 3u8 && ops_truthy(vm, rv) {
                 iter_close(mut vm, this_val)
+                vm.temp_roots.truncate(rmark)
                 return v
             }
+            if mode == 3u8 { vm.temp_roots.truncate(rmark) }
         }
     }
     if mode == 2u8 { return SLOT_TRUE }
@@ -1625,8 +1686,11 @@ priv fn iter_helper_filter(mut vm: Vm, p: u64) -> Option<(Slot, bool)> needs { p
         let i: u64 = vm.heap.iters[p].index
         vm.heap.iters[p].index = i + 1u64
         let cb: Slot = vm.heap.iters[p].callback
+        let rmark: u64 = vm.temp_roots.len()
+        vm.temp_roots.push(v)
         let call_args: Vec<Slot> = [v, val_num(i.to_f64())]
         let r: Option<Slot> = vm_call(mut vm, cb, SLOT_UNDEF, call_args)
+        vm.temp_roots.truncate(rmark)
         if r is .None {
             vm.heap.iters[p].done = true
             iter_close(mut vm, src)

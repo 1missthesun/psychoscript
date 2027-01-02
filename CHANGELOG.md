@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- Blood: added mark-sweep reclamation and a lowest-index-first free list (`free_bigints` + `big_alive`) for
+  `heap.bigints`, truncating trailing dead slots and releasing dead limb vectors; paced `vm_gc_if_needed` on live
+  `BigInt` growth (both bounded and unbounded heaps, with `GC_UNBOUNDED_BIGINT_GROWTH = 16384`) and charged
+  `vm_alloc_bigint` against `vm.meter`; updated `HEAP_BIGINT_BYTES` to 32 bytes (counting every live reachable
+  `BigInt`, including `0n`, and skipping dead ones in `gc_measure_bytes`); emitted sparse live-only `user_bigints`
+  entries (optional `"id"`) in `PSB1` snapshots when the arena has reclaimed holes and fits under 65,536 (rejecting
+  references to dead slots and rebuilding `free_bigints` on restore); and rooted transient `BigInt`s across
+  `ToPrimitive` pairs, `==`, `ops_add` string-concat GC, fused element-store slow paths, `ops_get_elem`/`ops_set_elem`,
+  `ops_set_prop` (`global_obj` sync), `OP_SET_SUPER`, `vm_push_closure_frame` (under `max_objects`),
+  `OP_ITER_STEP_PAIR`/`OP_ITER_REST`, `iter_get_ctx`/`iter_get_async_ctx`/`ops_array_spread`,
+  `Iterator.prototype.{filter,find,reduce}`, saved exceptions across iterator close, `TypedArray` collection/ctor/`from`/`of`/`set`/`toSorted`
+  and `BigInt64Array`/`BigUint64Array` `sort`/`filter`/`find`/`findLast` (plus `map`'s destination),
+  `Array.prototype.{sort,toSorted,filter,find,reduce}` and sparse `shift`/`unshift`/`splice`/`reverse`,
+  `Object.entries` (under `max_objects`), `Object.fromEntries`, `Object.defineProperty` (including existing accessor `get`/`set`),
+  `URLSearchParams`/`Headers` iterable constructors, `Function.prototype.apply`/`Reflect.{apply,construct}`,
+  `AggregateError`, `new Map(iterable)`, `Set.prototype` composition methods, `JSON.stringify` `toJSON` lookup,
+  and re-entrant `prom_drain_jobs` (preserving the outer `running_job`).
+
 - Blood: bounded the cached decimal-suffix check in `str_concat_str_i64` (`cl - an <= 4`, `is_ascii`, and `acc <= nu`
   for `nu < 8192`) so a GC-recycled grow-buffer string ID holding 20+ trailing ASCII digits cannot overflow `u64` and
   trap; also avoided `div * 10` overflow in `str_push_dec_small`.

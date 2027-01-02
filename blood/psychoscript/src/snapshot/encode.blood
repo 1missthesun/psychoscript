@@ -498,17 +498,42 @@ priv fn snap_w_user_strs(mut b: std.bytes.Bytes, mut cap: SnapCap, vm: Vm) {
 priv fn snap_w_bigints(mut b: std.bytes.Bytes, mut cap: SnapCap, vm: Vm) {
     b.push_byte(0x5bu8)
     let n: u64 = vm.heap.bigints.len()
+    let alen: u64 = vm.heap.big_alive.len()
+    while n > 0u64 && n - 1u64 < alen && !vm.heap.big_alive[n - 1u64] {
+        n -= 1u64
+    }
+    // Emit sparse `{"id":i,...}` entries (skipping reclaimed slots) when the arena has holes and
+    // the highest live index fits inside `snap_arena_cap`'s guaranteed 65,536 floor; otherwise keep
+    // the dense layout so older/hole-free snapshots stay byte-for-byte identical and huge indices
+    // cannot exceed `snap_arena_cap` on restore.
+    let sparse: bool = vm.heap.free_bigints.len() > 0u64 && n <= 65536u64
     let i: u64 = 0u64
+    let wrote: bool = false
     while i < n {
+        let alive: bool = i >= alen || vm.heap.big_alive[i]
+        if sparse && !alive {
+            i += 1u64
+            continue
+        }
         if snap_cap_exceeded(b, mut cap, 0u64) { return }
-        if i > 0u64 {
+        if wrote {
             b.push_byte(0x2cu8)
         }
+        wrote = true
         b.push_byte(0x7bu8)
+        if sparse {
+            b.push_str("\"id\":")
+            b.push_u64(i)
+            b.push_byte(0x2cu8)
+        }
         b.push_str("\"neg\":")
-        snap_w_bool(mut b, vm.heap.bigints[i].neg)
+        snap_w_bool(mut b, if alive { vm.heap.bigints[i].neg } else { false })
         b.push_str(",\"limbs\":")
-        snap_w_u32s(mut b, mut cap, vm.heap.bigints[i].limbs)
+        if alive {
+            snap_w_u32s(mut b, mut cap, vm.heap.bigints[i].limbs)
+        } else {
+            b.push_str("[]")
+        }
         b.push_byte(0x7du8)
         i += 1u64
     }

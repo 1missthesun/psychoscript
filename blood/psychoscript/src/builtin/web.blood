@@ -1327,10 +1327,18 @@ priv fn bi_web_has_iter(mut vm: Vm, v: Slot) -> bool needs { ps.Host, ps.Secrets
 }
 
 // Read iterable [name, value] pairs, converting both sides to text.
+// Pushes reusable GC roots onto `vm.temp_roots`; the caller truncates back to its saved mark.
 priv fn bi_web_read_pairs(mut vm: Vm, iterable: Slot) -> Option<Vec<KeyValPair>> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let it_opt: Option<Slot> = iter_get(mut vm, iterable)
     if it_opt is .None { return .None }
     let it: Slot = if it_opt is .Some(v) { v } else { return .None }
+    vm.temp_roots.push(it)
+    let pi_slot: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(SLOT_UNDEF)
+    let k_slot: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(SLOT_UNDEF)
+    let v_slot: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(SLOT_UNDEF)
     let out: Vec<KeyValPair> = Vec.new<KeyValPair>()
     loop {
         let step: Option<(Slot, bool)> = iter_next(mut vm, it, SLOT_UNDEF)
@@ -1348,18 +1356,21 @@ priv fn bi_web_read_pairs(mut vm: Vm, iterable: Slot) -> Option<Vec<KeyValPair>>
             return .None
         }
         let pi: Slot = if pair_iter is .Some(v) { v } else { return .None }
+        vm.temp_roots[pi_slot] = pi
         let a: Option<(Slot, bool)> = iter_next(mut vm, pi, SLOT_UNDEF)
         if a is .None {
             iter_close(mut vm, it)
             return .None
         }
         let key_slot: Slot = if a is .Some(v) { v.0 } else { SLOT_UNDEF }
+        vm.temp_roots[k_slot] = key_slot
         let b: Option<(Slot, bool)> = iter_next(mut vm, pi, SLOT_UNDEF)
         if b is .None {
             iter_close(mut vm, it)
             return .None
         }
         let val_slot: Slot = if b is .Some(v) { v.0 } else { SLOT_UNDEF }
+        vm.temp_roots[v_slot] = val_slot
         let c: Option<(Slot, bool)> = iter_next(mut vm, pi, SLOT_UNDEF)
         if c is .Some(v) {
             if !v.1 {
@@ -1431,7 +1442,9 @@ priv fn bi_web_params_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot n
                     i = i + 1u64
                 }
             } else if bi_web_has_iter(mut vm, init) {
+                let rmark_p: u64 = vm.temp_roots.len()
                 let read: Option<Vec<KeyValPair>> = bi_web_read_pairs(mut vm, init)
+                vm.temp_roots.truncate(rmark_p)
                 if read is .None { return SLOT_UNDEF }
                 entries = if read is .Some(v) { v } else { Vec.new<KeyValPair>() }
             } else {
@@ -1862,6 +1875,7 @@ priv fn bi_web_headers_append(mut entries: Vec<KeyValPair>, pair: KeyValPair) {
 }
 
 // new Headers(init).
+// Pushes reusable GC roots onto `vm.temp_roots` on the iterable branch; caller truncates to its mark.
 priv fn bi_web_headers_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     if !is_ctor {
         vm_throw_type(mut vm, "Headers is not callable without new")
@@ -1887,6 +1901,15 @@ priv fn bi_web_headers_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot 
             let it_opt: Option<Slot> = iter_get(mut vm, init)
             if it_opt is .None { return SLOT_UNDEF }
             let it_h: Slot = if it_opt is .Some(v) { v } else { return SLOT_UNDEF }
+            vm.temp_roots.push(it_h)
+            let pit_slot: u64 = vm.temp_roots.len()
+            vm.temp_roots.push(SLOT_UNDEF)
+            let p0_slot: u64 = vm.temp_roots.len()
+            vm.temp_roots.push(SLOT_UNDEF)
+            let p1_slot: u64 = vm.temp_roots.len()
+            vm.temp_roots.push(SLOT_UNDEF)
+            let ks_slot: u64 = vm.temp_roots.len()
+            vm.temp_roots.push(SLOT_UNDEF)
             loop {
                 let step: Option<(Slot, bool)> = iter_next(mut vm, it_h, SLOT_UNDEF)
                 if step is .None { return SLOT_UNDEF }
@@ -1900,12 +1923,15 @@ priv fn bi_web_headers_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot 
                 let p_it_opt: Option<Slot> = iter_get(mut vm, item)
                 if p_it_opt is .None { iter_close(mut vm, it_h); return SLOT_UNDEF }
                 let p_it: Slot = if p_it_opt is .Some(v) { v } else { return SLOT_UNDEF }
+                vm.temp_roots[pit_slot] = p_it
                 let parts: Vec<Slot> = []
                 loop {
                     let ps: Option<(Slot, bool)> = iter_next(mut vm, p_it, SLOT_UNDEF)
                     if ps is .None { iter_close(mut vm, it_h); return SLOT_UNDEF }
                     let (pv, pd): (Slot, bool) = if ps is .Some(x) { x } else { (SLOT_UNDEF, true) }
                     if pd { break }
+                    if parts.len() == 0u64 { vm.temp_roots[p0_slot] = pv }
+                    else if parts.len() == 1u64 { vm.temp_roots[p1_slot] = pv }
                     parts.push(pv)
                     if parts.len() > 2u64 { break }
                 }
@@ -1917,6 +1943,7 @@ priv fn bi_web_headers_ctor(mut vm: Vm, args: Vec<Slot>, is_ctor: bool) -> Slot 
                 let ksid_o: Option<u32> = ops_to_string(mut vm, parts[0u64])
                 if ksid_o is .None { iter_close(mut vm, it_h); return SLOT_UNDEF }
                 let ksid: u32 = if ksid_o is .Some(v) { v } else { ATOM_EMPTY }
+                vm.temp_roots[ks_slot] = val_str(ksid)
                 let vsid_o: Option<u32> = ops_to_string(mut vm, parts[1u64])
                 if vsid_o is .None { iter_close(mut vm, it_h); return SLOT_UNDEF }
                 let vsid: u32 = if vsid_o is .Some(v) { v } else { ATOM_EMPTY }
@@ -2710,7 +2737,12 @@ priv fn bi_re_web_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot
     if native_id == BI_WEB_PARAMS_APPEND || native_id == BI_WEB_PARAMS_DELETE || native_id == BI_WEB_PARAMS_GET || native_id == BI_WEB_PARAMS_GET_ALL || native_id == BI_WEB_PARAMS_HAS || native_id == BI_WEB_PARAMS_SET || native_id == BI_WEB_PARAMS_SORT {
         return bi_web_params_method(mut vm, native_id, this_val, args)
     }
-    if native_id == BI_WEB_HEADERS_CTOR { return bi_web_headers_ctor(mut vm, args, is_ctor) }
+    if native_id == BI_WEB_HEADERS_CTOR {
+        let rmark_h: u64 = vm.temp_roots.len()
+        let out_h: Slot = bi_web_headers_ctor(mut vm, args, is_ctor)
+        vm.temp_roots.truncate(rmark_h)
+        return out_h
+    }
     if native_id == BI_WEB_HEADERS_GET_SET_COOKIE { return bi_web_headers_set_cookie(mut vm, this_val) }
     if native_id == BI_WEB_HEADERS_KEYS { return bi_web_headers_iter(mut vm, this_val, 0u64) }
     if native_id == BI_WEB_HEADERS_VALUES { return bi_web_headers_iter(mut vm, this_val, 1u64) }

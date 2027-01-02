@@ -1249,6 +1249,24 @@ priv fn prom_enqueue_await(mut vm: Vm, awaited: Slot, coro_id: u32) needs { ps.H
 /// Jobs enqueued by other jobs run in the same drain, which is what lets a chain of then calls
 /// complete without ever running inside the call that settled the previous promise.
 priv fn prom_drain_jobs(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    // Re-entrant drains (e.g. `Array.fromAsync` inside `Promise.prototype.finally`) overwrite
+    // `vm.running_job`, so keep any outer job's slots rooted in `vm.temp_roots` and restore it.
+    let prev_has_job: bool = vm.has_running_job
+    let prev_job: Job = vm.running_job
+    let rmark: u64 = vm.temp_roots.len()
+    if prev_has_job {
+        vm.temp_roots.push(prev_job.reaction.on_fulfill)
+        vm.temp_roots.push(prev_job.reaction.on_reject)
+        if prev_job.reaction.child_promise >= 0i32 {
+            vm.temp_roots.push(val_obj(prev_job.reaction.child_promise.to_u32()))
+        }
+        if prev_job.promise_id != VM_NO_PROMISE {
+            vm.temp_roots.push(val_obj(prev_job.promise_id))
+        }
+        vm.temp_roots.push(prev_job.value)
+        vm.temp_roots.push(prev_job.thenable)
+        vm.temp_roots.push(prev_job.then_fn)
+    }
     let budget: u64 = 0u64
     while vm.jobs_head < vm.jobs.len() {
         if vm.has_fatal || vm.suspended || vm.has_exception { break }
@@ -1339,6 +1357,11 @@ priv fn prom_drain_jobs(mut vm: Vm) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.Co
         vm.has_running_job = false
     }
     prom_compact_jobs(mut vm)
+    if prev_has_job {
+        vm.running_job = prev_job
+        vm.has_running_job = true
+        vm.temp_roots.truncate(rmark)
+    }
 }
 
 /// Drops the job at the head of the queue: the head advances before the job runs (so a suspension

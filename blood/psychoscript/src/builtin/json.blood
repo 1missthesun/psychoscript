@@ -2242,7 +2242,10 @@ priv fn bi_json_prepare_value(mut vm: Vm, mut st: BiJsonEmitState, holder: Slot,
     if val_is_obj(cur) || val_is_big(cur) {
         // A `toJSON` behind a getter is user code even when it is not the `toJSON` that runs.
         if bi_json_read_runs_user(vm, cur, ATOM_TO_JSON) { bi_json_note_user_call(mut st) }
+        let rmark: u64 = vm.temp_roots.len()
+        vm.temp_roots.push(cur)
         let tj: Option<Slot> = ops_get_prop(mut vm, cur, ATOM_TO_JSON, false)
+        vm.temp_roots.truncate(rmark)
         let tojson: Slot = match tj { .Some(v) => v, .None => return .None }
         if ops_is_callable(vm, tojson) {
             if val_is_obj(tojson) && ops_obj_kind(vm, val_as_id(tojson)) != KIND_NATIVE {

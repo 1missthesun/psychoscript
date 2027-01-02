@@ -28,8 +28,8 @@ namespace ps
 // steps are skipped when the heap owns no map arena at all, which is every program that never
 // builds a `Map`, `Set`, `WeakMap` or `WeakSet`.
 //
-// Bigints are marked and measured like strings but never swept, because the heap gives them no
-// free list; only objects and strings are recycled here.
+// Bigints are marked, measured, and swept like strings: unreachable slots drop their limb vectors,
+// trailing dead slots are truncated, and interior dead slots are recycled lowest-index-first.
 
 /// Tri-colour mark values. `GC_WHITE` is unvisited, `GC_GREY` is queued on the worklist, `GC_BLACK`
 /// is traced, and `GC_FREE` is memory the heap already reclaimed. The marker never resurrects
@@ -48,7 +48,7 @@ priv const HEAP_PROPERTY_BYTES: u64 = 32u64
 priv const HEAP_ELEMENT_BYTES: u64 = 16u64
 priv const HEAP_ENTRY_BYTES: u64 = 32u64
 priv const HEAP_STRING_BYTES: u64 = 16u64
-priv const HEAP_BIGINT_BYTES: u64 = 16u64
+priv const HEAP_BIGINT_BYTES: u64 = 32u64
 
 /// The first collection trigger and the smallest trigger a collection may leave behind, in live
 /// objects. Survivors set the next trigger to `live + max(live, GC_FLOOR)`, so a program that keeps
@@ -66,6 +66,11 @@ priv const GC_METER_MIN_GROWTH: u64 = 4096u64
 /// Rust collector's first trigger (`FIRST` in `collector.rs`). Bounded heaps keep the tight
 /// `GC_METER_MIN_GROWTH` so an adversarial limit is enforced as early as it is today.
 priv const GC_UNBOUNDED_GROWTH: u64 = 131072u64
+
+/// Growth step for live BigInts on an unbounded heap. Tighter than `GC_UNBOUNDED_GROWTH` because
+/// every BigInt carries an owned `Vec<u32>` of limbs and keeping peak indices under 65,536 lets
+/// snapshots encode sparse live-only `user_bigints` within `snap_arena_cap`.
+priv const GC_UNBOUNDED_BIGINT_GROWTH: u64 = 16384u64
 
 /// Charged bytes between collection rounds on an unbounded heap: 512 KiB. A burst of typed-array
 /// or host-buffer allocation must not collect the whole heap every few allocations, and with no
@@ -158,20 +163,22 @@ priv fn gc_maybe_cell_id(s: Slot, cell_len: u64) -> Option<u32> {
 priv fn gc_collect(mut gc: GcState, mut heap: Heap, mut strs: StrTable, mut cells: Vec<Slot>, mut cell_free: Vec<u32>, roots: Vec<Slot>, cell_roots: Vec<u32>) -> u64 {
     strs.sole_grow_id = STR_NO_GROW
     gc_reset_marks(mut gc, heap, strs, cells)
-    let big_marks: Vec<u8> = []
+    let big_count: u64 = heap.bigints.len()
+    let big_marks: Vec<u8> = gc_zeroes(big_count)
     let grey: Vec<u32> = []
     gc_mark_builtins(mut gc, heap, mut grey, strs)
     for r in roots {
-        gc_mark_slot(mut gc, mut grey, mut big_marks, 0u64, r)
+        gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, r)
     }
     for cid in cell_roots {
-        gc_mark_cell(mut gc, mut grey, mut big_marks, 0u64, cells, cid)
+        gc_mark_cell(mut gc, mut grey, mut big_marks, big_count, cells, cid)
     }
-    gc_ephemerons(mut gc, heap, mut grey, cells, 0u64, mut big_marks)
+    gc_ephemerons(mut gc, heap, mut grey, cells, big_count, mut big_marks)
     let stores: Vec<u32> = gc_live_stores(gc, heap)
     gc_weak_sweep(mut heap, gc)
     let freed: u64 = gc_sweep_objs(mut gc, mut heap, stores)
     gc_sweep_strs(mut gc, mut strs)
+    gc_sweep_bigints(mut heap, big_marks)
     // Clear and recycle unmarked closure cells so dead captured values are never retained and
     // snapshots never observe a dangling Slot inside `vm.cells`.
     cell_free.clear()
@@ -192,6 +199,46 @@ priv fn gc_collect(mut gc: GcState, mut heap: Heap, mut strs: StrTable, mut cell
     freed
 }
 
+/// Reclaim every unreachable BigInt: drop trailing dead slots, clear interior dead slots' limb
+/// vectors, and rebuild `free_bigints` in descending order so the lowest index is reused first.
+priv fn gc_sweep_bigints(mut heap: Heap, big_marks: Vec<u8>) {
+    let n: u64 = heap.bigints.len()
+    if n == 0u64 {
+        heap.free_bigints.clear()
+        heap.big_gc_base = 0u64
+        return
+    }
+    let keep: u64 = n
+    while keep > 0u64 && (big_marks[keep - 1u64] == 0u8 || !heap.big_alive[keep - 1u64]) {
+        keep -= 1u64
+    }
+    if keep == 0u64 && n > 65536u64 {
+        heap.bigints = Vec.new<BigIntVal>()
+        heap.big_alive = Vec.new<bool>()
+        heap.free_bigints = Vec.new<u32>()
+        heap.big_gc_base = 0u64
+        return
+    }
+    if keep < n {
+        heap.bigints.truncate(keep)
+        heap.big_alive.truncate(keep)
+    }
+    heap.free_bigints.clear()
+    let i: u64 = keep
+    while i > 0u64 {
+        i -= 1u64
+        if big_marks[i] == 0u8 || !heap.big_alive[i] {
+            if heap.big_alive[i] {
+                heap.bigints[i] = big_zero()
+                heap.big_alive[i] = false
+            }
+            heap.free_bigints.push(i.to_u32())
+        }
+    }
+    let free_n: u64 = heap.free_bigints.len()
+    heap.big_gc_base = if keep > free_n { keep - free_n } else { 0u64 }
+}
+
 /// Measure the reachable heap in bytes, without mutating the heap or the string table.
 ///
 /// Counting rules, in order:
@@ -201,9 +248,7 @@ priv fn gc_collect(mut gc: GcState, mut heap: Heap, mut strs: StrTable, mut cell
 /// * each live non-base `StrId` exactly once: `HEAP_STRING_BYTES + utf8 bytes + 2 * utf16_units`;
 /// * each grow buffer a live pinned string still reads exactly once, at its whole length, because
 ///   the pin list keeps every byte of it alive however short the slice that reaches it;
-/// * every bigint in the bigint arena whose limbs are wider than the inline value: its
-///   `heap_bigint_bytes`. The arena has no free list, so a dead bigint still occupies memory and
-///   must still count, or dead-BigInt churn would never respect `max_heap_bytes`.
+/// * every live reachable bigint in the bigint arena (including `0n`): `heap_bigint_bytes`.
 ///
 /// Built-in objects (below `heap.builtin_watermark`), built-in prototypes,
 /// and the base atoms count zero: they are the runtime's fixed cost, identical for every program.
@@ -262,9 +307,9 @@ priv fn gc_measure_bytes(heap: Heap, strs: StrTable, cells: Vec<Slot>, roots: Ve
         }
     }
     for i in 0..big_count {
-        let bytes: u64 = heap_bigint_bytes(heap.bigints[i])
-        if bytes <= HEAP_BIGINT_BYTES { continue }
-        total = gc_add_saturating(total, bytes)
+        if big_marks[i] == 0u8 { continue }
+        if i < heap.big_alive.len() && !heap.big_alive[i] { continue }
+        total = gc_add_saturating(total, heap_bigint_bytes(heap.bigints[i]))
     }
     total
 }
