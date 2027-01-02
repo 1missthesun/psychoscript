@@ -28,6 +28,7 @@ pub struct Runtime {
     priv is_session: bool
     priv is_repl: bool
     priv last_heap_bytes: u64
+    priv heap_bytes_dirty: bool
     priv closed: bool
     priv session_failed: bool
     priv session_fatal: Diagnostic
@@ -57,6 +58,7 @@ pub fn rt_new() -> Runtime needs { std.sys.Clock } {
         is_session: false
         is_repl: false
         last_heap_bytes: 0u64
+        heap_bytes_dirty: false
         closed: false
         session_failed: false
         session_fatal: diag_new(DIAG_EXECUTION_FAILURE, "")
@@ -302,8 +304,10 @@ pub fn rt_resume_call(mut rt: Runtime, call_id: u64, is_err: bool, err_kind: str
     if settled is .Some(msg) {
         return rt_fail(mut rt, msg)
     }
-    vm_resume_loop(mut rt.active_vm)
-    prom_drain_jobs(mut rt.active_vm)
+    if !rt.active_vm.has_fatal {
+        vm_resume_loop(mut rt.active_vm)
+        prom_drain_jobs(mut rt.active_vm)
+    }
     if rt.is_repl {
         if !rt.active_vm.has_fatal && !rt.active_vm.has_exception {
             let _: bool = vm_check_heap_limit(mut rt.active_vm)
@@ -380,8 +384,7 @@ pub fn rt_snapshot_from_bytes(mut rt: Runtime, bytes: [u8]) -> Option<str> needs
     rt_stamp_clocks(mut vm)
     rt.active_vm = vm
     rt.has_active_vm = true
-    let measured: u64 = rt_measure(mut rt.active_vm)
-    rt.last_heap_bytes = measured
+    rt.heap_bytes_dirty = true
     .None
 }
 
@@ -448,6 +451,9 @@ pub fn rt_session_call(mut rt: Runtime, name: str, args_json: str) -> OutcomeDat
         return rt_fail_not_callable(mut rt, name)
     }
     let parsed: Option<Vec<Slot>> = rt_args_from_json(mut rt.active_vm, args_json)
+    if rt.active_vm.has_fatal {
+        return rt_session_killed(mut rt)
+    }
     let args: Vec<Slot> = match parsed {
         .Some(v) => v,
         .None => return rt_fail(mut rt, "Session arguments must be a JSON array."),
@@ -462,13 +468,19 @@ pub fn rt_session_call(mut rt: Runtime, name: str, args_json: str) -> OutcomeDat
     }
     rt_set_program_result(mut rt.active_vm, returned)
     if rt_promise_status(rt.active_vm, returned) != RT_PROM_NONE {
+        // A generator `.next()` inside the drain can overwrite `program_result`; keep `returned`
+        // rooted separately so GC cannot collect it before its status and value are read.
+        let rmark: u64 = rt.active_vm.temp_roots.len()
+        rt.active_vm.temp_roots.push(returned)
         prom_drain_jobs(mut rt.active_vm)
+        rt.active_vm.temp_roots.truncate(rmark)
         if rt.active_vm.has_fatal {
             return rt_session_killed(mut rt)
         }
         let status: u8 = rt_promise_status(rt.active_vm, returned)
         if status == RT_PROM_PENDING {
             if rt_has_pending(rt.active_vm) {
+                rt_set_program_result(mut rt.active_vm, returned)
                 return rt_suspend(mut rt)
             }
             return rt_fail(mut rt, "The session call's promise never settled.")
@@ -520,8 +532,11 @@ priv fn rt_session_eval_module(mut rt: Runtime, name: str, source: str) -> Outco
     rt_active_restore_program(mut rt.active_vm, move kept_program, kept_jobs, kept_coroutines, kept_pending)
     out
 }
-/// The bytes the active run's reachable heap occupies, as measured by its last outcome or snapshot.
+/// The bytes the active run's reachable heap occupies, measured lazily while the VM stays alive.
 priv fn rt_heap_bytes(rt: Runtime) -> u64 {
+    if rt.has_active_vm && rt.heap_bytes_dirty {
+        return rt_measure(rt.active_vm)
+    }
     rt.last_heap_bytes
 }
 
@@ -532,6 +547,7 @@ priv fn rt_gc_collect(mut rt: Runtime) -> u64 {
     }
     let measured: u64 = rt_gc_vm(mut rt.active_vm)
     rt.last_heap_bytes = measured
+    rt.heap_bytes_dirty = false
     measured
 }
 
@@ -742,6 +758,7 @@ priv fn rt_drop_run(mut rt: Runtime) needs { std.sys.Clock } {
     rt.has_active_vm = false
     rt.is_session = false
     rt.is_repl = false
+    rt.heap_bytes_dirty = false
     rt.session_failed = false
     rt.session_fatal = diag_new(DIAG_EXECUTION_FAILURE, "")
 }
@@ -822,21 +839,19 @@ priv fn rt_args_from_json(mut vm: Vm, json: str) -> Option<Vec<Slot>> {
 }
 
 /// The reachable heap size of `vm`, the number `rt_heap_bytes` reports.
-priv fn rt_measure(mut vm: Vm) -> u64 {
+priv fn rt_measure(vm: Vm) -> u64 {
     let roots: Vec<Slot> = vm_collect_roots(vm)
+    let cell_roots: Vec<u32> = vm_collect_cell_roots(vm)
     let lbytes: u64 = if vm.labels.live { vm.labels.table.bytes } else { 0u64 }
-    gc_measure_bytes(vm.heap, vm.strs, vm.cells, roots, vm.log_bytes + lbytes)
+    gc_measure_bytes(vm.heap, vm.strs, vm.cells, roots, cell_roots, vm.log_bytes + lbytes)
 }
 
 /// Collects `vm`'s garbage and returns the measured heap size afterwards.
 priv fn rt_gc_vm(mut vm: Vm) -> u64 {
-    let roots: Vec<Slot> = vm_collect_roots(vm)
-    gc_collect(mut vm.gc, mut vm.heap, mut vm.strs, vm.cells, roots)
-    vm.ns_last_oid = 0xffff_ffffu32
-    bi_re_cache_clear(mut vm)
-    let again: Vec<Slot> = vm_collect_roots(vm)
-    let lbytes: u64 = if vm.labels.live { vm.labels.table.bytes } else { 0u64 }
-    gc_measure_bytes(vm.heap, vm.strs, vm.cells, again, vm.log_bytes + lbytes)
+    vm_gc_force(mut vm)
+    let measured: u64 = rt_measure(vm)
+    let _: bool = gc_meter_record(mut vm.meter, gc_add_saturating(measured, vm_job_queue_bytes(vm)), vm_live_objs(vm), vm_live_strs_and_bigs(vm))
+    measured
 }
 
 /// Turns a finished (or fatal) VM into an `OutcomeData`, applying the output budget when set.
@@ -1045,7 +1060,8 @@ priv fn rt_estimate_heap_bytes(vm: Vm) -> u64 {
 priv fn rt_finish_vm(mut rt: Runtime, mut vm: Vm) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let lim: VmLimits = vm_limits_copy(rt.limits)
     let out: OutcomeData = rt_outcome_for(mut vm, lim)
-    rt.last_heap_bytes = if lim.has_max_heap_bytes { rt_measure(mut vm) } else { rt_estimate_heap_bytes(vm) }
+    rt.last_heap_bytes = if lim.has_max_heap_bytes { rt_measure(vm) } else { rt_estimate_heap_bytes(vm) }
+    rt.heap_bytes_dirty = false
     rt_store(mut rt, out)
 }
 
@@ -1053,8 +1069,8 @@ priv fn rt_finish_vm(mut rt: Runtime, mut vm: Vm) -> OutcomeData needs { ps.Host
 priv fn rt_finish_active(mut rt: Runtime) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let lim: VmLimits = vm_limits_copy(rt.limits)
     let out: OutcomeData = rt_outcome_for(mut rt.active_vm, lim)
-    let measured: u64 = rt_measure(mut rt.active_vm)
-    rt.last_heap_bytes = measured
+    rt.last_heap_bytes = if lim.has_max_heap_bytes { rt_measure(rt.active_vm) } else { rt_estimate_heap_bytes(rt.active_vm) }
+    rt.heap_bytes_dirty = false
     rt_drop_run(mut rt)
     rt_store(mut rt, out)
 }
@@ -1062,14 +1078,18 @@ priv fn rt_finish_active(mut rt: Runtime) -> OutcomeData needs { ps.Host, ps.Sec
 /// Finishes the active session's result while keeping the session alive, unless a fatal limit
 /// fired (including while converting the result to JSON), in which case the session is marked dead.
 priv fn rt_finish_session(mut rt: Runtime) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    // Short session calls often return before FUEL_CHECK_INTERVAL; let the O(1) meter check collect
+    // when live slots actually grew past the threshold so long-lived sessions reuse freed slots.
+    if !rt.active_vm.has_fatal && !rt.active_vm.has_exception && !rt.active_vm.program_rejected {
+        vm_gc_if_needed(mut rt.active_vm)
+    }
     let lim: VmLimits = vm_limits_copy(rt.limits)
     let out: OutcomeData = rt_outcome_for(mut rt.active_vm, lim)
     if rt.active_vm.has_fatal && !rt.session_failed {
         let fatal: Diagnostic = rt.active_vm.fatal.clone()
         rt_session_mark_failed(mut rt, fatal)
     }
-    let measured: u64 = rt_measure(mut rt.active_vm)
-    rt.last_heap_bytes = measured
+    rt.heap_bytes_dirty = true
     rt_store(mut rt, out)
 }
 
@@ -1117,8 +1137,7 @@ priv fn rt_finish_session_null(mut rt: Runtime) -> OutcomeData needs { ps.Host, 
     if rt.limits.has_max_output_bytes {
         diag_bound_output(mut out, rt.limits.max_output_bytes, rt.limits.has_max_result_bytes, rt.active_vm.dropped_logs)
     }
-    let measured: u64 = rt_measure(mut rt.active_vm)
-    rt.last_heap_bytes = measured
+    rt.heap_bytes_dirty = true
     rt_store(mut rt, out)
 }
 
@@ -1126,8 +1145,14 @@ priv fn rt_finish_session_null(mut rt: Runtime) -> OutcomeData needs { ps.Host, 
 priv fn rt_finish_session_thrown(mut rt: Runtime, thrown: Slot) -> OutcomeData needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
     let err: Diagnostic = rt_thrown_diag(mut rt.active_vm, thrown)
     let out: OutcomeData = diag_outcome_err(err, rt.active_vm.logs, rt.active_vm.warnings, false, rt.active_vm.metadata_json)
-    let measured: u64 = rt_measure(mut rt.active_vm)
-    rt.last_heap_bytes = measured
+    if !rt.active_vm.has_fatal {
+        vm_gc_if_needed(mut rt.active_vm)
+        if rt.active_vm.has_fatal && !rt.session_failed {
+            let fatal: Diagnostic = rt.active_vm.fatal.clone()
+            rt_session_mark_failed(mut rt, fatal)
+        }
+    }
+    rt.heap_bytes_dirty = true
     rt_store(mut rt, out)
 }
 
@@ -1137,8 +1162,7 @@ priv fn rt_suspend(mut rt: Runtime) -> OutcomeData needs { std.sys.Clock } {
     // The program stops here: bank the time it burned into the carried totals before the VM is
     // parked, so a resume (or a snapshot of it) continues on the same timeout/slice budget.
     rt_carry_elapsed(mut rt.active_vm)
-    let measured: u64 = rt_measure(mut rt.active_vm)
-    rt.last_heap_bytes = measured
+    rt.heap_bytes_dirty = true
     rt.last_outcome_json = rt_suspended_json(rt.active_vm)
     let out: OutcomeData = diag_outcome_ok("null", rt.active_vm.logs, rt.active_vm.warnings, false, "")
     rt.last_outcome = out.clone()
@@ -1186,13 +1210,17 @@ priv fn rt_unwrap_session_promise(mut rt: Runtime) -> OutcomeData needs { ps.Hos
     if rt_promise_status(rt.active_vm, awaited) == RT_PROM_NONE {
         return rt_finish_session(mut rt)
     }
+    let rmark: u64 = rt.active_vm.temp_roots.len()
+    rt.active_vm.temp_roots.push(awaited)
     prom_drain_jobs(mut rt.active_vm)
+    rt.active_vm.temp_roots.truncate(rmark)
     if rt.active_vm.has_fatal {
         return rt_session_killed(mut rt)
     }
     let status: u8 = rt_promise_status(rt.active_vm, awaited)
     if status == RT_PROM_PENDING {
         if rt_has_pending(rt.active_vm) {
+            rt_set_program_result(mut rt.active_vm, awaited)
             return rt_suspend(mut rt)
         }
         return rt_fail(mut rt, "The session call's promise never settled.")

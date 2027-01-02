@@ -195,8 +195,9 @@ template's host tag receives both the cooked strings and their original `raw` st
   stays synchronous in the Promise API.
 - **`Host.durableFn({ start, wait, cancel, properties })`**: work that keeps running across a suspend. `start` returns JSON kept in
   the snapshot; `wait(data)` gets the result (again after a resume); `cancel(data)` runs if the run ends without it.
-- **`Host.namespace({ keys, resolve })`**: a lazy object for large catalogs. `resolve(path)` returns the function for
-  `ns.a.b(...)`, or `Host.missing(message, suggestions)`.
+- **`Host.namespace({ keys, resolve })`**: a lazy object for large catalogs. `keys(path, runId)` lists names under a
+  path and `resolve(path, runId)` returns the function for `ns.a.b(...)`, or `Host.missing(message, suggestions)`; both
+  receive the calling run's (or concurrent session cell's) `runId`.
 - **`Host.fail(kind, message, suggestions)`**: throw it to give the program an error with your own `kind`.
 - **`StreamingResponse`**: return `new StreamingResponse(response)` to give the program a `Response`-like object whose
   body streams (`text()`, `json()`, `bytes()`, `clone()`, `body` readers, `for await`). A suspend fails with a

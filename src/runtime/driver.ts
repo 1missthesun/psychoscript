@@ -70,6 +70,8 @@ export const parking: { onPark?: () => void } = {}
 /** Optional per-cell hooks used when one `Driver` multiplexes concurrent session cells. */
 export type DriverHooks = {
   readonly contextFor?: (tag: number | undefined) => unknown
+  /** Restores the active cell's run state after a synchronous host-call entry initiated via `contextFor`. */
+  readonly restoreContext?: () => void
   readonly canLaunch?: (tag: number | undefined) => boolean
   /** Handles a completed tagged cell; return `true` to keep the driver loop running. */
   readonly onCellDone?: (tag: number, completion: Completion) => boolean
@@ -363,12 +365,14 @@ export class Driver {
       const fn = this.function(call)
       if (!(fn instanceof DurableFn)) continue
       const entry = new Pending(call.tag)
-      const ctx = this.contextOf(call.tag)
       await new Promise<void>((resolve) => {
+        const ctx = this.contextOf(call.tag)
         try {
-          settle(fn.cancel(call.data as Json, this.call(call, entry)), entry, ctx, () => resolve())
+          settle(fn.cancel(call.data as Json, this.call(call, entry, ctx)), entry, ctx, () => resolve())
         } catch {
           resolve()
+        } finally {
+          this.hooks?.restoreContext?.()
         }
       })
     }
@@ -423,7 +427,16 @@ export class Driver {
 
   private wait(call: HostCall): void {
     const fn = this.function(call)
-    if (!(fn instanceof DurableFn)) return
+    if (fn === undefined) {
+      return this.begin(call, () => {
+        throw new HostFailure("ExecutionFailure", `${call.label} is not available in this runtime.`)
+      })
+    }
+    if (!(fn instanceof DurableFn)) {
+      return this.begin(call, () => {
+        throw new HostFailure("ExecutionFailure", `${call.label} is no longer a durable function in this runtime.`)
+      })
+    }
     this.begin(call, (context) => fn.wait(call.data as Json, context))
   }
 
@@ -431,10 +444,10 @@ export class Driver {
   private function(call: HostCall): Fn<unknown> | DurableFn<unknown> | undefined {
     if (call.fn !== undefined) return call.fn
     if (call.path === undefined) return undefined
-    return (call.fn = this.vm.ctx.hosts?.resolve(call.path))
+    return (call.fn = this.vm.ctx.hosts?.resolve(call.path, this.vm.hosts.runIdFor(call.tag)))
   }
 
-  private call(call: HostCall, entry: Pending): CallContext {
+  private call(call: HostCall, entry: Pending, context: unknown): CallContext {
     const reported: Reported = {
       get: () => this.reported.has(call.id),
       set: () => void this.reported.add(call.id),
@@ -443,7 +456,7 @@ export class Driver {
       get: () => this.observed.get(call.id),
       set: (value) => void this.observed.set(call.id, value),
     }
-    return new CallContext(call.key, call.args, () => this.suspending, entry, this.contextOf(call.tag), reported, observed)
+    return new CallContext(call.key, call.args, () => this.suspending, entry, context, reported, observed)
   }
 
   // A call is over: its observer state is not needed again, and `after` has run by now.
@@ -466,13 +479,18 @@ export class Driver {
       if (this.pending.get(id) === entry) this.pending.delete(id)
       this.report(id, settled, next)
     }
-    let result: unknown
+    const ctx = this.contextOf(call.tag)
     try {
-      result = make(this.call(call, entry))
-    } catch (error) {
-      return finish({ ok: false, error })
+      let result: unknown
+      try {
+        result = make(this.call(call, entry, ctx))
+      } catch (error) {
+        return finish({ ok: false, error })
+      }
+      settle(result, entry, ctx, finish)
+    } finally {
+      this.hooks?.restoreContext?.()
     }
-    settle(result, entry, this.contextOf(call.tag), finish)
   }
 
   private report(id: number, settled: Settled, next: ((value: unknown) => void) | undefined): void {

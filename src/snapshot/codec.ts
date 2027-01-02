@@ -142,7 +142,7 @@ export type HostBridge = {
     | { readonly kind: "value"; readonly value: unknown }
     | { readonly kind: "pending" | "block"; readonly work: unknown }
   /** The host function at `path` among the run's host globals, for a resumed call. */
-  readonly resolve: (path: ReadonlyArray<string>) => Fn<unknown> | DurableFn<unknown> | undefined
+  readonly resolve: (path: ReadonlyArray<string>, runId?: string) => Fn<unknown> | DurableFn<unknown> | undefined
   /** Where a program function wrapping a host function came from, when its owner can save it. */
   readonly origin: (value: object) => HostOrigin | undefined
   /** A returned value as its owner saves it. */

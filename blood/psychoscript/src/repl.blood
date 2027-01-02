@@ -220,9 +220,15 @@ priv fn repl_add_runtime_host_globals(mut st: ReplState, fns: Vec<HostFnEntry>, 
 /// Copies `lim` into `vm.limits` and refreshes `vm.meter` so `rt_set_limits` changes to
 /// `max_heap_bytes` take effect immediately on the next REPL cell.
 priv fn repl_sync_limits(mut vm: Vm, lim: VmLimits) {
+    let tightened: bool = lim.has_max_heap_bytes && (!vm.meter.has_limit || lim.max_heap_bytes < vm.meter.limit)
     vm.limits = vm_limits_copy(lim)
     vm.meter.has_limit = lim.has_max_heap_bytes
     vm.meter.limit = if lim.has_max_heap_bytes { lim.max_heap_bytes } else { 0u64 }
+    if tightened {
+        // Force the next heap-point check (such as cell_bindings_json parsing) to re-measure
+        // against the newly enabled or lowered cap.
+        vm.meter.measures = 0u64
+    }
 }
 
 priv fn repl_remove_binding_at(mut st: ReplState, at: u64) {
@@ -569,6 +575,7 @@ priv fn repl_cleanup_cell(mut vm: Vm, ok: bool, was_fatal: bool) {
     vm.frames.clear()
     vm.stack.clear()
     vm.handlers.clear()
+    vm.temp_roots.clear()
     vm.jobs.clear()
     vm.jobs_head = 0u64
     vm.has_running_job = false
@@ -620,8 +627,12 @@ priv fn rt_repl_finish_cell(mut rt: Runtime, ok_hint: bool) -> OutcomeData needs
     let was_fatal: bool = rt.active_vm.has_fatal
     let ok: bool = ok_hint && out.ok && !was_fatal
     repl_cleanup_cell(mut rt.active_vm, ok, was_fatal)
-    let measured: u64 = rt_measure(mut rt.active_vm)
-    rt.last_heap_bytes = measured
+    vm_gc_if_needed(mut rt.active_vm)
+    if rt.active_vm.has_fatal {
+        rt.active_vm.has_fatal = false
+        rt.active_vm.fatal = diag_new(DIAG_EXECUTION_FAILURE, "")
+    }
+    rt.heap_bytes_dirty = true
     rt_store(mut rt, out)
 }
 
@@ -649,8 +660,7 @@ pub fn rt_repl_start(mut rt: Runtime) -> OutcomeData needs { ps.Host, ps.Secrets
     rt.has_active_vm = true
     rt.is_repl = true
     rt.is_session = false
-    let measured: u64 = rt_measure(mut rt.active_vm)
-    rt.last_heap_bytes = measured
+    rt.heap_bytes_dirty = true
     let no_logs: Vec<str> = []
     let no_warn: Vec<Diagnostic> = []
     rt_store(mut rt, diag_outcome_ok("null", no_logs, no_warn, false, ""))
@@ -731,8 +741,7 @@ pub fn rt_repl_cancel(mut rt: Runtime) -> OutcomeData {
     let warns: Vec<Diagnostic> = rt.active_vm.warnings.clone()
     let meta: str = rt.active_vm.metadata_json.clone()
     repl_cleanup_cell(mut rt.active_vm, false, false)
-    let measured: u64 = rt_measure(mut rt.active_vm)
-    rt.last_heap_bytes = measured
+    rt.heap_bytes_dirty = true
     let err: Diagnostic = diag_new(DIAG_EXECUTION_FAILURE, "The run was aborted.")
     rt_store(mut rt, diag_outcome_err(err, logs, warns, false, meta))
 }
@@ -860,17 +869,13 @@ priv fn rt_repl_eval_mode(mut rt: Runtime, source: str, cell_bindings_json: str,
                         ocid
                     },
                     .None => {
-                        let ncid: u32 = rt.active_vm.cells.len().to_u32()
                         let init_val: Slot = if decl.kind == REPL_KIND_VAR { SLOT_UNDEF } else { SLOT_UNINIT }
-                        rt.active_vm.cells.push(init_val)
-                        ncid
+                        vm_alloc_cell(mut rt.active_vm, init_val)
                     },
                 }
             } else {
-                let ncid: u32 = rt.active_vm.cells.len().to_u32()
                 let init_val: Slot = if decl.kind == REPL_KIND_VAR { SLOT_UNDEF } else { SLOT_UNINIT }
-                rt.active_vm.cells.push(init_val)
-                ncid
+                vm_alloc_cell(mut rt.active_vm, init_val)
             }
             let nid: u32 = str_intern(mut rt.active_vm.strs, decl.name)
             if at >= 0i64 {

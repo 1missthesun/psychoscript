@@ -711,10 +711,24 @@ priv fn snap_restore_state(mut vm: Vm, payload: str, version: u32) -> Option<str
         return .Some(snap_bad_payload())
     }
     vm.cells = snap_r_slots(mut r)
+    vm.cell_free.clear()
     if !snap_r_key(mut r, "globals") {
         return .Some(snap_bad_payload())
     }
     snap_restore_globals(mut vm, mut r)
+    // Optional so payloads written before `global_props` (or with an unmodified `global_obj`) restore.
+    if snap_r_key_opt(mut r, "global_props") {
+        let gprops: Vec<Prop> = snap_r_props(mut r)
+        if !r.ok {
+            return .Some(snap_bad_payload())
+        }
+        let gidx: u64 = vm.global_obj.to_u64()
+        if gidx >= vm.heap.objs.len() || !vm.heap.objs[gidx].alive {
+            return .Some(snap_bad_payload())
+        }
+        vm.heap.objs[gidx].props = gprops
+        heap_rebuild_prop_idx(mut vm.heap, vm.global_obj)
+    }
     if !snap_r_key(mut r, "coroutines") {
         return .Some(snap_bad_payload())
     }
@@ -1202,6 +1216,15 @@ priv fn snap_restore_bigints(mut vm: Vm, mut r: SnapReader, cap: u64) {
     while snap_r_arr_more(mut r) {
         if !snap_r_obj_open(mut r) {
             return
+        }
+        // Optional explicit index for sparse live-only `user_bigints` (strictly increasing).
+        if snap_r_key_opt(mut r, "id") {
+            let want: u64 = snap_r_uint(mut r)
+            if want < idx {
+                r.ok = false
+                return
+            }
+            idx = want
         }
         if !snap_r_key(mut r, "neg") {
             return
@@ -2501,7 +2524,8 @@ priv fn snap_slot_ok(vm: Vm, s: Slot) -> bool {
         return snap_str_alive(vm, val_as_id(s))
     }
     if val_is_big(s) {
-        return val_as_id(s).to_u64() < vm.heap.bigints.len()
+        let bid: u64 = val_as_id(s).to_u64()
+        return bid < vm.heap.bigints.len() && bid < vm.heap.big_alive.len() && vm.heap.big_alive[bid]
     }
     true
 }
@@ -3034,6 +3058,12 @@ priv fn snap_validate_restored(vm: Vm) -> Option<str> {
     if !snap_slots_ok(vm, vm.globals.values()) {
         return .Some(snap_bad_slot())
     }
+    let gidx: u64 = vm.global_obj.to_u64()
+    if gidx < vm.heap.objs.len() && vm.heap.objs[gidx].alive {
+        if !snap_props_ok(vm, vm.heap.objs[gidx].props) {
+            return .Some(snap_bad_slot())
+        }
+    }
     if !snap_slot_ok(vm, vm.session_exports) {
         return .Some(snap_bad_slot())
     }
@@ -3142,6 +3172,18 @@ priv fn snap_rebuild_free_objs(mut vm: Vm) {
         i += 1u64
     }
     vm.heap.free_objs = free
+    let bfree: Vec<u32> = []
+    let bn: u64 = vm.heap.bigints.len()
+    let bi: u64 = bn
+    while bi > 0u64 {
+        bi -= 1u64
+        if bi < vm.heap.big_alive.len() && !vm.heap.big_alive[bi] {
+            bfree.push(bi.to_u32())
+        }
+    }
+    let bfn: u64 = bfree.len()
+    vm.heap.free_bigints = bfree
+    vm.heap.big_gc_base = if bn > bfn { bn - bfn } else { 0u64 }
 }
 
 // -- arena placement: always at the exact index the payload names -------------------------
@@ -3390,12 +3432,15 @@ priv fn snap_place_bigint(mut heap: Heap, idx: u64, cap: u64, move b: BigIntVal)
     }
     while heap.bigints.len() < idx {
         heap.bigints.push(big_zero())
+        heap.big_alive.push(false)
     }
     if idx < heap.bigints.len() {
         heap.bigints[idx] = b
+        heap.big_alive[idx] = true
         return true
     }
     heap.bigints.push(b)
+    heap.big_alive.push(true)
     true
 }
 

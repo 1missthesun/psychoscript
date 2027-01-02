@@ -685,8 +685,12 @@ export class CellSession<R = never> {
     const driver = new Driver(this.ctx.vm, undefined, true, onFault, {
       contextFor: (tag) => {
         const cell = tag === undefined ? undefined : this.active.get(tag)
-        if (cell !== undefined) this.run.id = cell.runId
+        this.run.id = cell?.runId ?? this.baseRunId
         return cell?.context
+      },
+      restoreContext: () => {
+        const cell = this.appliedTag === undefined ? undefined : this.active.get(this.appliedTag)
+        this.run.id = cell?.runId ?? this.baseRunId
       },
       canLaunch: (tag) => {
         if (tag === undefined) return true

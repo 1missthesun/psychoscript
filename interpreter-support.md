@@ -794,8 +794,8 @@ Host functions a host opts in through `Host.fn`, `Host.getter`, `Host.durableFn`
 - [x] `Host.getter(f, options)` attaches a lazy, getter-only property on a host object or `properties` record; `f(call)`
       runs only when read and may return a plain value, a Promise, or an Effect (blocking the property read until it
       settles). Results cross through the normal host boundary, and getters on host globals survive suspend/resume.
-- [x] `Host.namespace` is a lazy tree: `keys(path)` answers `Object.keys` and `for...in`, and `resolve(path)` gives
-      the function a call reaches or a failure the call throws.
+- [x] `Host.namespace` is a lazy tree: `keys(path, runId)` answers `Object.keys`, `Object.getOwnPropertyNames`, and
+      `for...in`, and `resolve(path, runId)` gives the function a call reaches or a failure the call throws.
 - [x] A call's `type`: `sync` blocks the program until the function (or the Promise it returns) completes; `async`
       hands the program a promise at once and starts the work eagerly; `sync-thenable` blocks, and an object result
       can also be awaited or chained. An `idempotent` async call is interrupted by a suspend and called again, with

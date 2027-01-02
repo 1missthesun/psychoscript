@@ -1023,9 +1023,9 @@ export const hostGlobals = <R>(
   // A namespace among the globals: a path the program reads into, whose calls ask `resolve` for the function.
   const namespace = (value: Namespace<unknown>, label: string, global: ReadonlyArray<string>) => {
     ctx.hostNamespaces.set(label, {
-      keys: (path) => value.keys(path),
+      keys: (path) => value.keys(path, ctx.vm.hosts.runIdFor(ctx.vm.activeTag)),
       call: (path, values, site) => {
-        const found = value.resolve(path)
+        const found = value.resolve(path, ctx.vm.hosts.runIdFor(ctx.vm.activeTag))
         if (found instanceof HostFailure) throw found
         return ctx.vm.hosts.call(
           found,
@@ -1114,11 +1114,11 @@ export const hostGlobals = <R>(
       }
       return { kind: "value", value: result }
     },
-    resolve: (path) => {
+    resolve: (path, runId) => {
       let at: unknown = globals
       for (let index = 0; index < path.length; index++) {
         if (at instanceof Namespace) {
-          const found = at.resolve(path.slice(index))
+          const found = at.resolve(path.slice(index), runId ?? ctx.vm.hosts.runIdFor(ctx.vm.activeTag))
           return found instanceof HostFailure ? undefined : found
         }
         const key = path[index]!

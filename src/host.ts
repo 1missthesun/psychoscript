@@ -219,12 +219,16 @@ export class HostCalls {
     return ENTERED
   }
 
+  /** The run id for `tag`: a concurrent session cell's own id, or this run's id. */
+  runIdFor(tag: number | undefined): string {
+    return tag === undefined ? this.runId : (this.cellRunIds.get(tag) ?? this.runId)
+  }
+
   private nextKey(tag: number | undefined, id: number): string {
     if (tag === undefined) return `${this.runId}:${id}`
-    const runId = this.cellRunIds.get(tag) ?? this.runId
     const seq = this.cellNextIds.get(tag) ?? 0
     this.cellNextIds.set(tag, seq + 1)
-    return `${runId}:${seq}`
+    return `${this.runIdFor(tag)}:${seq}`
   }
 
   // What a host function left pending (a Promise, or an Effect): the program holds a promise for it.

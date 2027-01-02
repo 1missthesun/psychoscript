@@ -5,6 +5,94 @@
 - Mobile live runs: `sliceBudgetMs` counts the run thread's CPU time on Windows too. It counted wall-clock time there,
   so on a busy machine a run that was waiting, or hadn't been scheduled, could be stopped as computing too long. The
   live runner now uses `psychoscript::thread_clock` instead of a clock of its own.
+- Blood: invoked own accessor getters via `ops_prop_read` in `structuredClone` (`bi_web_clone_value`) for `KIND_ORDINARY`
+  and `KIND_ERROR` instead of cloning the raw `PROP_ACCESSOR` table index stored in `p.val` as a NaN-boxed `f64`,
+  re-checked `PROP_ENUM` on `KIND_ORDINARY` keys, rooted `seen` source/clone pairs, snapshotted string keys, and
+  in-flight `Map` keys/values in `vm.temp_roots` (truncated in `bi_web_structured_clone`), and guarded `KIND_ARRAY` and
+  `KIND_MAP`/`KIND_SET` loops against getters shrinking or clearing the source container.
+
+- Blood: charged `vm.meter` on unbounded heaps for string, typed-array, array, and `JSON.parse` allocations (including
+  the ASCII fast path), raised `GC_UNBOUNDED_SLACK` from 512 KiB to 8 MiB (and clarified `GC_UNBOUNDED_GROWTH` counts
+  slots, not bytes), triggered `vm_gc_if_needed` at the outermost `vm_exec_loop` instruction boundary (`stop == 0` and
+  `native_depth == 0`) after `OP_CALL` / cold opcodes when `meter.spent >= GC_UNBOUNDED_SLACK` (tracking `native_depth`
+  in `vm_construct` and `ops_value_to_json`, gating unbounded `FUEL_CHECK_INTERVAL` GC on the same outermost boundary
+  so nested callbacks defer collection until return, and rooting `new Promise`/`prom_run_thenable` resolvers,
+  generator/async-generator `aux_id` across frames/jobs/`running_job`/promise reactions/`iter_async_gen_pump`,
+  re-entrant `prom_drain_jobs` outer `running_job` (including `aux_id`), and
+  `String.raw`'s `raw`), split
+  `HeapMeter.meas_spent` from `HeapMeter.spent` so non-collecting `vm_check_heap_limit` measurements no longer starve
+  `gc_collect` on bounded heaps, and recorded the post-collection baseline in `rt_gc_vm` (`abi_gc_collect`).
+
+- Blood: added mark-sweep reclamation and a lowest-index-first free list (`free_bigints` + `big_alive`) for
+  `heap.bigints`, truncating trailing dead slots and releasing dead limb vectors; paced `vm_gc_if_needed` on live
+  `BigInt` growth (both bounded and unbounded heaps, with `GC_UNBOUNDED_BIGINT_GROWTH = 16384`) and charged
+  `vm_alloc_bigint` against `vm.meter`; updated `HEAP_BIGINT_BYTES` to 32 bytes (counting every live reachable
+  `BigInt`, including `0n`, and skipping dead ones in `gc_measure_bytes`); emitted sparse live-only `user_bigints`
+  entries (optional `"id"`) in `PSB1` snapshots when the arena has reclaimed holes and fits under 65,536 (rejecting
+  references to dead slots and rebuilding `free_bigints` on restore); and rooted transient `BigInt`s across
+  `ToPrimitive` pairs, `==`, `ops_add` string-concat GC, fused element-store slow paths, `ops_get_elem`/`ops_set_elem`,
+  `ops_set_prop` (`global_obj` sync), `OP_SET_SUPER`, `vm_push_closure_frame` (under `max_objects`),
+  `OP_ITER_STEP_PAIR`/`OP_ITER_REST`, `iter_get_ctx`/`iter_get_async_ctx`/`ops_array_spread`,
+  `Iterator.prototype.{filter,find,reduce}`, saved exceptions across iterator close, `TypedArray` collection/ctor/`from`/`of`/`set`/`toSorted`
+  and `BigInt64Array`/`BigUint64Array` `sort`/`filter`/`find`/`findLast` (plus `map`'s destination),
+  `Array.prototype.{sort,toSorted,filter,find,reduce}` and sparse `shift`/`unshift`/`splice`/`reverse`,
+  `Object.entries` (under `max_objects`), `Object.fromEntries`, `Object.defineProperty` (including existing accessor `get`/`set`),
+  `URLSearchParams`/`Headers` iterable constructors, `Function.prototype.apply`/`Reflect.{apply,construct}`,
+  `AggregateError`, `new Map(iterable)`, `Set.prototype` composition methods, `JSON.stringify` `toJSON` lookup,
+  and re-entrant `prom_drain_jobs` (preserving the outer `running_job`).
+
+- Blood: bounded the cached decimal-suffix check in `str_concat_str_i64` (`cl - an <= 4`, `is_ascii`, and `acc <= nu`
+  for `nu < 8192`) so a GC-recycled grow-buffer string ID holding 20+ trailing ASCII digits cannot overflow `u64` and
+  trap; also avoided `div * 10` overflow in `str_push_dec_small`.
+
+- Blood: encoded and restored user-added/mutated own properties on `vm.global_obj` (`globalThis`) in `PSB1` v1/v2
+  snapshots via an optional `global_props` field (omitted when `global_obj` has no own properties, so existing
+  snapshots stay byte-for-byte compatible), rebuilt its `prop_idx`, validated its properties in
+  `snap_validate_restored`, preserved `vm.globals` bindings referencing `vm.global_obj`, and routed `ops_set_prop_ic`
+  writes on `vm.global_obj` through `ops_set_prop` so `vm.globals` stays in sync on repeated writes.
+
+- Blood: rooted live slots across GC-triggering callbacks and default-parameter evaluation in `Map.groupBy`,
+  `Object.groupBy` (and `bi_core_list_from_iterable`), `JSON.parse` revivers (`reviver`, input text, `holder`,
+  snapshot `raw_val`/`source_sid`, and `bi_json_internalize` locals), and `vm_collect_roots` (`frames[i].args_obj` and
+  live coroutine `saved.args_obj`); re-charged `Map.groupBy`/`Object.groupBy` after mid-walk measurements; and removed
+  the duplicate 16-byte charge in `ops_array_spread` (stopping immediately when `ops_dense_push` sets `has_fatal`).
+
+- Blood: completed a full sweep of `heap.arrays` growth sites for `max_heap_bytes` accounting: charged and bounded
+  `ops_dense_write` and `ops_dense_push`, non-spread items in `Array.prototype.concat`, `Array(...)` / `Array.of`,
+  `Array.prototype.splice` (removed slice), `bi_arr_put`, `Object.defineProperty` array length (16 B/elem + pending
+  re-charge), `Object.getOwnPropertySymbols`, `Object.groupBy`, `Map.groupBy`, `AggregateError`,
+  `Buffer.prototype.toJSON`, `structuredClone` arrays, `JSON.parse` reviver snapshot arrays, rest/`arguments` arrays,
+  and promise combinator result arrays; and fixed `lbl_branch` pin leaks in `Array.prototype.{some,every,find}`.
+
+- Blood: counted `OBJ_BUILTIN`-pinned user objects above `heap.builtin_watermark` in `gc_measure_bytes` (only permanent
+  built-ins below the watermark are zero-cost, closing the temporary-pin blind spot across `array`, `collections`,
+  `core`, `typed`, and `iter`); added post-fill `vm_heap_point_slot` checks (re-charging after mid-fill measurements)
+  to `Array.prototype.{slice,concat,flat,flatMap,toReversed,toSpliced,with,map,filter,toSorted}` and `Array.fromAsync`;
+  added length/reserve/meter checks to `flat`, `flatMap`, `fromAsync`, and `ops_dense_set_len`; and fixed an unpin leak
+  on labeled-branch failure in `Array.prototype.filter`.
+
+- Blood: charged the heap meter (and checked `vm_budget_point` with `temp_roots`) in the plain-object `Object.assign`
+  fast path; changed `bi_arr_bytes` to `HEAP_ELEMENT_BYTES` (16 bytes) and preserved pending pre-fill charges across
+  `bi_arr_charge` and `Array.from` so `max_heap_bytes` cannot be skipped after an empty-array measurement; charged
+  regex capture elements in `String.prototype.split` and `matchAll`; and kept labeled thenable resolution slots rooted
+  across `lbl_decide`.
+
+- Blood: moved temporary session-drain promise roots off `vm.module_roots` onto a dedicated LIFO `vm.temp_roots` (and
+  traced `vm.modules_loaded` / `vm.module_ns_cache` directly) so async `import()` / `require()` caches survive GC;
+  rooted `pid` and `value` across `prom_resolve` / `prom_read_then` after claiming a promise resolver (and guarded
+  `!is_host` when tracing `PROM_NATIVE_RESOLVER`); and charged the heap meter in the plain-object `Object.keys` /
+  `Object.values` / `Object.entries` fast paths and `for..in` iterator `extra_keys`.
+
+- Blood: stopped running a full-heap mark pass on every session/REPL finish, throw, suspend, and snapshot restore by
+  computing `rt_heap_bytes` lazily while the active VM is alive; paced `vm_heap_point_slot` through the heap meter
+  without letting non-collecting `vm_check_heap_limit` calls advance the GC baseline; paced `vm_gc_if_needed` on live
+  object/string counts (reusing freed slots instead of growing arenas exponentially); and ran `vm_gc_if_needed` at the
+  end of short session and REPL turns.
+- Blood: stopped permanently rooting every `vm.cells` slot and finished coroutine's saved frame in `vm_collect_roots`
+  (now traces reachable cells through closures including `bound_this_cell`, generators, active/suspended frame locals,
+  and REPL bindings, clears and recycles unmarked cells, recycles finished coroutines after returned thenables settle,
+  drops settled `pending_calls`, and clears finished promise-combinator result buffers); also surfaced fatal limit
+  diagnostics from `rt_session_call` and `rt_resume_call` instead of masking them as invalid JSON.
 
 - Blood: added `rt_snapshot_to_bytes_bounded(rt, max_bytes)` (checks an O(1) lower bound including cumulative REPL
   source bytes before allocating, writes into a single buffer with the 16-byte `PSB1` header reserved up front, and

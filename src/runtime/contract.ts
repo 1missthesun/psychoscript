@@ -191,7 +191,7 @@ export const promiseWork = (promise: Promise<unknown>): HostWork => {
 export class Namespace<R = never> {
   declare readonly requirements?: (_: never) => R
   constructor(
-    readonly keys: (path: ReadonlyArray<string>) => ReadonlyArray<string>,
-    readonly resolve: (path: ReadonlyArray<string>) => Fn<R> | DurableFn<R> | HostFailure,
+    readonly keys: (path: ReadonlyArray<string>, runId: string) => ReadonlyArray<string>,
+    readonly resolve: (path: ReadonlyArray<string>, runId: string) => Fn<R> | DurableFn<R> | HostFailure,
   ) {}
 }
